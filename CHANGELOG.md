@@ -3,6 +3,22 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.61.0-alpha] - 2026-11-29
+
+### 移除（资产清单下线，改由数据面走 atlas）
+
+- 删除两个只读端点：`GET /api/v1/admin/software`（按软件看机器）与
+  `GET /api/v1/admin/agents/{id}/software`（按机器看软件）。资产发现已改为
+  经 DSNAP 数据面进 atlas、由 field 页面统一展示，网关不再自己算这份派生清单。
+  这是**不兼容变更**：仍在调这两个端点的客户端需要切到 field 侧接口。
+- 删除 `agent_software_inventory` 表（迁移 `0050_drop_agent_software_inventory.sql`）。
+  旧迁移 `0007_*` 保留不动 —— 删已应用的迁移会让升级时对不上、启动即失败。
+- 删除网关侧对应的存储层与设计模型：`src/infra/store.rs` 的
+  `StoredSoftwareEntry`/`SoftwareInventorySummary`/`StoredSoftwareHolding`/`SoftwareHolder`
+  与 6 个 trait 方法、`src/infra/sqlite_store.rs` 的实现与自愈逻辑、
+  `src/api/software_ops.rs`、`src/app/inventory.rs`，以及 `Control.Agent.Inventory` 模型。
+- 上报路径同步收紧：`agent_ops` 不再在重复上报时触发清单重建，去除相关自愈分支。
+
 ## [0.60.0-alpha] - 2026-11-28
 
 ### 变更（批量安装码默认有效期 1 分钟 → 5 分钟）
