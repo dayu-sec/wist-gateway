@@ -47,7 +47,7 @@ const MAX_TICKET_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
 /// 契约里认识的采集面。
 const KNOWN_ASSETS: &[&str] = &["cloud_host", "vpc", "subnet", "eip"];
 
-/// 本期一次性动作（`cost.pull` 不进）。
+/// 本期允许的一次性动作。
 const ONE_SHOT_ACTIONS: &[&str] = &["inventory.run", "inventory.rescan"];
 
 /// 一次性工作允许上报的状态（终态由网关根据工作行判定，客户端不能自己宣布 `timed_out`）。

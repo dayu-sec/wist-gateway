@@ -321,9 +321,6 @@ secret_key = { file = "/secrets/sec-value.yml", field = "toc_secretkey__prod" }
 | `inventory.run` | `{assets?, regions?, fresh?}` | 立即跑一轮；`fresh=true` 忽略可续跑 spool |
 | `inventory.rescan` | `{fresh:true}` | 强制开新 `snap_id`（下游按幂等键去重） |
 
-> `cost.pull`（账单）**本期不做**：它落分片 + manifest、不进数据平面，生命周期与 inventory
-> 不同，等采集链路稳定后单独排。
-
 **三条纪律**（照抄 agentd 的教训）：
 
 1. **解析失败不当“没事可做”**：spec 非法 → 上报 `failed` + 原样细节，页面显示「参数坏了」，
@@ -699,11 +696,10 @@ bootstrap 自己也因此**只告警、不炸启动**（退出 0）；只有「�
 | # | 问题 | 结论 |
 |---|---|---|
 | 1 | `cadence.mode` 要不要 `on_demand` | **要**（D6）。`on_demand` = 不排定时，只响应 one_shot；页面选它时隐藏「节奏」时间字段 |
-| 2 | `cost.pull` 是否本期入 | **不进**。本期 action 只有 `inventory.run` / `inventory.rescan`；`cost` 链路已存在，后续单独接 |
-| 3 | 旧「开/关」是否保留并映射 | **不保留**（D5）。同版直接改，不做双写/回落；一次性迁移后删 `harvest_setting` |
-| 4 | 接入券走 `wist-cred` 还是网关自签 | **与 agentd 一致**（D4）：复用网关的接入券 + `agent-ca` + CSR 流程，不引入第二套信任体系 |
-| 5 | 云账号凭据怎么给 harvest | **不下发**（D7）。网关只存 `credential_ref`，真值只在宿主 `.wist/sec-value.yml`（§3.4） |
-| 6 | 同栈部署要不要人工接入 | **不要**（D8 = B）：`harvest-bootstrap` 自动签券并建初始 standing，券与授权都留痕 |
-| 7 | 失败后靠不靠重启恢复 | **不靠**（D9）：接入 / 续期 / 轮询都在后台退避重试；`bootstrap` 失败不再是启动前提 |
-| 8 | 同栈端点怎么写 | **用域名不用服务名**（D10）：compose 给 gateway 加 `${WEB_DOMAIN}` 网络别名，`endpoint` 留空由 `WEB_DOMAIN` 推导 —— 证书 SAN 与验名一致，客户端不放宽校验 |
-| 9 | 要不要支持同一供应商多个账号 | **不支持**（D11）：一供应商一账号一 worker。多账号一律走**多供应商**；真需要同厂商两个账号时，是另一个客户/另一套栈（换 `source_code` + 独立实例），不往本设计里塞。因此密钥键名按 vendor 命名即可，网关也不需要 vendor 注册表 |
+| 2 | 旧「开/关」是否保留并映射 | **不保留**（D5）。同版直接改，不做双写/回落；一次性迁移后删 `harvest_setting` |
+| 3 | 接入券走 `wist-cred` 还是网关自签 | **与 agentd 一致**（D4）：复用网关的接入券 + `agent-ca` + CSR 流程，不引入第二套信任体系 |
+| 4 | 云账号凭据怎么给 harvest | **不下发**（D7）。网关只存 `credential_ref`，真值只在宿主 `.wist/sec-value.yml`（§3.4） |
+| 5 | 同栈部署要不要人工接入 | **不要**（D8 = B）：`harvest-bootstrap` 自动签券并建初始 standing，券与授权都留痕 |
+| 6 | 失败后靠不靠重启恢复 | **不靠**（D9）：接入 / 续期 / 轮询都在后台退避重试；`bootstrap` 失败不再是启动前提 |
+| 7 | 同栈端点怎么写 | **用域名不用服务名**（D10）：compose 给 gateway 加 `${WEB_DOMAIN}` 网络别名，`endpoint` 留空由 `WEB_DOMAIN` 推导 —— 证书 SAN 与验名一致，客户端不放宽校验 |
+| 8 | 要不要支持同一供应商多个账号 | **不支持**（D11）：一供应商一账号一 worker。多账号一律走**多供应商**；真需要同厂商两个账号时，是另一个客户/另一套栈（换 `source_code` + 独立实例），不往本设计里塞。因此密钥键名按 vendor 命名即可，网关也不需要 vendor 注册表 |

@@ -20631,7 +20631,7 @@ async fn harvest_one_shot_dispatch_rejects_bad_input() {
         &state.store,
         "/api/v1/admin/harvest/one-shot",
         Some(TEST_ADMIN_API_TOKEN),
-        &dispatch_body(worker_id, "cost.pull"),
+        &dispatch_body(worker_id, "unknown.action"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -20645,7 +20645,7 @@ async fn harvest_one_shot_dispatch_rejects_bad_input() {
         &serde_json::json!({
             "worker_id": worker_id,
             "action": "inventory.run",
-            "spec": { "assets": ["billing"] },
+            "spec": { "assets": ["unknown_asset"] },
         }),
     )
     .await;
