@@ -61,7 +61,7 @@ mod overview;
 mod pipeline;
 mod rate_limit;
 // NOTE(hand-added): 采集内容目录的只读视图（模板组成 + 面就绪度）。不在 jumo 静态模型
-// binding.mju 的声明里，与 software_ops 同一模式。重新生成控制面代码时需回补本模块与路由。
+// binding.mju 的声明里，与 host_metrics / pipeline 同一模式。重新生成控制面代码时需回补本模块与路由。
 mod content_ops;
 // NOTE(hand-added): 数据面（wparse）配置与规则的只读浏览（页面「配置与规则」tab）。
 // 数据面工作根由 compose 只读挂载；白名单 / 逃逸检查见模块头。不在 jumo 静态模型
@@ -72,9 +72,6 @@ mod data_plane;
 // 重新生成控制面代码时需回补本模块与下方路由。设计见
 // docs/design/knowledge-content-management.md §7。
 mod knowledge_ops;
-// NOTE(hand-added): L1a 机械资产清单（从事实摘要派生）。不在 jumo 静态模型 binding.mju
-// 的声明里，与 host_metrics / pipeline 同一模式。重新生成控制面代码时需回补本模块与下方路由。
-mod software_ops;
 // NOTE(hand-added): 灰度发布计划（模型 Control.Rollout）：创建/列表/批准/推进/查看。
 // 计划是编排层，批准/推进时才物化成 OneShotWork；与 agent_ops 的 submit_work_result
 // 通过 reconcile_rollout_entry 回填条目。重新生成控制面代码时需回补本模块与下方路由。
@@ -198,7 +195,6 @@ use rollout_ops::{
     advance_rollout_plan, approve_rollout_plan, create_rollout_plan, list_rollout_plans,
     retry_rollout_plan, view_rollout_plan,
 };
-use software_ops::{view_agent_software, view_software_holdings};
 use version::gateway_version;
 
 pub mod work_expiry;
@@ -719,14 +715,6 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/data-plane/output/tail",
             get(tail_data_plane_output),
-        )
-        // NOTE(hand-added): L1a 机械资产清单（见 api/software_ops.rs 顶部说明）。
-        // 「按软件看机器」在前，「按机器看软件」在后 —— 后者要 `{agent_id}` 路径参数，
-        // 两条路由不冲突，但把静态段放前面更不容易让人误以为是同一个前缀。
-        .route("/api/v1/admin/software", get(view_software_holdings))
-        .route(
-            "/api/v1/admin/agents/{agent_id}/software",
-            get(view_agent_software),
         )
         // NOTE(hand-added): 采集内容目录的只读视图（模板组成 + 面就绪度）。见
         // api/content_ops.rs 顶部说明。

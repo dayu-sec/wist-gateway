@@ -33,11 +33,6 @@ pub mod knowledge;
 /// 不同点是它允许“可选”（旧包没有这个文件时回落到 agentd 内置表）。
 pub mod exporter_policy;
 
-// NOTE(hand-added): L1a 机械资产清单（从事实摘要派生，见 doc/design/center/
-// agent-work-delivery-plan.md §8.2）。只做机械归并，不做识别（识别在采集侧）。
-// 重新生成控制面代码时需回补本模块。
-pub mod inventory;
-
 // NOTE(hand-added): 采集内容目录（catalog / packs / templates）的装载、校验与
 // 「按面展开」。对应模型 Control.Agent.Content；与 purpose/discovery_policy 同类，
 // 值留 content/、只读不内嵌。重新生成控制面代码时需回补本模块。

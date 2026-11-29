@@ -1,0 +1,12 @@
+-- 下线 L1a 机械资产清单（2026-11-29）。
+--
+-- 软件资产统一在计算区（wist-atlas / field）看：DSNAP 的 `governed_software[]` 由 agentd
+-- 采集、经数据面落到 atlas 的 `software_instance`。网关不再维护一份「从事实摘要机械归并」
+-- 的副本 —— 两套口径迟早漂，而且网关这份没有版本、没有 vendor，价值有限。
+--
+-- 为什么要显式 DROP 而不是只删建表语句：
+--   sqlx 迁移只在**新库**上重跑；已有库里的旧表不会因为删掉 0007 就消失。
+--   0007 本身**保留**（删掉会让已应用的迁移对不上，启动即失败）。
+--
+-- 表是派生数据（随时可由摘要重算），删除不丢事实；事实源 `agent_fact_summary` 不动。
+DROP TABLE IF EXISTS agent_software_inventory;
