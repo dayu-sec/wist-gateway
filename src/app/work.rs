@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 
 use crate::app::content::ContentSet;
-use crate::infra::{StoredAgentFactSummary, StoredOneShotWork};
+use crate::infra::{StoredAgentFactSummary, StoredCustomLogSource, StoredOneShotWork};
 use wist_contracts::capability_report::LogsCapabilities;
 use wist_contracts::work::{
     DROP_IF_CONTAINS_SUBSTRING, OneShotWork, WorkSpec, WorkSpecSource, WorkSpecUnit,
@@ -162,6 +162,92 @@ fn is_subtractive_filter_dimension(missing: &str) -> bool {
         || dimension == wist_contracts::work::FILTER_NAME_NOT_IN
 }
 
+/// 自定义采集目录（`ApplicationLog` 面）的常驻工作 id。
+///
+/// 与其它常驻工作同一口径：一台机器的一个面就一份工作，用确定性 id 让「改一份已有的配置」
+/// 天然幂等（与 `admin_ops::standing_work_id` 同一个拼法）。
+pub fn custom_log_work_id(agent_id: &str) -> String {
+    format!(
+        "work-{agent_id}-{}",
+        wist_contracts::work::CUSTOM_LOG_FAMILY
+    )
+}
+
+/// 把一台主机的**自定义采集目录**物化成工作参数。
+///
+/// 与知识库单元不同：这里没有目录条目，来源全部来自 per-agent 配置（管理 API）。
+/// 能力裁剪与 `materialize_spec` 同一条口径：
+///   * `suffixes` / 新读法缺失 → **裁源**（去掉后缀等于整个目录都采，是放大采集面）；
+///   * `drop_if_contains` 是减法维度，缺了就去掉字段降级（少采不如多采）。
+///
+/// `capabilities = None`（从未上报）按「加法能力缺失」算 —— 否则带 `suffixes` 的 spec
+/// 落到旧 agentd 会被 `deny_unknown_fields` 整份拒收，而页面还显示“已下发”。
+///
+/// 返回值永远是 `Some(spec)` 或 `Err`：没有可用来源时返回 `Err`，调用方据此**撤销**工作，
+/// 而不是发一份空 spec（`Ok(None)` 只是历史形状，本函数不会返回）。
+pub fn materialize_custom_log_spec(
+    sources: &[StoredCustomLogSource],
+    capabilities: Option<&LogsCapabilities>,
+) -> Result<Option<String>, WorkRejection> {
+    // 一个来源一个单元：`input_id = work-{family}-{unit}` 才会稳定 —— 同一单元里增删
+    // 一条来源会让其它来源的 `input_id` 变（后缀序号/无后缀），checkpoint 就接不回原位置。
+    let mut kept: Vec<(String, WorkSpecSource)> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+    for source in sources {
+        let mut candidate = source.work_spec_source();
+        // `None`（从未上报能力）也按「加法能力缺失」算：`.suffixes` 等新字段落到旧 agentd
+        // 会被 `deny_unknown_fields` 整份拒收，不能靠“不知道”蒙过去。
+        let gaps = source.capability_gaps(capabilities);
+        // 减法维度先降级：去掉字段继续采，而不是把这条来源砍掉（与 `materialize_spec` 一致）。
+        if gaps
+            .iter()
+            .any(|item| item.starts_with("drop_if_contains:"))
+        {
+            candidate.drop_if_contains.clear();
+        }
+        let remaining: Vec<String> = gaps
+            .into_iter()
+            .filter(|item| !item.starts_with("drop_if_contains:"))
+            .collect();
+        if !remaining.is_empty() {
+            rejected.push(format!("{}: {}", source.source_id, remaining.join(", ")));
+            continue;
+        }
+        kept.push((source.source_id.clone(), candidate));
+    }
+    if kept.is_empty() {
+        let detail = if rejected.is_empty() {
+            "no custom log source configured".to_string()
+        } else {
+            format!(
+                "this agent does not declare capabilities for [{}]",
+                rejected.join("; ")
+            )
+        };
+        return Err(WorkRejection::Conflict(format!(
+            "no collectable custom log source: {detail}"
+        )));
+    }
+    let spec = WorkSpec {
+        units: kept
+            .into_iter()
+            .map(|(source_id, candidate)| WorkSpecUnit {
+                unit_id: wist_contracts::work::custom_log_unit_id(&source_id),
+                capability: wist_contracts::work::capability::COLLECT_LOGS.to_string(),
+                // 采原文不需要解析规则：数据面今天没有本面规则时走通用 `raw_log` 旁路
+                // （注意：那条旁路不保留 family/unit，见本仓 CHANGELOG 的说明）。
+                rule_ref: "agent_uplink".to_string(),
+                // 读不读得到是文件系统事实，由 agentd 报读失败；这里不写死 root。
+                requires_privilege: "none".to_string(),
+                sources: vec![candidate],
+            })
+            .collect(),
+    };
+    spec.encode()
+        .map(Some)
+        .map_err(|err| WorkRejection::Conflict(format!("failed to encode custom log spec: {err}")))
+}
+
 /// 把选中的单元**物化**成工作参数（`spec` 的内容）。
 ///
 /// 为什么要物化而不是只存一串 `unit_id`：agentd 拿到工作要能直接照做，
@@ -239,6 +325,9 @@ fn materialize_spec(
                 multiline: source.multiline.clone(),
                 // 选源排除项同样属于「这份采集面不该采什么」，跟着单元走。
                 exclude_globs: source.exclude_globs.clone(),
+                // 文件名后缀也是选源结论（目录里哪些算日志），且是**加法**：
+                // 旧 agent 不认识时不能去掉字段降级（那等于整个目录都采），只能裁源。
+                suffixes: source.suffixes.clone(),
                 // W2 的结构化选源同理：namespace / pod 的选择是策展结论，不是 agent 本地偏好。
                 filters: source.filters.clone(),
                 // W4 的噪音行子串：同属“这份采集面不该采什么”，跟单元一起走。
@@ -550,9 +639,11 @@ pub fn overdue_terminal_status(work: &OneShotWork, now_ms: i64) -> Option<&'stat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infra::StoredOneShotWork;
+    use crate::infra::{StoredCustomLogSource, StoredOneShotWork};
     use wist_contracts::capability_report::LogsCapabilities;
-    use wist_contracts::work::{FILE_INPUT_ABSOLUTE_PATH, FILE_INPUT_GLOB};
+    use wist_contracts::work::{
+        FILE_INPUT_ABSOLUTE_PATH, FILE_INPUT_GLOB, SUFFIX_MODE_LITERAL, custom_log_unit_id,
+    };
 
     // 多数用例只关心「摘哪些单元 / spec 形状」，不涉及日志源定位（L1 之前没有候选数据）。
     // 本地同名包装给了空的 `SourceContext`，让用例的意图不被七个参数淹没。
@@ -1928,6 +2019,7 @@ status = "active"
             pattern: String::new(),
             multiline: "none".to_string(),
             exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
             drop_if_contains: Vec::new(),
         };
         let exporter = crate::app::content::UnitSource {
@@ -1938,6 +2030,7 @@ status = "active"
             pattern: String::new(),
             multiline: "none".to_string(),
             exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
             drop_if_contains: Vec::new(),
         };
         assert!(!crate::app::log_source::catalog_source_is_absent(
@@ -1968,6 +2061,7 @@ status = "active"
             pattern: String::new(),
             multiline: "none".to_string(),
             exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
             drop_if_contains: Vec::new(),
         };
         assert!(crate::app::log_source::catalog_source_is_absent(
@@ -2271,5 +2365,90 @@ status = "active"
             .map(|source| source.target.as_str())
             .collect();
         assert_eq!(targets, vec!["/var/log/postgresql/*.csv"]);
+    }
+
+    // ── 自定义采集目录（`ApplicationLog` 面）──
+
+    fn custom_source(source_id: &str, suffixes: &[&str]) -> StoredCustomLogSource {
+        StoredCustomLogSource {
+            agent_id: "agent-1".to_string(),
+            source_id: source_id.to_string(),
+            dir: "/data/logs/myproj".to_string(),
+            suffixes: suffixes.iter().map(|v| v.to_string()).collect(),
+            multiline: "none".to_string(),
+            exclude_globs: Vec::new(),
+            drop_if_contains: Vec::new(),
+            detail: String::new(),
+            updated_by: "admin".to_string(),
+            updated_at: "2026-11-30T00:00:00Z".to_string(),
+        }
+    }
+
+    fn custom_caps() -> LogsCapabilities {
+        LogsCapabilities {
+            file_inputs: vec![
+                FILE_INPUT_ABSOLUTE_PATH.to_string(),
+                FILE_INPUT_GLOB.to_string(),
+            ],
+            suffixes: vec![SUFFIX_MODE_LITERAL.to_string()],
+            ..LogsCapabilities::default()
+        }
+    }
+
+    #[test]
+    fn custom_directories_materialize_one_unit_per_source() {
+        let spec = super::materialize_custom_log_spec(
+            &[
+                custom_source("myproj", &["log"]),
+                custom_source("other", &[]),
+            ],
+            Some(&custom_caps()),
+        )
+        .expect("materializes")
+        .expect("has sources");
+        let spec = WorkSpec::parse(&spec).expect("spec");
+        // 一个来源一个单元：agentd 的 input_id 是 `work-{family}-{unit}`，
+        // 合并成一个单元会让增删来源时 checkpoint 全部失配。
+        assert_eq!(spec.units.len(), 2);
+        let unit = &spec.units[0];
+        assert_eq!(unit.unit_id, custom_log_unit_id("myproj"));
+        assert_eq!(unit.capability, "collect_logs");
+        assert_eq!(unit.sources.len(), 1);
+        assert_eq!(unit.sources[0].kind, "FileGlob");
+        assert_eq!(unit.sources[0].target, "/data/logs/myproj");
+        assert_eq!(unit.sources[0].suffixes, vec!["log".to_string()]);
+        assert_eq!(spec.units[1].unit_id, custom_log_unit_id("other"));
+    }
+
+    #[test]
+    fn a_custom_directory_requiring_an_undeclared_suffix_capability_is_not_dispatched() {
+        // 旧 agentd 不认识 `suffixes`，且去掉后缀等于“整个目录都采”—— 只能裁源，
+        // 不能像 `drop_if_contains` 那样降级。
+        let caps = LogsCapabilities {
+            suffixes: Vec::new(),
+            ..custom_caps()
+        };
+        let err =
+            super::materialize_custom_log_spec(&[custom_source("myproj", &["log"])], Some(&caps))
+                .expect_err("must not dispatch");
+        assert!(err.message().contains("suffixes:literal"), "{err:?}");
+
+        // 不要后缀的那条仍然可派（后缀为空 = 不依赖这项能力）。
+        let spec = super::materialize_custom_log_spec(&[custom_source("plain", &[])], Some(&caps))
+            .expect("materializes")
+            .expect("has sources");
+        assert!(spec.contains("/data/logs/myproj"));
+    }
+
+    #[test]
+    fn a_custom_directory_degrades_drop_if_contains_instead_of_being_dropped() {
+        let mut source = custom_source("myproj", &["log"]);
+        source.drop_if_contains = vec!["noise".to_string()];
+        let caps = custom_caps(); // 没有声明 drop_if_contains
+        let spec = super::materialize_custom_log_spec(&[source], Some(&caps))
+            .expect("materializes")
+            .expect("has sources");
+        assert!(!spec.contains("drop_if_contains"), "{spec}");
+        assert!(spec.contains("\"suffixes\":[\"log\"]"), "{spec}");
     }
 }

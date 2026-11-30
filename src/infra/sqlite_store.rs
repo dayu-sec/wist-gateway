@@ -3716,6 +3716,99 @@ impl Store for SqliteStore {
         Ok(sources.len())
     }
 
+    async fn list_agent_custom_log_sources(
+        &self,
+        agent_id: &str,
+    ) -> StoreResult<Vec<StoredCustomLogSource>> {
+        let rows = sqlx::query(
+            "SELECT agent_id, source_id, dir, suffixes_json, multiline, exclude_globs_json, \
+             drop_if_contains_json, detail, updated_by, updated_at \
+             FROM agent_custom_log_source WHERE agent_id = ?1 ORDER BY source_id",
+        )
+        .bind(agent_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select agent custom log sources"))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(StoredCustomLogSource {
+                    agent_id: column!(row, "agent_id"),
+                    source_id: column!(row, "source_id"),
+                    dir: column!(row, "dir"),
+                    suffixes: deserialize_json_array(
+                        column!(row, "suffixes_json"),
+                        "decode custom log suffixes",
+                    )?,
+                    multiline: column!(row, "multiline"),
+                    exclude_globs: deserialize_json_array(
+                        column!(row, "exclude_globs_json"),
+                        "decode custom log exclude_globs",
+                    )?,
+                    drop_if_contains: deserialize_json_array(
+                        column!(row, "drop_if_contains_json"),
+                        "decode custom log drop_if_contains",
+                    )?,
+                    detail: column!(row, "detail"),
+                    updated_by: column!(row, "updated_by"),
+                    updated_at: column!(row, "updated_at"),
+                })
+            })
+            .collect()
+    }
+
+    async fn upsert_agent_custom_log_source(
+        &self,
+        source: &StoredCustomLogSource,
+    ) -> StoreResult<()> {
+        let suffixes = serialize_json_array(&source.suffixes, "serialize custom log suffixes")?;
+        let exclude_globs =
+            serialize_json_array(&source.exclude_globs, "serialize custom log exclude_globs")?;
+        let drop_if_contains = serialize_json_array(
+            &source.drop_if_contains,
+            "serialize custom log drop_if_contains",
+        )?;
+        sqlx::query(
+            "INSERT INTO agent_custom_log_source (agent_id, source_id, dir, suffixes_json, \
+             multiline, exclude_globs_json, drop_if_contains_json, detail, updated_by, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             ON CONFLICT (agent_id, source_id) DO UPDATE SET \
+             dir = excluded.dir, suffixes_json = excluded.suffixes_json, \
+             multiline = excluded.multiline, exclude_globs_json = excluded.exclude_globs_json, \
+             drop_if_contains_json = excluded.drop_if_contains_json, detail = excluded.detail, \
+             updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+        )
+        .bind(&source.agent_id)
+        .bind(&source.source_id)
+        .bind(&source.dir)
+        .bind(&suffixes)
+        .bind(&source.multiline)
+        .bind(&exclude_globs)
+        .bind(&drop_if_contains)
+        .bind(&source.detail)
+        .bind(&source.updated_by)
+        .bind(&source.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert agent custom log source"))?;
+        Ok(())
+    }
+
+    async fn delete_agent_custom_log_source(
+        &self,
+        agent_id: &str,
+        source_id: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "DELETE FROM agent_custom_log_source WHERE agent_id = ?1 AND source_id = ?2",
+        )
+        .bind(agent_id)
+        .bind(source_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "delete agent custom log source"))?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn get_agent_fact_summary_digest(&self, agent_id: &str) -> StoreResult<Option<String>> {
         let row = sqlx::query("SELECT content_digest FROM agent_fact_summary WHERE agent_id = ?1")
             .bind(agent_id)
@@ -8345,6 +8438,87 @@ mod tests {
         assert!(
             store
                 .list_agent_log_sources("agent-a")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn upserts_lists_and_deletes_custom_log_sources() {
+        let store = store().await;
+        assert!(
+            store
+                .list_agent_custom_log_sources("agent-a")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let source = StoredCustomLogSource {
+            agent_id: "agent-a".to_string(),
+            source_id: "myproj".to_string(),
+            dir: "/data/logs/myproj".to_string(),
+            suffixes: vec!["log".to_string(), ".txt".to_string()],
+            multiline: "none".to_string(),
+            exclude_globs: vec!["/data/logs/myproj/*.gz".to_string()],
+            drop_if_contains: vec!["noise".to_string()],
+            detail: "business app logs".to_string(),
+            updated_by: "admin".to_string(),
+            updated_at: "2026-11-30T00:00:00Z".to_string(),
+        };
+        store.upsert_agent_custom_log_source(&source).await.unwrap();
+        assert_eq!(
+            store
+                .list_agent_custom_log_sources("agent-a")
+                .await
+                .unwrap(),
+            vec![source.clone()]
+        );
+
+        // 同一 `source_id` 再写即覆盖（不是多一行）。
+        let updated = StoredCustomLogSource {
+            dir: "/data/logs/myproj2".to_string(),
+            suffixes: vec!["out".to_string()],
+            updated_at: "2026-11-30T00:01:00Z".to_string(),
+            ..source.clone()
+        };
+        store
+            .upsert_agent_custom_log_source(&updated)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_agent_custom_log_sources("agent-a")
+                .await
+                .unwrap(),
+            vec![updated]
+        );
+
+        // 别的机器看不到这条。
+        assert!(
+            store
+                .list_agent_custom_log_sources("agent-b")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(
+            store
+                .delete_agent_custom_log_source("agent-a", "myproj")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_agent_custom_log_source("agent-a", "myproj")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_agent_custom_log_sources("agent-a")
                 .await
                 .unwrap()
                 .is_empty()

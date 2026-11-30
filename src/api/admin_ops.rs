@@ -948,6 +948,18 @@ async fn grant_standing_work(
             .into_response();
         }
     };
+    // `ApplicationLog` 没有知识库单元：它的来源是「这台机器的自定义采集目录」。
+    // 走错入口只会得到一条「模板里没有这个面」的费解报错 —— 直接指到正确端点。
+    if family == wist_contracts::work::CUSTOM_LOG_FAMILY {
+        return ApiError::bad_request(
+            codes::CUSTOM_LOG_SOURCE_INVALID,
+            format!(
+                "{family} 由自定义采集目录驱动，请用 \
+                 PUT /api/v1/admin/agents/{{agent_id}}/custom-log-sources/{{source_id}} 配置（不要直接授权该面）"
+            ),
+        )
+        .into_response();
+    }
     let classification = match state.store.get_agent_classification(agent_id).await {
         Ok(classification) => classification,
         Err(err) => {

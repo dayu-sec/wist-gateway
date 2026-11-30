@@ -73,6 +73,10 @@ pub const FAMILIES: &[&str] = &[
     // 容器运行指标（每容器一条序列；平台 linux）。与 `HostMetrics`（整机）粒度不同，
     // 与 `ContainerWorkload`（容器 stdout 日志）是两类内容。
     "ContainerMetrics",
+    // 应用日志（自定义采集目录）：**没有知识库单元** —— 采集目录由管理 API 按主机配置，
+    // 网关物化成一个固定单元 `application-log`。描述“业务应用自己的日志”，
+    // 与 `MiscSystem`（系统杂项）量级/保留期/消费者都不同，所以单开一面。
+    "ApplicationLog",
 ];
 /// 只在 macOS 出现的面（照 `families.mju` 的分类）。**仅用于旧包回落**：
 /// 带 `[[families]]` 的包按词表里的 `platforms` 判，不看这里。
@@ -323,6 +327,9 @@ struct SourceRow {
     /// 从文件族匹配集里剔掉的绝对路径 glob（默认空，只对 `FileGlob` 有意义）。
     #[serde(default)]
     exclude_globs: Vec<String>,
+    /// 只采文件名命中这些后缀的文件（默认空，只对 `FileGlob` 有意义）。
+    #[serde(default)]
+    suffixes: Vec<String>,
     /// 容器选源的结构化过滤器（默认空，只对容器选源有意义）。
     #[serde(default)]
     filters: ContainerFilters,
@@ -438,6 +445,8 @@ pub struct UnitSource {
     pub multiline: String,
     /// 从匹配集里剔掉的绝对路径 glob；空 = 不排除。
     pub exclude_globs: Vec<String>,
+    /// 只采文件名命中这些后缀的文件；空 = 不按后缀筛。
+    pub suffixes: Vec<String>,
     /// 容器选源的结构化过滤器（namespace / pod）；空 = 不过滤。
     pub filters: ContainerFilters,
     /// 含这些子串的记录整条丢弃；空 = 不丢。
@@ -644,6 +653,7 @@ fn build_content(
                         pattern: source.pattern.unwrap_or_default(),
                         multiline: source.multiline,
                         exclude_globs: source.exclude_globs,
+                        suffixes: source.suffixes,
                         filters: source.filters,
                         drop_if_contains: source.drop_if_contains,
                     })
@@ -1023,6 +1033,18 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
             return Err(invalid(format!(
                 "unit {id}: exclude_globs expects absolute paths, got {bad:?}"
             )));
+        }
+        // 后缀（加法选源）：只对可读文件有意义，且必须是**字面文件名尾巴**而不是 pattern。
+        if !source.suffixes.is_empty() {
+            if source.kind != "FileGlob" {
+                return Err(invalid(format!(
+                    "unit {id}: source {} cannot declare suffixes (只对 FileGlob 有意义)",
+                    source.kind
+                )));
+            }
+            if let Err(reason) = wist_contracts::work::validate_suffixes(&source.suffixes) {
+                return Err(invalid(format!("unit {id}: {reason}")));
+            }
         }
         // 容器过滤器（W2）：结构化选源，只对**容器选源根**下的来源有意义。
         //
@@ -2636,6 +2658,7 @@ target = "/var/log/x.log"
                 pattern: None,
                 multiline: "none".to_string(),
                 exclude_globs: Vec::new(),
+                suffixes: Vec::new(),
                 drop_if_contains: Vec::new(),
             }],
         }
@@ -4207,6 +4230,48 @@ target = "/var/log/x.log"
                 .contains(&"/var/log/containers/*.log".to_string()),
             "文件族不参与探测白名单（同 W1）"
         );
+    }
+
+    // ── 自定义采集目录：文件名后缀（`suffixes`）────────────────────
+
+    #[test]
+    fn loads_suffixes_on_a_directory_source() {
+        let catalog = container_unit_with(
+            "[[units.sources]]\n\
+             kind = \"FileGlob\"\n\
+             target = \"/data/logs/myproj\"\n\
+             suffixes = [\"log\", \".txt\"]\n",
+        );
+        let set = parse_with(&catalog, PACKS, TEMPLATES).expect("suffixes accepted");
+        let unit = set
+            .units()
+            .find(|unit| unit.unit_id == "linux-container-stdout")
+            .expect("container unit");
+        assert_eq!(
+            unit.sources[0].suffixes,
+            vec!["log".to_string(), ".txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn rejects_suffixes_that_are_patterns_or_on_a_non_file_source() {
+        let globbed = container_unit_with(
+            "[[units.sources]]\n\
+             kind = \"FileGlob\"\n\
+             target = \"/data/logs/myproj\"\n\
+             suffixes = [\"*.log\"]\n",
+        );
+        let err = parse_with(&globbed, PACKS, TEMPLATES).expect_err("suffix with glob meta");
+        assert!(err.to_string().contains("suffixes"), "{err}");
+
+        let exporter = container_unit_with(
+            "[[units.sources]]\n\
+             kind = \"Exporter\"\n\
+             target = \"journalctl-kernel\"\n\
+             suffixes = [\"log\"]\n",
+        );
+        let err = parse_with(&exporter, PACKS, TEMPLATES).expect_err("suffix on exporter");
+        assert!(err.to_string().contains("cannot declare suffixes"), "{err}");
     }
 
     // ── W4：噪音行丢弃（`drop_if_contains`）────────────────────────

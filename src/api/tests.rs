@@ -17908,6 +17908,165 @@ async fn a_log_source_override_outside_roots_is_rejected() {
     assert_eq!(view["sources"].as_array().map(Vec::len), Some(0), "{view}");
 }
 
+/// 给 API 用例准备一台“已上报能力”的 agent：自定义采集目录要求 agent 声明后缀能力。
+async fn seed_custom_log_capabilities(env: &TestEnv) {
+    let caps = wist_contracts::capability_report::LogsCapabilities {
+        file_inputs: vec!["absolute-path".to_string()],
+        suffixes: vec![wist_contracts::work::SUFFIX_MODE_LITERAL.to_string()],
+        ..Default::default()
+    };
+    assert!(
+        env.store
+            .record_agent_status(&crate::infra::AgentStatusUpdate {
+                agent_id: "agent-node-a",
+                instance_id: "inst-1",
+                boot_id: "boot-1",
+                version: "0.48.0",
+                last_seen_at: "2026-11-30T00:00:00Z",
+                memory_bytes: None,
+                cpu_percent: None,
+                cpu_cores: None,
+                admin_latency_ms: None,
+                discovery_policy_version: None,
+                work_state_changes: None,
+                local_work: None,
+                uplink_state: None,
+                logs_capabilities: Some(caps),
+                investigation_capabilities: None,
+                exec_capabilities: None,
+            })
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_custom_log_directory_becomes_application_log_work() {
+    let env = TestEnv::new().await;
+    linux_agent_classified(&env, "LinuxHost").await;
+    seed_custom_log_capabilities(&env).await;
+    let uri = "/api/v1/admin/agents/agent-node-a/custom-log-sources";
+
+    // 目录 + 可选后缀。
+    let response = send_admin(
+        &env,
+        "PUT",
+        &format!("{uri}/myproj"),
+        Some(serde_json::json!({
+            "dir": "/data/logs/myproj",
+            "suffixes": ["log", ".txt"],
+            "detail": "业务应用日志"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["work_status"], "active", "{body}");
+
+    // 列表把配置与 roots 一并给出，并标明该面工作已生效。
+    let response = send_admin(&env, "GET", uri, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(view["work_status"], "active", "{view}");
+    assert!(view["allowed_source_roots"].as_array().is_some(), "{view}");
+    assert_eq!(view["sources"].as_array().map(Vec::len), Some(1), "{view}");
+    assert_eq!(view["sources"][0]["source_id"], "myproj");
+    assert_eq!(view["sources"][0]["dir"], "/data/logs/myproj");
+    assert_eq!(view["sources"][0]["suffixes"][0], "log");
+
+    // 派下去的常驻工作：面是 `ApplicationLog`、单元是 `application-log-<source_id>`，来源带后缀。
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    let work = works
+        .iter()
+        .find(|work| work.family == "ApplicationLog")
+        .expect("custom log work");
+    assert_eq!(work.status, "active");
+    let spec = wist_contracts::work::WorkSpec::parse(&work.spec).expect("spec");
+    assert_eq!(spec.units.len(), 1);
+    assert_eq!(
+        spec.units[0].unit_id,
+        wist_contracts::work::custom_log_unit_id("myproj")
+    );
+    assert_eq!(spec.units[0].sources[0].target, "/data/logs/myproj");
+    assert_eq!(
+        spec.units[0].sources[0].suffixes,
+        vec!["log".to_string(), ".txt".to_string()]
+    );
+
+    // 删掉最后一条：工作转 revoked，不再让 agent 持有空目录采集。
+    let response = send_admin(&env, "DELETE", &format!("{uri}/myproj"), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["work_status"], "revoked", "{body}");
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    let work = works
+        .iter()
+        .find(|work| work.family == "ApplicationLog")
+        .expect("custom log work stays for trace");
+    assert_eq!(work.status, "revoked");
+}
+
+#[tokio::test]
+async fn a_custom_log_directory_outside_roots_or_with_a_glob_suffix_is_rejected() {
+    let env = TestEnv::new().await;
+    linux_agent_classified(&env, "LinuxHost").await;
+    let uri = "/api/v1/admin/agents/agent-node-a/custom-log-sources";
+
+    let response = send_admin(
+        &env,
+        "PUT",
+        &format!("{uri}/myproj"),
+        Some(serde_json::json!({ "dir": "/etc/myproj" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "custom_log_source_invalid", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("allowed_source_roots")),
+        "{body}"
+    );
+
+    // 后缀是字面尾巴，不是 pattern。
+    let response = send_admin(
+        &env,
+        "PUT",
+        &format!("{uri}/myproj"),
+        Some(serde_json::json!({ "dir": "/data/logs/myproj", "suffixes": ["*.log"] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // 配置没落库。
+    let response = send_admin(&env, "GET", uri, None).await;
+    let view: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(view["sources"].as_array().map(Vec::len), Some(0), "{view}");
+
+    // 还没上报能力（旧 agentd / 刚注册窗口）时，带后缀的配置直接 409：
+    // 存下去只会变成「页面显示已配置、agent 整份拒收」的幽灵配置。
+    let response = send_admin(
+        &env,
+        "PUT",
+        &format!("{uri}/myproj"),
+        Some(serde_json::json!({ "dir": "/data/logs/myproj", "suffixes": ["log"] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(
+        body["error"]["code"], "custom_log_source_unsupported",
+        "{body}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("suffixes:literal")),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn a_log_source_override_rejects_bad_service_or_source_ref() {
     let env = TestEnv::new().await;

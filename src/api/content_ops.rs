@@ -79,6 +79,9 @@ struct UnitSourceView {
     /// 选源排除项（空则不输出，保持旧响应的字节不变）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     exclude_globs: Vec<String>,
+    /// 文件名后缀筛选（空则不输出，与 `exclude_globs` 同一纪律）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    suffixes: Vec<String>,
     /// 容器选源过滤器（空则不输出，与 `exclude_globs` 同一纪律）。
     #[serde(skip_serializing_if = "ContainerFilters::is_empty")]
     filters: ContainerFilters,
@@ -174,6 +177,7 @@ pub async fn view_content(
                     target: source.target.clone(),
                     multiline: source.multiline.clone(),
                     exclude_globs: source.exclude_globs.clone(),
+                    suffixes: source.suffixes.clone(),
                     filters: source.filters.clone(),
                     drop_if_contains: source.drop_if_contains.clone(),
                     executable: is_collectable_source(
@@ -274,6 +278,7 @@ mod tests {
             target: "/var/log/containers/*.log".to_string(),
             multiline: "none".to_string(),
             exclude_globs,
+            suffixes: Vec::new(),
             filters,
             drop_if_contains: Vec::new(),
             executable: true,

@@ -3,6 +3,46 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.62.0-alpha] - 2026-11-30
+
+### 新增（自定义采集目录 → `ApplicationLog` 面）
+
+- **新端点**（仅 API、不做界面）：
+  - `GET    /api/v1/admin/agents/{agent_id}/custom-log-sources`
+  - `PUT    /api/v1/admin/agents/{agent_id}/custom-log-sources/{source_id}`
+  - `DELETE /api/v1/admin/agents/{agent_id}/custom-log-sources/{source_id}`
+
+  一条配置 = 一个采集目录（必须在 `[collection] allowed_source_roots` 内）+ 可选
+  `suffixes` / `multiline` / `exclude_globs` / `drop_if_contains`。幂等写（同 `source_id` 覆盖）。
+- **配置即授权**：写入/删除会**同步**物化 `ApplicationLog` 面的常驻工作
+  （**一个目录一个单元**：`application-log-<source_id>`，`rule_ref = agent_uplink`）。
+  拆单元是为了让 agentd 的 `input_id` 稳定：同一单元里增删来源会让其它来源从头 tail、
+  丢掉停机期间的字节。最后一条删完，工作转 `revoked`。
+- **能力不齐就不落库**：旧 agentd 不认 `suffixes`（或读法）时写入直接 409，并点名缺的能力。
+  **未上报能力（`None`）也按缺算**加法能力 —— 否则会存下一条“页面显示已配置、agent
+  整份拒收”的幽灵配置（`drop_if_contains` 这类减法维度仍按降级处理）。
+- 写入顺序是「先校验/物化、再落库」，保存工作失败时回滚该条配置 —— 避免“保存成功但没下发”。
+- **知识库 `UnitSource.suffixes`**：策展侧也能给目录 / glob 来源加文件名后缀（装载期校验
+  字面后缀、拒绝通配）；派活时与自定义目录走**同一个** wire 字段。
+- 通用授权接口拒绝直接授权 `ApplicationLog`（指向 custom-log-sources，避免“模板里没这个面”的误报）。
+
+### 兼容性
+
+- `WorkSpecSource.suffixes` 是新字段：旧 agentd 会整份拒收，所以派活前按
+  `LogsCapabilities.suffixes` **裁源**（不是去字段降级）。
+### 已知缺口（数据面）
+
+- 数据面**还没有 `ApplicationLog` 的 WPL/OML**：本面的 `LOGRAW` 帧会落到 `raw_log` 的
+  `#[no_match]` 旁路，那条 OML **只输出 `raw_msg`/`log_type`，不保留 `family`/`unit`**；
+  若该 sink 接到网关 `/api/v1/ingest/agent-logs`，会因缺 `agent_id` 被 400 拒收。
+  即：采集与上行通了，但“记录归属 ApplicationLog”这件事要等数据面补规则/OML/sink。
+  上线前需要同批补 `application_log` 的 WPL/OML + sink 路由，或明确接受只落 `raw_log`。
+
+### 兼容性
+
+- `WorkSpecSource.suffixes` 是新字段：旧 agentd 会整份拒收，所以派活前按
+  `LogsCapabilities.suffixes` **裁源**（不是去字段降级）。
+- **升级顺序：先升网关，再升 agentd**（agentd 0.48 的状态报文带新能力字段，旧网关拒收）。
 ## [0.61.0-alpha] - 2026-11-29
 
 ### 移除（资产清单下线，改由数据面走 atlas）

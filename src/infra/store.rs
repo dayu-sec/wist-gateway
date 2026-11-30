@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use wist_api::status::AgentWorkStateChange;
+use wist_contracts::capability_report::LogsCapabilities;
 // `pub use`：SQLite 后端用 `use super::store::*` 取领域类型（与 `StoreError` 同理）。
 pub use wist_contracts::work::{OneShotWork, StandingWork};
 pub use wist_error::{StoreError, StoreReason};
@@ -865,6 +866,99 @@ impl StoredLogSource {
     /// 是不是人工覆盖。覆盖永远排在最前面（§6.2）。
     pub fn is_override(&self) -> bool {
         self.origin == "override"
+    }
+}
+
+/// 一台机器的一条**自定义采集目录**。
+///
+/// 与 [`StoredLogSource`] 的分工：那个回答「某个已知服务的日志目录在哪」（目录随解析变化）；
+/// 这个是「额外要采哪个目录」—— 目录本身就是配置对象，没有 service 概念。
+///
+/// 派活时物化成一条 `FileGlob` 来源（`target = dir` + `suffixes`），挂在
+/// `ApplicationLog` 面的 `/application-log` 单元下。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredCustomLogSource {
+    pub agent_id: String,
+    /// 人给的稳定标识，同一台机器内唯一（再写即覆盖）。
+    pub source_id: String,
+    /// 采集**目录**（绝对路径，落在 `allowed_source_roots` 内）。
+    pub dir: String,
+    /// 只采文件名命中这些后缀的文件（空 = 不按后缀筛）。
+    pub suffixes: Vec<String>,
+    /// 读法（`none` / `indented` / …）。
+    pub multiline: String,
+    /// 从匹配集里剔掉的绝对路径 glob。
+    pub exclude_globs: Vec<String>,
+    /// 噪音行子串。
+    pub drop_if_contains: Vec<String>,
+    /// 人给的备注。
+    pub detail: String,
+    /// 最后写入的操作者。
+    pub updated_by: String,
+    /// 网关写入时刻。
+    pub updated_at: String,
+}
+
+impl StoredCustomLogSource {
+    /// 与这台已上报能力的 agent 的**原始**差距（含 `drop_if_contains:*`）。
+    ///
+    /// 用与目录装载期**同一份**能力判据（`missing_log_capabilities`）—— 两边各写一套
+    /// 就会「网关说可以、agent 报 unsupported」。减法维度是否降级由调用方决定：
+    /// 物化时去掉字段（见 `materialize_custom_log_spec`），校验/展示时不算缺。
+    pub fn missing_capabilities(&self, declared: &LogsCapabilities) -> Vec<String> {
+        wist_contracts::work::missing_log_capabilities(&self.work_spec_source(), declared)
+            .unwrap_or_default()
+    }
+
+    /// 这条配置依赖的**加法**能力（未上报能力时按缺失处理）。
+    ///
+    /// 为什么未知要算缺：`WorkSpecSource.suffixes` / 新读法都是 `deny_unknown_fields` 的
+    /// 新字段，旧 agentd 收到会**整份拒收**（不是少采一条）。而 `drop_if_contains` 是减法，
+    /// 网关会去掉字段降级，不算缺。
+    pub fn additive_capabilities(&self) -> Vec<String> {
+        let mut needed = Vec::new();
+        if !self.suffixes.is_empty() {
+            needed.push(format!(
+                "suffixes:{}",
+                wist_contracts::work::SUFFIX_MODE_LITERAL
+            ));
+        }
+        if self.multiline != "none" {
+            needed.push(format!("multiline_modes:{}", self.multiline));
+        }
+        needed
+    }
+
+    /// 与这台 agent 的能力差距（空 = 能承接）；用于**物化**（含可降级的减法维度）。
+    ///
+    /// `declared = None`（从未上报）时只看加法能力：减法维度不需要它。
+    pub fn capability_gaps(&self, declared: Option<&LogsCapabilities>) -> Vec<String> {
+        match declared {
+            Some(declared) => self.missing_capabilities(declared),
+            None => self.additive_capabilities(),
+        }
+    }
+
+    /// 校验 / 展示用的差距：**减法维度不算缺**（网关会去掉字段降级，来源照采）。
+    pub fn dispatch_gaps(&self, declared: Option<&LogsCapabilities>) -> Vec<String> {
+        self.capability_gaps(declared)
+            .into_iter()
+            .filter(|gap| !gap.starts_with("drop_if_contains:"))
+            .collect()
+    }
+
+    /// 物化成 wire 形态的一条来源（能力判定与派活看的是**同一份**，字段一字不差）。
+    pub fn work_spec_source(&self) -> wist_contracts::work::WorkSpecSource {
+        wist_contracts::work::WorkSpecSource {
+            kind: "FileGlob".to_string(),
+            target: self.dir.clone(),
+            multiline: self.multiline.clone(),
+            exclude_globs: self.exclude_globs.clone(),
+            suffixes: self.suffixes.clone(),
+            filters: Default::default(),
+            drop_if_contains: self.drop_if_contains.clone(),
+        }
     }
 }
 
@@ -1966,6 +2060,25 @@ pub trait Store: Send + Sync + fmt::Debug {
         agent_id: &str,
         sources: &[StoredLogSource],
     ) -> StoreResult<usize>;
+
+    /// 读这台机器的全部**自定义采集目录**（按 `source_id` 稳定排序）。
+    async fn list_agent_custom_log_sources(
+        &self,
+        agent_id: &str,
+    ) -> StoreResult<Vec<StoredCustomLogSource>>;
+
+    /// 写入/覆盖一条自定义采集目录（`(agent_id, source_id)` 唯一）。
+    async fn upsert_agent_custom_log_source(
+        &self,
+        source: &StoredCustomLogSource,
+    ) -> StoreResult<()>;
+
+    /// 删一条自定义采集目录；返回是否真的删掉了。
+    async fn delete_agent_custom_log_source(
+        &self,
+        agent_id: &str,
+        source_id: &str,
+    ) -> StoreResult<bool>;
 
     /// 读取用途建议；未算过返回 `None`。
     async fn get_purpose_suggestion(

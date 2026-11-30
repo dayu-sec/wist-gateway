@@ -1,0 +1,680 @@
+//! 自定义采集目录的管理面 API（`ApplicationLog` 面，仅 API、不做界面）。
+//!
+//! ## 它回答什么问题
+//!
+//! 「这台机器上有一批**自己的应用日志**（`/data/logs/myproj` 那种），按后缀区分正文与归档，
+//! 我要把它们采回来」——目录不是知识库里的已知服务，也没有进程证据可反推，只能由人显式指定。
+//!
+//! ## 为什么不复用 `log-sources`
+//!
+//! `log-sources` 是「某个**已知服务**的日志目录在哪」的候选（`service` 是封闭词表，
+//! 目录随解析变化）。这里的对象是「额外要采哪个目录」：没有 service、一台机器可以有
+//! 多条、目录本身就是配置。两者混在一张表里会让「删覆盖即回落解析值」的语义失效。
+//!
+//! ## 三条硬规矩
+//!
+//! 1. **不能越权**：`dir` 必须落在 `[collection] allowed_source_roots` 内 —— 写入时就拒（400）。
+//!    要采 roots 外的东西是**策略级变更**（改网关配置），不是单机例外。
+//! 2. **能力不齐就不落库**：旧 agentd 不认识 `suffixes` 会把整份 spec 当未知字段拒收；
+//!    写入时先按这台 agent 自报的能力判一次，缺能力就 409 并点名，而不是存下来等派活失败。
+//! 3. **配置即授权**：写/删这条配置会**同步**物化 `ApplicationLog` 面的常驻工作
+//!    （`unit_id = application-log`）。没有来源时工作转为 `revoked`，不会给 agent 发空 spec。
+//!
+//! 目录/后缀/读法的形状判据与知识库装载期、agentd 本机校验**共用契约里那一份**
+//! （`wist_contracts::work`），避免出现「页面能填、agentd 不认」。
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::api::ApiState;
+use crate::api::admin_auth::require_admin_bearer;
+use crate::api::admin_ops::agent_not_found_response;
+use crate::api::codes;
+use crate::api::error::ApiError;
+use crate::api::rate_limit;
+use crate::app::log_source::{is_under_roots, normalize_dir};
+use crate::app::work as work_rules;
+use crate::infra::{StandingWork, StoredCustomLogSource};
+use wist_contracts::work::CUSTOM_LOG_FAMILY;
+
+/// `source_id` 的形状：`[a-z0-9][a-z0-9-]{0,63}`；返回 **trim 后**的值（落库也用它）。
+///
+/// 它进工作单元的 id（`application-log-<source_id>`）与排障文案，写错一个字符就是
+/// 「多出一条永不生效的配置」。
+fn validate_source_id(source_id: &str) -> Result<String, String> {
+    let value = source_id.trim();
+    if value.is_empty() {
+        return Err("source_id 不能为空（如 myproj）".to_string());
+    }
+    if value.len() > 64 {
+        return Err("source_id 过长（≤ 64）".to_string());
+    }
+    let mut chars = value.chars();
+    let first = chars.next().expect("non-empty");
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return Err(format!("source_id 必须以小写字母或数字开头，got {value:?}"));
+    }
+    if !value
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+    {
+        return Err(format!(
+            "source_id 只允许小写字母、数字与 `-`，got {value:?}"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CustomLogSourceView {
+    pub agent_id: String,
+    pub source_id: String,
+    pub dir: String,
+    pub suffixes: Vec<String>,
+    pub multiline: String,
+    pub exclude_globs: Vec<String>,
+    pub drop_if_contains: Vec<String>,
+    pub detail: String,
+    pub updated_by: String,
+    pub updated_at: String,
+    /// 这台 agent 现在能不能承接这条配置（缺的能力名；空 = 能）。
+    ///
+    /// 未上报能力的旧 agentd 会把**加法**能力（后缀 / 新读法）报成缺 ——
+    /// 那正是它收到会被整份拒收的那部分，不能假装“不知道 = 没事”。
+    pub missing_capabilities: Vec<String>,
+}
+
+impl CustomLogSourceView {
+    fn new(
+        source: &StoredCustomLogSource,
+        capabilities: Option<&wist_contracts::capability_report::LogsCapabilities>,
+    ) -> Self {
+        Self {
+            agent_id: source.agent_id.clone(),
+            source_id: source.source_id.clone(),
+            dir: source.dir.clone(),
+            suffixes: source.suffixes.clone(),
+            multiline: source.multiline.clone(),
+            exclude_globs: source.exclude_globs.clone(),
+            drop_if_contains: source.drop_if_contains.clone(),
+            detail: source.detail.clone(),
+            updated_by: source.updated_by.clone(),
+            updated_at: source.updated_at.clone(),
+            missing_capabilities: source.dispatch_gaps(capabilities),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CustomLogSourceList {
+    pub agent_id: String,
+    /// 当前策略下允许的目录 roots —— 一并返回，省得人填了才被 400 打回来。
+    pub allowed_source_roots: Vec<String>,
+    /// `ApplicationLog` 面的常驻工作状态：`none` / `active` / `revoked`。
+    pub work_status: String,
+    pub sources: Vec<CustomLogSourceView>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertCustomLogSourceRequest {
+    /// 采集目录（绝对路径，必须在 roots 内）。
+    pub dir: String,
+    /// 只采文件名命中这些后缀的文件（可带前导点；默认空 = 不按后缀筛）。
+    #[serde(default)]
+    pub suffixes: Vec<String>,
+    /// 读法（默认 `none`）。
+    #[serde(default = "default_multiline")]
+    pub multiline: String,
+    /// 从匹配集里剔掉的绝对路径 glob（默认空）。
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    /// 噪音行子串（默认空）。
+    #[serde(default)]
+    pub drop_if_contains: Vec<String>,
+    /// 人给的备注（可选）。
+    #[serde(default)]
+    pub detail: String,
+}
+
+fn default_multiline() -> String {
+    "none".to_string()
+}
+
+/// 排除项的条数 / 长度上限：它是 spec 的一部分，会随每次 poll 下发，
+/// 不设上限等于让一份配置无限膨胀报文。
+const MAX_EXCLUDE_GLOBS: usize = 32;
+const MAX_EXCLUDE_GLOB_BYTES: usize = 1024;
+
+/// `GET /api/v1/admin/agents/{agent_id}/custom-log-sources`
+pub async fn list_custom_log_sources(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Path(agent_id): Path<String>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    if let Some(response) = agent_not_found_response(&state, &agent_id).await {
+        return response;
+    }
+    let capabilities = match load_capabilities(&state, &agent_id).await {
+        Ok(capabilities) => capabilities,
+        Err(response) => return response,
+    };
+    let sources = match state.store.list_agent_custom_log_sources(&agent_id).await {
+        Ok(sources) => sources,
+        Err(err) => {
+            return ApiError::internal(
+                codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+                "failed to load custom log sources",
+                err,
+            )
+            .into_response();
+        }
+    };
+    let work_status = match custom_log_work(&state, &agent_id).await {
+        Ok(work) => work
+            .map(|work| work.status)
+            .unwrap_or_else(|| "none".to_string()),
+        Err(err) => {
+            return ApiError::internal(
+                codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+                "failed to load custom log work",
+                err,
+            )
+            .into_response();
+        }
+    };
+    Json(CustomLogSourceList {
+        agent_id,
+        allowed_source_roots: state.config.allowed_source_roots.clone(),
+        work_status,
+        sources: sources
+            .iter()
+            .map(|source| CustomLogSourceView::new(source, capabilities.as_ref()))
+            .collect(),
+    })
+    .into_response()
+}
+
+/// `PUT /api/v1/admin/agents/{agent_id}/custom-log-sources/{source_id}`
+///
+/// 幂等：同一 `source_id` 再写即覆盖。写完立刻同步该面的常驻工作。
+///
+/// 顺序刻意是「**先把能失败的事做完，再落库**」：能力校验、目录校验、物化 spec
+/// 全在写之前；写库之后只剩保存工作这一步，失败时回滚这条配置（见下）。
+/// 反过来（先写库再物化）会留下「有配置、没工作」的幽灵态。
+pub async fn put_custom_log_source(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Path((agent_id, source_id)): Path<(String, String)>,
+    Json(input): Json<UpsertCustomLogSourceRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    if let Some(response) = agent_not_found_response(&state, &agent_id).await {
+        return response;
+    }
+    let invalid = |message: String| {
+        ApiError::bad_request(codes::CUSTOM_LOG_SOURCE_INVALID, message).into_response()
+    };
+    let source_id = match validate_source_id(&source_id) {
+        Ok(source_id) => source_id,
+        Err(message) => return invalid(message),
+    };
+    let dir = match normalize_dir(&input.dir) {
+        Ok(dir) => dir,
+        Err(message) => return invalid(message),
+    };
+    if !is_under_roots(&dir, &state.config.allowed_source_roots) {
+        return invalid(format!(
+            "目录 {dir} 不在 allowed_source_roots {:?} 内（要采这里请改网关 [collection] 配置）",
+            state.config.allowed_source_roots
+        ));
+    }
+    // 目录本身是 symlink 时按**真实路径**再判一次 roots：`/data/logs/app -> /etc`
+    // 只做词法判断会放行。目录还不存在（刚部署）时跳过，由 agentd 报读失败。
+    if let Ok(resolved) = tokio::fs::canonicalize(&dir).await {
+        let resolved = resolved.display().to_string();
+        if !is_under_roots(&resolved, &state.config.allowed_source_roots) {
+            return invalid(format!(
+                "目录 {dir} 实际指向 {resolved}，不在 allowed_source_roots {:?} 内",
+                state.config.allowed_source_roots
+            ));
+        }
+    }
+    if let Err(reason) = wist_contracts::work::validate_suffixes(&input.suffixes) {
+        return invalid(reason);
+    }
+    if !wist_contracts::work::MULTILINE_MODES.contains(&input.multiline.as_str()) {
+        return invalid(format!(
+            "multiline {:?} 不在词表 {:?} 里",
+            input.multiline,
+            wist_contracts::work::MULTILINE_MODES
+        ));
+    }
+    if input.exclude_globs.len() > MAX_EXCLUDE_GLOBS {
+        return invalid(format!("exclude_globs 条数过多（≤ {MAX_EXCLUDE_GLOBS}）"));
+    }
+    for pattern in &input.exclude_globs {
+        if !pattern.starts_with('/') {
+            return invalid(format!("exclude_globs 必须是绝对路径，got {pattern:?}"));
+        }
+        if pattern.chars().any(char::is_control) {
+            return invalid(format!("exclude_globs 不能含控制字符，got {pattern:?}"));
+        }
+        if pattern.len() > MAX_EXCLUDE_GLOB_BYTES {
+            return invalid(format!(
+                "exclude_globs 过长（单条 ≤ {MAX_EXCLUDE_GLOB_BYTES} 字节）"
+            ));
+        }
+    }
+    if let Err(reason) = wist_contracts::work::validate_drop_if_contains(&input.drop_if_contains) {
+        return invalid(reason);
+    }
+    let detail = input.detail.trim();
+    if detail.chars().count() > 512 {
+        return invalid("detail 过长（≤ 512 字符）".to_string());
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let source = StoredCustomLogSource {
+        agent_id: agent_id.clone(),
+        source_id: source_id.clone(),
+        dir,
+        suffixes: input.suffixes,
+        multiline: input.multiline,
+        exclude_globs: input.exclude_globs,
+        drop_if_contains: input.drop_if_contains,
+        detail: if detail.is_empty() {
+            "admin custom log source".to_string()
+        } else {
+            detail.to_string()
+        },
+        updated_by: "admin".to_string(),
+        updated_at: now,
+    };
+
+    let capabilities = match load_capabilities(&state, &agent_id).await {
+        Ok(capabilities) => capabilities,
+        Err(response) => return response,
+    };
+    // 能力不齐就不落库：旧 agentd 收到 `suffixes` 会整份拒收，存下来只会变成一条
+    // 「页面显示已配置、机器一条都不采」的幽灵配置。未上报能力（None）时按缺算。
+    let gaps = source.dispatch_gaps(capabilities.as_ref());
+    if !gaps.is_empty() {
+        return ApiError::conflict(
+            codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
+            format!(
+                "this agent does not declare capabilities for [{}]（先升级 agentd，或去掉后缀/读法）",
+                gaps.join(", ")
+            ),
+        )
+        .into_response();
+    }
+
+    let existing_sources = match state.store.list_agent_custom_log_sources(&agent_id).await {
+        Ok(sources) => sources,
+        Err(err) => {
+            return ApiError::internal(
+                codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+                "failed to load custom log sources",
+                err,
+            )
+            .into_response();
+        }
+    };
+    let previous = existing_sources
+        .iter()
+        .find(|existing| existing.source_id == source.source_id)
+        .cloned();
+    // 物化在写库**之前**：这一步会因能力/编码失败，放在后面就会留下幽灵配置。
+    let prospective: Vec<StoredCustomLogSource> = existing_sources
+        .into_iter()
+        .filter(|existing| existing.source_id != source.source_id)
+        .chain(std::iter::once(source.clone()))
+        .collect();
+    let spec = match work_rules::materialize_custom_log_spec(&prospective, capabilities.as_ref()) {
+        Ok(Some(spec)) => spec,
+        Ok(None) => {
+            return ApiError::conflict(
+                codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
+                "no collectable custom log source after applying this change",
+            )
+            .into_response();
+        }
+        Err(rejection) => {
+            return ApiError::conflict(
+                codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
+                rejection.message().to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    if let Err(err) = state.store.upsert_agent_custom_log_source(&source).await {
+        return ApiError::internal(
+            codes::CUSTOM_LOG_SOURCE_STORE_FAILED,
+            "failed to store custom log source",
+            err,
+        )
+        .into_response();
+    }
+    // 写工作失败 → 回滚这条配置，别让“保存成功”与“其实没下发”并存。
+    if let Err(response) = save_custom_log_work(&state, &agent_id, Some(spec)).await {
+        rollback_custom_log_source(&state, &agent_id, &source.source_id, previous.as_ref()).await;
+        return response;
+    }
+    Json(serde_json::json!({
+        "source": CustomLogSourceView::new(&source, capabilities.as_ref()),
+        "work_status": "active",
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/v1/admin/agents/{agent_id}/custom-log-sources/{source_id}`
+///
+/// 删完立刻同步该面的常驻工作：最后一条删掉时工作转 `revoked`。
+pub async fn delete_custom_log_source(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Path((agent_id, source_id)): Path<(String, String)>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    if let Some(response) = agent_not_found_response(&state, &agent_id).await {
+        return response;
+    }
+    let source_id = match validate_source_id(&source_id) {
+        Ok(source_id) => source_id,
+        Err(message) => {
+            return ApiError::bad_request(codes::CUSTOM_LOG_SOURCE_INVALID, message)
+                .into_response();
+        }
+    };
+    let existing_sources = match state.store.list_agent_custom_log_sources(&agent_id).await {
+        Ok(sources) => sources,
+        Err(err) => {
+            return ApiError::internal(
+                codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+                "failed to load custom log sources",
+                err,
+            )
+            .into_response();
+        }
+    };
+    let Some(previous) = existing_sources
+        .iter()
+        .find(|existing| existing.source_id == source_id)
+        .cloned()
+    else {
+        return ApiError::not_found(
+            codes::CUSTOM_LOG_SOURCE_NOT_FOUND,
+            format!("no custom log source {source_id} for {agent_id}"),
+        )
+        .into_response();
+    };
+    let prospective: Vec<StoredCustomLogSource> = existing_sources
+        .into_iter()
+        .filter(|existing| existing.source_id != source_id)
+        .collect();
+    // 同样先物化再删：剩余来源承接不了时返回 409，而不是删完才发现工作没法写。
+    let spec = if prospective.is_empty() {
+        None
+    } else {
+        let capabilities = match load_capabilities(&state, &agent_id).await {
+            Ok(capabilities) => capabilities,
+            Err(response) => return response,
+        };
+        match work_rules::materialize_custom_log_spec(&prospective, capabilities.as_ref()) {
+            Ok(spec) => spec,
+            Err(rejection) => {
+                return ApiError::conflict(
+                    codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
+                    rejection.message().to_string(),
+                )
+                .into_response();
+            }
+        }
+    };
+
+    match state
+        .store
+        .delete_agent_custom_log_source(&agent_id, &source_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return ApiError::not_found(
+                codes::CUSTOM_LOG_SOURCE_NOT_FOUND,
+                format!("no custom log source {source_id} for {agent_id}"),
+            )
+            .into_response();
+        }
+        Err(err) => {
+            return ApiError::internal(
+                codes::CUSTOM_LOG_SOURCE_STORE_FAILED,
+                "failed to delete custom log source",
+                err,
+            )
+            .into_response();
+        }
+    }
+    if let Err(response) = save_custom_log_work(&state, &agent_id, spec).await {
+        rollback_custom_log_source(&state, &agent_id, &source_id, Some(&previous)).await;
+        return response;
+    }
+    let work_status = match custom_log_work(&state, &agent_id).await {
+        Ok(work) => work
+            .map(|work| work.status)
+            .unwrap_or_else(|| "none".to_string()),
+        Err(_) => "unknown".to_string(),
+    };
+    Json(serde_json::json!({
+        "agent_id": agent_id,
+        "source_id": source_id,
+        "deleted": true,
+        "work_status": work_status,
+    }))
+    .into_response()
+}
+
+// 返回 `Response` 的 Err 是为了让调用点直接 `return response`（与既有 handler 同形状）：
+// clippy 的 `result_large_err` 是新 lint，本 crate 未改动的 handler 同样会命中，故这里显式放行。
+#[allow(clippy::result_large_err)]
+async fn load_capabilities(
+    state: &ApiState,
+    agent_id: &str,
+) -> Result<Option<wist_contracts::capability_report::LogsCapabilities>, Response> {
+    state
+        .store
+        .get_agent(agent_id)
+        .await
+        .map(|agent| agent.and_then(|agent| agent.logs_capabilities))
+        .map_err(|err| {
+            ApiError::internal(
+                codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+                "failed to load agent capabilities",
+                err,
+            )
+            .into_response()
+        })
+}
+
+/// 写库失败时的回滚：恢复旧值，或删掉这次新写入的那条。
+async fn rollback_custom_log_source(
+    state: &ApiState,
+    agent_id: &str,
+    source_id: &str,
+    previous: Option<&StoredCustomLogSource>,
+) {
+    let result = match previous {
+        Some(previous) => state
+            .store
+            .upsert_agent_custom_log_source(previous)
+            .await
+            .map(|_| ()),
+        None => state
+            .store
+            .delete_agent_custom_log_source(agent_id, source_id)
+            .await
+            .map(|_| ()),
+    };
+    if let Err(err) = result {
+        // 回滚本身失败只能记日志：此时已经把错误返回给调用方，不能再抛第二个错误。
+        log::error!(
+            "event=CustomLogSourceRollbackFailed agent={agent_id} source={source_id} err={err}"
+        );
+    }
+}
+
+/// 读这台机器的 `ApplicationLog` 常驻工作（未授权过 = `None`）。
+async fn custom_log_work(
+    state: &ApiState,
+    agent_id: &str,
+) -> crate::infra::StoreResult<Option<StandingWork>> {
+    Ok(state
+        .store
+        .list_standing_work(agent_id)
+        .await?
+        .into_iter()
+        .find(|work| work.family == CUSTOM_LOG_FAMILY))
+}
+
+/// 写“期望工作”：`Some(spec)` = active；`None` = 撤销已有工作。
+///
+/// 只负责写库 / 推进 plan_version 与序号；能力与来源解析由调用方**前置**完成。
+#[allow(clippy::result_large_err)]
+async fn save_custom_log_work(
+    state: &ApiState,
+    agent_id: &str,
+    spec: Option<String>,
+) -> Result<(), Response> {
+    let existing = custom_log_work(state, agent_id).await.map_err(|err| {
+        ApiError::internal(
+            codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+            "failed to load custom log work",
+            err,
+        )
+        .into_response()
+    })?;
+    let spec = match spec {
+        Some(spec) => spec,
+        None => {
+            let Some(existing) = existing else {
+                return Ok(());
+            };
+            if existing.status == "revoked" {
+                return Ok(());
+            }
+            let now = chrono::Utc::now().to_rfc3339();
+            let revoked = StandingWork {
+                status: "revoked".to_string(),
+                updated_at: now,
+                ..existing
+            };
+            state
+                .store
+                .save_standing_work(&revoked)
+                .await
+                .map_err(|err| {
+                    ApiError::internal(
+                        codes::STANDING_WORK_STORE_FAILED,
+                        "failed to revoke custom log work",
+                        err,
+                    )
+                    .into_response()
+                })?;
+            bump_work_sequence(state, agent_id).await?;
+            return Ok(());
+        }
+    };
+    let plan_version =
+        work_rules::next_plan_version(existing.as_ref().map(|work| work.plan_version), None)
+            .map_err(|rejection| {
+                ApiError::conflict(
+                    codes::CUSTOM_LOG_SOURCE_INVALID,
+                    rejection.message().to_string(),
+                )
+                .into_response()
+            })?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let work = StandingWork {
+        work_id: existing
+            .as_ref()
+            .map(|work| work.work_id.clone())
+            .unwrap_or_else(|| work_rules::custom_log_work_id(agent_id)),
+        agent_id: agent_id.to_string(),
+        family: CUSTOM_LOG_FAMILY.to_string(),
+        spec,
+        catalog_version: state
+            .knowledge()
+            .content
+            .as_deref()
+            .map(|content| content.catalog_version)
+            .unwrap_or(0),
+        proposal_id: None,
+        plan_version,
+        effective_from: now.clone(),
+        status: "active".to_string(),
+        updated_by: "admin".to_string(),
+        updated_at: now,
+    };
+    state.store.save_standing_work(&work).await.map_err(|err| {
+        ApiError::internal(
+            codes::STANDING_WORK_STORE_FAILED,
+            "failed to store custom log work",
+            err,
+        )
+        .into_response()
+    })?;
+    bump_work_sequence(state, agent_id).await
+}
+
+/// 让常驻工作的序号前进，agentd 下一拍才会来取新版本。
+#[allow(clippy::result_large_err)]
+async fn bump_work_sequence(state: &ApiState, agent_id: &str) -> Result<(), Response> {
+    let now = chrono::Utc::now().to_rfc3339();
+    state
+        .store
+        .next_work_sequence(agent_id, &now)
+        .await
+        .map_err(|err| {
+            ApiError::internal(
+                codes::WORK_SEQUENCE_BUMP_FAILED,
+                "failed to bump work sequence",
+                err,
+            )
+            .into_response()
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_ids_are_lowercase_dash_tokens() {
+        for good in ["myproj", "a", "app-1", "web2"] {
+            assert!(validate_source_id(good).is_ok(), "{good}");
+        }
+        for bad in ["", " My", "My", "a_b", "a b", "-a", "a/b", "中文"] {
+            assert!(validate_source_id(bad).is_err(), "{bad}");
+        }
+        assert!(validate_source_id(&"a".repeat(65)).is_err());
+    }
+}

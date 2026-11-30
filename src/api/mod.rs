@@ -89,6 +89,9 @@ mod log_sources;
 // 独立端点而不是给已有报文加字段：两侧契约都是 `deny_unknown_fields`。
 // 见 api/agent_log_sources.rs 与设计 `doc/design/edge/log-source-resolution.md` §6.1。
 mod agent_log_sources;
+// NOTE(hand-added): 自定义采集目录（`ApplicationLog` 面）。配置即授权：写/删会同步物化该面的
+// 常驻工作（`unit_id = application-log`），来源带 `dir` + 可选 `suffixes`。见 api/custom_log_sources.rs。
+mod custom_log_sources;
 // NOTE(hand-added): 选择类 label（`env` / `cluster` / `app` / `role` …）的下发与管理面。
 // 独立端点而不是给已有报文加字段：`AgentStatusReport` / `WorkGrant` 等两侧都是
 // `deny_unknown_fields`，加字段会让旧 agentd 整份拒收。见 api/metrics_labels.rs 与
@@ -160,6 +163,9 @@ use admin_ops::{
     view_discovery_snapshot, view_purpose_coverage,
 };
 use content_ops::view_content;
+use custom_log_sources::{
+    delete_custom_log_source, list_custom_log_sources, put_custom_log_source,
+};
 use data_plane::{
     list_data_plane_files, list_data_plane_outputs, read_data_plane_file, tail_data_plane_output,
 };
@@ -686,6 +692,18 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/agents/{agent_id}/log-sources/{service}/{source_ref}",
             delete(delete_agent_log_source),
+        )
+        // NOTE(hand-added): 自定义采集目录（见 api/custom_log_sources.rs）。
+        //   * GET    列出配置 + `allowed_source_roots` + 该面工作状态；
+        //   * PUT    写一条（幂等）；目录必须在 roots 内、能力不齐时 409；
+        //   * DELETE 删一条（最后一条删完把该面工作转为 revoked）。
+        .route(
+            "/api/v1/admin/agents/{agent_id}/custom-log-sources",
+            get(list_custom_log_sources),
+        )
+        .route(
+            "/api/v1/admin/agents/{agent_id}/custom-log-sources/{source_id}",
+            put(put_custom_log_source).delete(delete_custom_log_source),
         )
         .route(
             "/api/v1/admin/agents/{agent_id}/host-metrics",

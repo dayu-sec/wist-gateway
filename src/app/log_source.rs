@@ -162,6 +162,8 @@ pub struct ResolvedSource {
     pub target: String,
     pub multiline: String,
     pub exclude_globs: Vec<String>,
+    /// 只采文件名命中这些后缀的文件（空 = 不筛）；带 `from_dir` 时跟着走。
+    pub suffixes: Vec<String>,
     pub filters: ContainerFilters,
     pub drop_if_contains: Vec<String>,
     /// `catalog`：目录里的字面值；`resolved`：由 `from_dir` 解析出来的。
@@ -177,6 +179,7 @@ impl ResolvedSource {
             target: source.target.clone(),
             multiline: source.multiline.clone(),
             exclude_globs: source.exclude_globs.clone(),
+            suffixes: source.suffixes.clone(),
             filters: source.filters.clone(),
             drop_if_contains: source.drop_if_contains.clone(),
             origin: "catalog",
@@ -190,6 +193,7 @@ impl ResolvedSource {
             target: join_pattern(dir, &source.pattern),
             multiline: source.multiline.clone(),
             exclude_globs: source.exclude_globs.clone(),
+            suffixes: source.suffixes.clone(),
             filters: source.filters.clone(),
             drop_if_contains: source.drop_if_contains.clone(),
             origin: "resolved",
