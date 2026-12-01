@@ -3,6 +3,19 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.62.2-alpha] - 2026-12-01
+
+**`source_id` 不再需要人填：新增接口由网关按目录派生。**
+
+- 新增 `POST /api/v1/admin/agents/{agent_id}/custom-log-sources`：请求体同 `PUT`（不含 id），
+  `source_id` 由目录派生（`/home/logs/myproj` → `home-logs-myproj`）。
+  - **同一目录再提交幂等**：复用已有 id，不会长出两条；
+  - 不同目录撞到同一个 slug（非 ASCII 被剥掉后可能相同）→ 追加 `-2`、`-3`…；
+  - 形状与 `validate_source_id` 同口径（≤64、`[a-z0-9-]`、字母/数字开头）。
+- `PUT /{source_id}` 保留给编辑：id 由新增时返回，**编辑不允许改**（它同时是数据面的 `unit`，
+  改它等于换了一个来源）。
+- 校验逻辑抽到 `validate_upsert_input`，`PUT` / `POST` 共用同一份。
+
 ## [0.62.1-alpha] - 2026-12-01
 
 **`ApplicationLog` 改走标准受权流：配置 ≠ 授权。**

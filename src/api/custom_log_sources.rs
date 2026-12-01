@@ -228,70 +228,195 @@ pub async fn put_custom_log_source(
     if let Some(response) = agent_not_found_response(&state, &agent_id).await {
         return response;
     }
+    let source_id = match validate_source_id(&source_id) {
+        Ok(source_id) => source_id,
+        Err(message) => {
+            return ApiError::bad_request(codes::CUSTOM_LOG_SOURCE_INVALID, message)
+                .into_response();
+        }
+    };
+    let dir = match validate_upsert_input(&state, &input).await {
+        Ok(dir) => dir,
+        Err(response) => return response,
+    };
+    upsert_custom_log_source(&state, &agent_id, source_id, dir, input).await
+}
+
+/// `POST /api/v1/admin/agents/{agent_id}/custom-log-sources`
+///
+/// 新增一条：`source_id` **由网关派生**（目录 slug；同一目录再提交 = 幂等更新；
+/// 不同目录撞到同一个 slug 时追加序号）。调用方（管理页面）不需要、也不该关心这个 id。
+pub async fn post_custom_log_source(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Path(agent_id): Path<String>,
+    Json(input): Json<UpsertCustomLogSourceRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    if let Some(response) = agent_not_found_response(&state, &agent_id).await {
+        return response;
+    }
+    let dir = match validate_upsert_input(&state, &input).await {
+        Ok(dir) => dir,
+        Err(response) => return response,
+    };
+    let source_id = match derive_source_id(&state, &agent_id, &dir).await {
+        Ok(source_id) => source_id,
+        Err(response) => return response,
+    };
+    upsert_custom_log_source(&state, &agent_id, source_id, dir, input).await
+}
+
+/// 请求体的形状校验（roots / 后缀 / 读法 / 排除项 / 噪音 / 备注）。
+///
+/// 返回**归一后的目录**（落库与派生 id 共用）；失败时响应已包好，调用方直接 return。
+async fn validate_upsert_input(
+    state: &ApiState,
+    input: &UpsertCustomLogSourceRequest,
+) -> Result<String, Response> {
     let invalid = |message: String| {
         ApiError::bad_request(codes::CUSTOM_LOG_SOURCE_INVALID, message).into_response()
     };
-    let source_id = match validate_source_id(&source_id) {
-        Ok(source_id) => source_id,
-        Err(message) => return invalid(message),
-    };
     let dir = match normalize_dir(&input.dir) {
         Ok(dir) => dir,
-        Err(message) => return invalid(message),
+        Err(message) => return Err(invalid(message)),
     };
     if !is_under_roots(&dir, &state.config.allowed_source_roots) {
-        return invalid(format!(
+        return Err(invalid(format!(
             "目录 {dir} 不在 allowed_source_roots {:?} 内（要采这里请改网关 [collection] 配置）",
             state.config.allowed_source_roots
-        ));
+        )));
     }
     // 目录本身是 symlink 时按**真实路径**再判一次 roots：`/data/logs/app -> /etc`
     // 只做词法判断会放行。目录还不存在（刚部署）时跳过，由 agentd 报读失败。
     if let Ok(resolved) = tokio::fs::canonicalize(&dir).await {
         let resolved = resolved.display().to_string();
         if !is_under_roots(&resolved, &state.config.allowed_source_roots) {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "目录 {dir} 实际指向 {resolved}，不在 allowed_source_roots {:?} 内",
                 state.config.allowed_source_roots
-            ));
+            )));
         }
     }
     if let Err(reason) = wist_contracts::work::validate_suffixes(&input.suffixes) {
-        return invalid(reason);
+        return Err(invalid(reason));
     }
     if !wist_contracts::work::MULTILINE_MODES.contains(&input.multiline.as_str()) {
-        return invalid(format!(
+        return Err(invalid(format!(
             "multiline {:?} 不在词表 {:?} 里",
             input.multiline,
             wist_contracts::work::MULTILINE_MODES
-        ));
+        )));
     }
     if input.exclude_globs.len() > MAX_EXCLUDE_GLOBS {
-        return invalid(format!("exclude_globs 条数过多（≤ {MAX_EXCLUDE_GLOBS}）"));
+        return Err(invalid(format!(
+            "exclude_globs 条数过多（≤ {MAX_EXCLUDE_GLOBS}）"
+        )));
     }
     for pattern in &input.exclude_globs {
         if !pattern.starts_with('/') {
-            return invalid(format!("exclude_globs 必须是绝对路径，got {pattern:?}"));
+            return Err(invalid(format!(
+                "exclude_globs 必须是绝对路径，got {pattern:?}"
+            )));
         }
         if pattern.chars().any(char::is_control) {
-            return invalid(format!("exclude_globs 不能含控制字符，got {pattern:?}"));
+            return Err(invalid(format!(
+                "exclude_globs 不能含控制字符，got {pattern:?}"
+            )));
         }
         if pattern.len() > MAX_EXCLUDE_GLOB_BYTES {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "exclude_globs 过长（单条 ≤ {MAX_EXCLUDE_GLOB_BYTES} 字节）"
-            ));
+            )));
         }
     }
     if let Err(reason) = wist_contracts::work::validate_drop_if_contains(&input.drop_if_contains) {
-        return invalid(reason);
+        return Err(invalid(reason));
     }
-    let detail = input.detail.trim();
-    if detail.chars().count() > 512 {
-        return invalid("detail 过长（≤ 512 字符）".to_string());
+    if input.detail.trim().chars().count() > 512 {
+        return Err(invalid("detail 过长（≤ 512 字符）".to_string()));
     }
+    Ok(dir)
+}
+
+/// 由目录派生 `source_id`：`/home/logs/myproj` → `home-logs-myproj`。
+///
+/// 1. **同一目录 → 复用已有 id**（幂等：同一个目录反复提交不会长出两条）；
+/// 2. 不同目录撞到同一个 slug（非 ASCII 被剥掉后可能相同）→ 追加 `-2`、`-3`…；
+/// 3. 形状与 `validate_source_id` 同口径（≤64、`[a-z0-9-]`、字母/数字开头）。
+async fn derive_source_id(state: &ApiState, agent_id: &str, dir: &str) -> Result<String, Response> {
+    let existing = state
+        .store
+        .list_agent_custom_log_sources(agent_id)
+        .await
+        .map_err(|err| {
+            ApiError::internal(
+                codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+                "failed to load custom log sources",
+                err,
+            )
+            .into_response()
+        })?;
+    if let Some(found) = existing.iter().find(|source| source.dir == dir) {
+        return Ok(found.source_id.clone());
+    }
+    let base = slug_from_dir(dir);
+    let mut candidate = base.clone();
+    let mut next = 2usize;
+    while existing.iter().any(|source| source.source_id == candidate) {
+        let suffix = format!("-{next}");
+        let keep = 64usize.saturating_sub(suffix.len());
+        candidate = format!(
+            "{}{suffix}",
+            base.chars()
+                .take(keep)
+                .collect::<String>()
+                .trim_end_matches('-')
+        );
+        next += 1;
+    }
+    Ok(candidate)
+}
+
+/// 目录 → slug：ASCII 字母/数字小写保留，其余折叠成单个 `-`；剥首尾 `-`，最多 44 字符。
+///
+/// 非 ASCII（中文等）会被剥掉：`/home/logs/订单` 与 `/home/logs/账单` 都退化成
+/// `home-logs`，由 `derive_source_id` 的撞名序号区分。id 是**实现细节**，
+/// 人看的是目录本身。
+fn slug_from_dir(dir: &str) -> String {
+    let mut slug = String::new();
+    for ch in dir.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.trim_matches('-').chars().take(44).collect();
+    let slug = slug.trim_end_matches('-').to_string();
+    if slug.is_empty() {
+        "applog".to_string()
+    } else {
+        slug
+    }
+}
+
+/// 写库 + （已授权时）刷新下发内容。`PUT` 与 `POST` 共用这一段。
+async fn upsert_custom_log_source(
+    state: &ApiState,
+    agent_id: &str,
+    source_id: String,
+    dir: String,
+    input: UpsertCustomLogSourceRequest,
+) -> Response {
+    let detail = input.detail.trim().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     let source = StoredCustomLogSource {
-        agent_id: agent_id.clone(),
+        agent_id: agent_id.to_string(),
         source_id: source_id.clone(),
         dir,
         suffixes: input.suffixes,
@@ -301,13 +426,13 @@ pub async fn put_custom_log_source(
         detail: if detail.is_empty() {
             "admin custom log source".to_string()
         } else {
-            detail.to_string()
+            detail
         },
         updated_by: "admin".to_string(),
         updated_at: now,
     };
 
-    let capabilities = match load_capabilities(&state, &agent_id).await {
+    let capabilities = match load_capabilities(state, agent_id).await {
         Ok(capabilities) => capabilities,
         Err(response) => return response,
     };
@@ -325,7 +450,7 @@ pub async fn put_custom_log_source(
         .into_response();
     }
 
-    let existing_sources = match state.store.list_agent_custom_log_sources(&agent_id).await {
+    let existing_sources = match state.store.list_agent_custom_log_sources(agent_id).await {
         Ok(sources) => sources,
         Err(err) => {
             return ApiError::internal(
@@ -376,14 +501,13 @@ pub async fn put_custom_log_source(
     // 未授权 / 已撤销时只落配置；授权由标准入口
     // （`POST /api/v1/admin/agents/{agent_id}/work`，`family = ApplicationLog`）按配置物化。
     let granted = matches!(
-        custom_log_work(&state, &agent_id).await,
+        custom_log_work(state, agent_id).await,
         Ok(Some(ref work)) if work.status == "active"
     );
     if granted {
         // 写工作失败 → 回滚这条配置，别让“保存成功”与“其实没下发”并存。
-        if let Err(response) = save_custom_log_work(&state, &agent_id, Some(spec)).await {
-            rollback_custom_log_source(&state, &agent_id, &source.source_id, previous.as_ref())
-                .await;
+        if let Err(response) = save_custom_log_work(state, agent_id, Some(spec)).await {
+            rollback_custom_log_source(state, agent_id, &source.source_id, previous.as_ref()).await;
             return response;
         }
     }

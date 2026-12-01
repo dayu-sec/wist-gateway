@@ -18059,6 +18059,76 @@ async fn a_custom_log_directory_becomes_application_log_work() {
 }
 
 #[tokio::test]
+async fn a_custom_log_source_gets_a_server_derived_id() {
+    let env = TestEnv::new().await;
+    linux_agent_classified(&env, "LinuxHost").await;
+    seed_custom_log_capabilities(&env).await;
+    let uri = "/api/v1/admin/agents/agent-node-a/custom-log-sources";
+
+    // 用户只填目录：id 由网关派生（目录 slug），响应里带回来。
+    let response = send_admin(
+        &env,
+        "POST",
+        uri,
+        Some(serde_json::json!({ "dir": "/data/logs/myproj", "suffixes": ["log"] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["source"]["source_id"], "data-logs-myproj", "{body}");
+    assert_eq!(body["source"]["dir"], "/data/logs/myproj");
+
+    // 同一个目录再提交：幂等（复用同一个 id，不新增一条）。
+    let response = send_admin(
+        &env,
+        "POST",
+        uri,
+        Some(serde_json::json!({ "dir": "/data/logs/myproj", "suffixes": ["log"] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["source"]["source_id"], "data-logs-myproj", "{body}");
+    let list: serde_json::Value =
+        decode_json_response(send_admin(&env, "GET", uri, None).await).await;
+    assert_eq!(list["sources"].as_array().map(Vec::len), Some(1), "{list}");
+
+    // 不同目录但 slug 撞名（非 ASCII 被剥掉）→ 追加序号，仍然是两条不同来源。
+    let response = send_admin(
+        &env,
+        "POST",
+        uri,
+        Some(serde_json::json!({ "dir": "/data/logs/订单" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["source"]["source_id"], "data-logs", "{body}");
+
+    let response = send_admin(
+        &env,
+        "POST",
+        uri,
+        Some(serde_json::json!({ "dir": "/data/logs/账单" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["source"]["source_id"], "data-logs-2", "{body}");
+
+    // 派生出来的 id 必须满足文档里那个形状（可直接当文件名 / 进 `unit`）。
+    for suffix in ["data-logs-myproj", "data-logs", "data-logs-2"] {
+        assert!(
+            suffix
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'),
+            "{suffix}"
+        );
+        assert!(suffix.len() <= 64, "{suffix}");
+    }
+}
+
+#[tokio::test]
 async fn a_custom_log_directory_outside_roots_or_with_a_glob_suffix_is_rejected() {
     let env = TestEnv::new().await;
     linux_agent_classified(&env, "LinuxHost").await;

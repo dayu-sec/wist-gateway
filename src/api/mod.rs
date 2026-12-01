@@ -166,7 +166,8 @@ use admin_ops::{
 };
 use content_ops::view_content;
 use custom_log_sources::{
-    delete_custom_log_source, list_custom_log_sources, put_custom_log_source,
+    delete_custom_log_source, list_custom_log_sources, post_custom_log_source,
+    put_custom_log_source,
 };
 use data_plane::{
     list_data_plane_files, list_data_plane_outputs, read_data_plane_file, tail_data_plane_output,
@@ -701,7 +702,7 @@ pub fn router_with_state(state: ApiState) -> Router {
         //   * DELETE 删一条（最后一条删完把该面工作转为 revoked）。
         .route(
             "/api/v1/admin/agents/{agent_id}/custom-log-sources",
-            get(list_custom_log_sources),
+            get(list_custom_log_sources).post(post_custom_log_source),
         )
         .route(
             "/api/v1/admin/agents/{agent_id}/custom-log-sources/{source_id}",
