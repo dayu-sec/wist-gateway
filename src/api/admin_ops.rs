@@ -2601,6 +2601,64 @@ pub async fn admin_resolve_cos_path(
 ///
 /// 按录入时间倒序返回；每条带内容寻址 id（可用于 `GET /api/v1/agent/packages/{package_id}`
 /// 按条目取包，备份升级用）。`source` 只是留痕，取包走网关自己的副本。
+/// 安装包清单缓存：`路径 → (文件长度, mtime, 清单)`。
+///
+/// 为什么需要：`list_agent_install_packages` 会给**每一条**历史包调
+/// `wist_release::compat::read_manifest_from_path`，而它是 `std::fs::read` 整个文件
+/// —— 现场 109 个 ~15 MB 的包就是 1.2 GB/次，接口要 6 秒，而升级页每打开一次就调一次。
+/// 清单只可能在文件本身变化时变，所以按 (len, mtime) 失效就够了。
+static PACKAGE_MANIFEST_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CachedPackageManifest>>,
+> = std::sync::OnceLock::new();
+
+struct CachedPackageManifest {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    manifest: Option<wist_release::compat::CompatManifest>,
+}
+
+/// 读清单（带缓存）。文件不存在 / 读不到时返回 `None`，与原先行为一致。
+fn cached_package_manifest(path: &std::path::Path) -> Option<wist_release::compat::CompatManifest> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return None;
+    };
+    // 目录形式的包（本地联调）：改**里面的文件**不会改目录的 len/mtime，按元数据缓存会
+    // 读到旧清单；而目录只是几个小文件，直接现读即可。
+    if meta.is_dir() {
+        return wist_release::compat::read_manifest_from_path(path);
+    }
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let cache = PACKAGE_MANIFEST_CACHE.get_or_init(Default::default);
+
+    // 锁只盖住查表：真正读文件的几百毫秒不能拿着锁，否则并发请求会排成队。
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hit = guard
+            .get(path)
+            .filter(|entry| entry.len == len && entry.modified == modified);
+        if let Some(entry) = hit {
+            return entry.manifest.clone();
+        }
+    }
+
+    let manifest = wist_release::compat::read_manifest_from_path(path);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(
+        path.to_path_buf(),
+        CachedPackageManifest {
+            len,
+            modified,
+            manifest: manifest.clone(),
+        },
+    );
+    manifest
+}
+
 pub async fn list_agent_install_packages(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -2616,16 +2674,43 @@ pub async fn list_agent_install_packages(
             let base = super::install::effective_advertise_base(&state.config, &state.store).await;
             let current = gateway_compat_current();
             let checked_at = chrono::Utc::now().to_rfc3339();
+
+            // 读清单是**重活**（每个包整个读一遍）：串行读 109 个 ~15 MB 的包要 6 秒。
+            // 丢到阻塞线程池并行读，结果按下标放回 —— 顺序不变，契约也不变。
+            //
+            // **并发度必须限住**：阻塞线程池默认几百条，109 个包全上就是 1.6 GB 常驻内存；
+            // 按小批量分批，峰值只有 CONCURRENCY × 单个包大小。
+            const MANIFEST_READ_CONCURRENCY: usize = 8;
+            let mut manifests: Vec<Option<wist_release::compat::CompatManifest>> =
+                vec![None; entries.len()];
+            let mut start = 0usize;
+            while start < entries.len() {
+                let end = (start + MANIFEST_READ_CONCURRENCY).min(entries.len());
+                let mut set = tokio::task::JoinSet::new();
+                for (offset, entry) in entries[start..end].iter().enumerate() {
+                    let index = start + offset;
+                    let path = entry.cached_path.trim().to_string();
+                    set.spawn_blocking(move || {
+                        let manifest = if path.is_empty() {
+                            None
+                        } else {
+                            cached_package_manifest(std::path::Path::new(&path))
+                        };
+                        (index, manifest)
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((index, manifest)) = joined {
+                        manifests[index] = manifest;
+                    }
+                }
+                start = end;
+            }
+
             let packages = entries
                 .into_iter()
-                .map(|entry| {
-                    let manifest = (!entry.cached_path.trim().is_empty())
-                        .then(|| {
-                            wist_release::compat::read_manifest_from_path(std::path::Path::new(
-                                &entry.cached_path,
-                            ))
-                        })
-                        .flatten();
+                .zip(manifests)
+                .map(|(entry, manifest)| {
                     let compatibility = wist_release::compat::check(
                         manifest.as_ref(),
                         "wist-agentd",
