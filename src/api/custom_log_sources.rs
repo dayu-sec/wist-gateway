@@ -17,8 +17,10 @@
 //!    要采 roots 外的东西是**策略级变更**（改网关配置），不是单机例外。
 //! 2. **能力不齐就不落库**：旧 agentd 不认识 `suffixes` 会把整份 spec 当未知字段拒收；
 //!    写入时先按这台 agent 自报的能力判一次，缺能力就 409 并点名，而不是存下来等派活失败。
-//! 3. **配置即授权**：写/删这条配置会**同步**物化 `ApplicationLog` 面的常驻工作
-//!    （`unit_id = application-log`）。没有来源时工作转为 `revoked`，不会给 agent 发空 spec。
+//! 3. **配置 ≠ 授权**：配置只决定“采哪里、哪些算日志”，不自动派活；
+//!    授权走标准入口（`family = ApplicationLog`），授权时按配置物化常驻工作
+//!    （`unit_id = application-log-<source_id>`）。未授权时配置只落库；已授权时配置变更
+//!    同步刷新下发内容，最后一条删掉时工作转 `revoked`。
 //!
 //! 目录/后缀/读法的形状判据与知识库装载期、agentd 本机校验**共用契约里那一份**
 //! （`wist_contracts::work`），避免出现「页面能填、agentd 不认」。
@@ -370,14 +372,24 @@ pub async fn put_custom_log_source(
         )
         .into_response();
     }
-    // 写工作失败 → 回滚这条配置，别让“保存成功”与“其实没下发”并存。
-    if let Err(response) = save_custom_log_work(&state, &agent_id, Some(spec)).await {
-        rollback_custom_log_source(&state, &agent_id, &source.source_id, previous.as_ref()).await;
-        return response;
+    // **配置 ≠ 授权**：只有这一面已经被授权（存在 active 常驻工作）时才刷新下发内容。
+    // 未授权 / 已撤销时只落配置；授权由标准入口
+    // （`POST /api/v1/admin/agents/{agent_id}/work`，`family = ApplicationLog`）按配置物化。
+    let granted = matches!(
+        custom_log_work(&state, &agent_id).await,
+        Ok(Some(ref work)) if work.status == "active"
+    );
+    if granted {
+        // 写工作失败 → 回滚这条配置，别让“保存成功”与“其实没下发”并存。
+        if let Err(response) = save_custom_log_work(&state, &agent_id, Some(spec)).await {
+            rollback_custom_log_source(&state, &agent_id, &source.source_id, previous.as_ref())
+                .await;
+            return response;
+        }
     }
     Json(serde_json::json!({
         "source": CustomLogSourceView::new(&source, capabilities.as_ref()),
-        "work_status": "active",
+        "work_status": if granted { "active" } else { "not_granted" },
     }))
     .into_response()
 }

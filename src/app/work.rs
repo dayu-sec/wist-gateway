@@ -60,6 +60,15 @@ pub fn check_family(content: &ContentSet, family: &str) -> Result<(), WorkReject
 /// 采集未就绪是**进度问题**（人该等采集要素齐）—— 混成一句话就会把人引向错误的下一步。
 ///
 /// 注意这里**不**看 `rule_ref`（解析就绪）：采原文不需要解析规则。
+///
+/// **例外：按主机配置的 `ApplicationLog`**。这一面在知识库里没有单元（来源是每台机器的
+/// 自定义采集目录），所以「有没有 active 单元」这个判据永远为假。它的就绪条件是
+/// 「这台机器至少配了一条采集目录」，而那是**每台机器**的事实，判定在授权 handler 里做
+/// （这里拿不到 agent_id）。
+pub fn is_host_configured_family(family: &str) -> bool {
+    family == wist_contracts::work::CUSTOM_LOG_FAMILY
+}
+
 pub fn check_family_grantable(
     content: &ContentSet,
     family: &str,
@@ -71,7 +80,7 @@ pub fn check_family_grantable(
             "collection family {family} does not apply to platform {platform}"
         )));
     }
-    if !content.is_family_ready(platform, family) {
+    if !is_host_configured_family(family) && !content.is_family_ready(platform, family) {
         return Err(WorkRejection::Conflict(format!(
             "collection family {family} is not ready on {platform} (collect_not_ready): \
              该面还没有 status = active 的采集单元"
@@ -1056,6 +1065,25 @@ status = "active"
         let err = check_family_grantable(&content, "ComputeWorkload", "linux").unwrap_err();
         assert!(matches!(err, WorkRejection::Conflict(_)));
         assert!(err.message().contains("collect_not_ready"));
+    }
+
+    #[test]
+    fn a_host_configured_family_is_grantable_without_units() {
+        // `ApplicationLog` 的单元由**每台机器**配置（`/custom-log-sources`），
+        // 知识库里永远没有单元 —— 拿「有没有 active 单元」去卡它，授权入口就会永远 409。
+        let content = content();
+        assert!(is_host_configured_family("ApplicationLog"));
+        assert!(
+            !content.is_family_ready("linux", "ApplicationLog"),
+            "这一面本来就没有知识库单元"
+        );
+        assert!(check_family_grantable(&content, "ApplicationLog", "linux").is_ok());
+        assert!(check_family_grantable(&content, "ApplicationLog", "macos").is_ok());
+
+        // 例外只给这一面：别的面仍然要「有 active 单元」，未知面仍然是硬错误。
+        assert!(!is_host_configured_family("HostMetrics"));
+        let err = check_family_grantable(&content, "ApplicationLogTypo", "linux").unwrap_err();
+        assert!(matches!(err, WorkRejection::BadRequest(_)));
     }
 
     #[test]

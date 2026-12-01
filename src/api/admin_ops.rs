@@ -948,18 +948,10 @@ async fn grant_standing_work(
             .into_response();
         }
     };
-    // `ApplicationLog` 没有知识库单元：它的来源是「这台机器的自定义采集目录」。
-    // 走错入口只会得到一条「模板里没有这个面」的费解报错 —— 直接指到正确端点。
-    if family == wist_contracts::work::CUSTOM_LOG_FAMILY {
-        return ApiError::bad_request(
-            codes::CUSTOM_LOG_SOURCE_INVALID,
-            format!(
-                "{family} 由自定义采集目录驱动，请用 \
-                 PUT /api/v1/admin/agents/{{agent_id}}/custom-log-sources/{{source_id}} 配置（不要直接授权该面）"
-            ),
-        )
-        .into_response();
-    }
+    // `ApplicationLog` 的特殊之处不在入口，而在**物化方式**：它没有知识库单元，
+    // 单元来自「这台机器的自定义采集目录」。授权入口与其它面**完全一样**（标准受权流），
+    // 只是目录/后缀仍然是网关侧配置（`/custom-log-sources`）—— 配置 ≠ 授权。
+    // 具体分支在 `spec_result` 处（不进模板展开）。
     let classification = match state.store.get_agent_classification(agent_id).await {
         Ok(classification) => classification,
         Err(err) => {
@@ -1037,7 +1029,44 @@ async fn grant_standing_work(
         roots: &state.config.allowed_source_roots,
         agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
     };
-    let spec_result = if requested_spec.is_empty() {
+    let spec_result = if work_rules::is_host_configured_family(family) {
+        // 按主机配置的面：单元来自这台机器的自定义采集目录，不走模板展开。
+        // 授权 = 启用这一面；没有目录就是「还没配」，给一条能直接照做的报错。
+        if !requested_spec.is_empty() {
+            return ApiError::bad_request(
+                codes::WORK_SPEC_UNDERIVABLE,
+                format!("{family} 不支持手写 spec：目录/后缀由采集目录配置驱动"),
+            )
+            .into_response();
+        }
+        let sources = match state.store.list_agent_custom_log_sources(agent_id).await {
+            Ok(sources) => sources,
+            Err(err) => {
+                return ApiError::internal(
+                    codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+                    "failed to load custom log sources",
+                    err,
+                )
+                .into_response();
+            }
+        };
+        if sources.is_empty() {
+            return ApiError::conflict(
+                codes::CUSTOM_LOG_SOURCE_INVALID,
+                format!(
+                    "{family} 还没有采集目录：先在「采集目录」页配置至少一条 \
+                     （PUT /api/v1/admin/agents/{{agent_id}}/custom-log-sources/{{source_id}}）再授权"
+                ),
+            )
+            .into_response();
+        }
+        work_rules::materialize_custom_log_spec(&sources, capabilities.as_ref()).map(|spec| {
+            (
+                spec.expect("materialize_custom_log_spec returns Some on success"),
+                content.catalog_version,
+            )
+        })
+    } else if requested_spec.is_empty() {
         // 与预检**同一份**事实：摘要 + 路径维度被本机实测覆盖。两边不同源就会出现
         // 「预检说可以、授权却拒绝」。
         let facts = match crate::api::preflight::evaluation_facts(state, agent_id).await {

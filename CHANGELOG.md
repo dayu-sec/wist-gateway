@@ -1,7 +1,23 @@
 # 更新日志
 
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
-版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
+版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
+
+## [0.62.1-alpha] - 2026-12-01
+
+**`ApplicationLog` 改走标准受权流：配置 ≠ 授权。**
+
+### 变更
+
+- `POST /api/v1/admin/agents/{agent_id}/work`（`family = ApplicationLog`）不再 400 拒绝：
+  授权时按这台机器 `/custom-log-sources` 的配置物化常驻工作
+  （`unit_id = application-log-<source_id>`）。没有配置时回 409，并点名先去「采集目录」页配置。
+- `check_family_grantable` 对「按主机配置」的面（`ApplicationLog`）**不**要求知识库单元 ——
+  它的就绪来自每台机器的配置，而不是 `catalog.toml` 的 `units`；其它面不变。
+- 自定义采集目录的写/删**不再自动派活**：未授权时只落配置（`work_status = not_granted`）；
+  已授权时变更刷新下发内容，删到最后一条时工作转 `revoked`。
+- `GET /api/v1/admin/content` 的 `families[]` 新增 **`host_configured`**，前端据此显示
+  「按主机配置」而不是「未建单元」。
 
 ## [0.62.0-alpha] - 2026-11-30
 

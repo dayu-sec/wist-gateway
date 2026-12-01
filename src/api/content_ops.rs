@@ -64,6 +64,11 @@ struct FamilyView {
     id: String,
     /// 允许出现的平台；空 = 全平台。
     platforms: Vec<String>,
+    /// 单元是否**由每台机器自己配置**（`ApplicationLog`）。
+    ///
+    /// 这类面在知识库里没有单元：就绪/授权不能按单元数判，页面要显示「按主机配置」
+    /// 而不是「未建单元」。前端按这个字段分支，**不要**按面 id 硬编码。
+    host_configured: bool,
     semantics_version: i64,
     name_zh: String,
     name_en: String,
@@ -230,6 +235,7 @@ pub async fn view_content(
         .map(|meta| FamilyView {
             id: meta.id.clone(),
             platforms: meta.platforms.clone(),
+            host_configured: crate::app::work::is_host_configured_family(&meta.id),
             semantics_version: meta.semantics_version,
             name_zh: meta.name_zh.clone(),
             name_en: meta.name_en.clone(),

@@ -89,8 +89,10 @@ mod log_sources;
 // 独立端点而不是给已有报文加字段：两侧契约都是 `deny_unknown_fields`。
 // 见 api/agent_log_sources.rs 与设计 `doc/design/edge/log-source-resolution.md` §6.1。
 mod agent_log_sources;
-// NOTE(hand-added): 自定义采集目录（`ApplicationLog` 面）。配置即授权：写/删会同步物化该面的
-// 常驻工作（`unit_id = application-log`），来源带 `dir` + 可选 `suffixes`。见 api/custom_log_sources.rs。
+// NOTE(hand-added): 自定义采集目录（`ApplicationLog` 面）。**配置 ≠ 授权**：配置只落库；
+// 授权走标准入口（`family = ApplicationLog`）时按配置物化常驻工作
+// （`unit_id = application-log-<source_id>`），来源带 `dir` + 可选 `suffixes`。
+// 见 api/custom_log_sources.rs。
 mod custom_log_sources;
 // NOTE(hand-added): 选择类 label（`env` / `cluster` / `app` / `role` …）的下发与管理面。
 // 独立端点而不是给已有报文加字段：`AgentStatusReport` / `WorkGrant` 等两侧都是

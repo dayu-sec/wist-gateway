@@ -9394,6 +9394,8 @@ mod tests {
     #[tokio::test]
     async fn revocation_list_is_newest_first() {
         let store = store().await;
+        // 不写“将来某个具体日期”：保留期是**真实时钟**判的，写死一个近期时间会在
+        // 那天之后把两条记录判成已过期（本用例不测过期，会变成假红）。
         store
             .revoke_agent(&StoredAgentRevocation {
                 entry_id: "denylist-old".to_string(),
@@ -9401,7 +9403,7 @@ mod tests {
                 reason_code: "".to_string(),
                 denied_by: "".to_string(),
                 denied_at: "2026-01-01T00:00:00+00:00".to_string(),
-                retain_until: "2026-12-01T00:00:00+00:00".to_string(),
+                retain_until: "2099-12-01T00:00:00+00:00".to_string(),
             })
             .await
             .unwrap();
@@ -9412,7 +9414,7 @@ mod tests {
                 reason_code: "".to_string(),
                 denied_by: "".to_string(),
                 denied_at: "2026-09-01T00:00:00+00:00".to_string(),
-                retain_until: "2026-12-01T00:00:00+00:00".to_string(),
+                retain_until: "2099-12-01T00:00:00+00:00".to_string(),
             })
             .await
             .unwrap();

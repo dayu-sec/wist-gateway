@@ -17947,7 +17947,22 @@ async fn a_custom_log_directory_becomes_application_log_work() {
     seed_custom_log_capabilities(&env).await;
     let uri = "/api/v1/admin/agents/agent-node-a/custom-log-sources";
 
-    // 目录 + 可选后缀。
+    // 1) 先授权、还没配目录 → 409，并点名先去配置（不是「模板里没有这个面」）。
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "ApplicationLog" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("custom-log-sources")),
+        "{body}"
+    );
+
+    // 2) 配目录：配置 ≠ 授权 —— 只落库，不派活。
     let response = send_admin(
         &env,
         "PUT",
@@ -17961,20 +17976,35 @@ async fn a_custom_log_directory_becomes_application_log_work() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(body["work_status"], "active", "{body}");
+    assert_eq!(body["work_status"], "not_granted", "{body}");
+    assert!(
+        env.store
+            .list_standing_work("agent-node-a")
+            .await
+            .unwrap()
+            .iter()
+            .all(|work| work.family != "ApplicationLog"),
+        "配置本身不应当产生常驻工作"
+    );
 
-    // 列表把配置与 roots 一并给出，并标明该面工作已生效。
+    // 列表把配置与 roots 一并给出；未授权时工作状态是 none。
     let response = send_admin(&env, "GET", uri, None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let view: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(view["work_status"], "active", "{view}");
+    assert_eq!(view["work_status"], "none", "{view}");
     assert!(view["allowed_source_roots"].as_array().is_some(), "{view}");
     assert_eq!(view["sources"].as_array().map(Vec::len), Some(1), "{view}");
     assert_eq!(view["sources"][0]["source_id"], "myproj");
     assert_eq!(view["sources"][0]["dir"], "/data/logs/myproj");
     assert_eq!(view["sources"][0]["suffixes"][0], "log");
 
-    // 派下去的常驻工作：面是 `ApplicationLog`、单元是 `application-log-<source_id>`，来源带后缀。
+    // 3) 标准受权：按这台机器的配置物化常驻工作。
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "ApplicationLog" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
     let works = env.store.list_standing_work("agent-node-a").await.unwrap();
     let work = works
         .iter()
@@ -17993,8 +18023,30 @@ async fn a_custom_log_directory_becomes_application_log_work() {
         vec!["log".to_string(), ".txt".to_string()]
     );
 
-    // 删掉最后一条：工作转 revoked，不再让 agent 持有空目录采集。
+    // 4) 已授权时改配置 → 刷新下发内容（不是另起一份工作）。
+    let response = send_admin(
+        &env,
+        "PUT",
+        &format!("{uri}/other"),
+        Some(serde_json::json!({ "dir": "/data/logs/other", "suffixes": ["log"] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["work_status"], "active", "{body}");
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    let active: Vec<_> = works
+        .iter()
+        .filter(|work| work.family == "ApplicationLog" && work.status == "active")
+        .collect();
+    assert_eq!(active.len(), 1, "同一面只能有一条工作");
+    let spec = wist_contracts::work::WorkSpec::parse(&active[0].spec).expect("spec");
+    assert_eq!(spec.units.len(), 2, "两条配置 -> 两个单元");
+
+    // 5) 删掉最后一条：工作转 revoked，不再让 agent 持有空目录采集。
     let response = send_admin(&env, "DELETE", &format!("{uri}/myproj"), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = send_admin(&env, "DELETE", &format!("{uri}/other"), None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = decode_json_response(response).await;
     assert_eq!(body["work_status"], "revoked", "{body}");
