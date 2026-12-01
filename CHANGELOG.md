@@ -3,6 +3,22 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.62.6-alpha] - 2026-12-01
+
+**安装包历史列表不再每次把全部包读一遍（页面从 ~6s 降到 ~1s，之后 ~0ms）。**
+
+`GET /api/v1/admin/agent/install-packages` 会为**每一条**历史包调
+`read_manifest_from_path`（`std::fs::read` 整个文件）。现场 109 个 ~15 MB 的包就是
+1.2 GB/次，而升级页每打开一次就调一次。
+
+- 新增按 `路径 + (len, mtime)` 失效的清单缓存：文件没变就不再读。
+- 首次仍要读一遍，但改成**分批并行**（并发度 8）：串行 6s → 约 1s；
+  限并发是为了避免 109 × 15 MB 同时进内存。
+- 目录形式的包（本地联调）不走缓存：改目录里的文件不会改目录自身的 len/mtime，
+  按元数据缓存会读到旧清单。
+- 返回顺序与字段完全不变（清单按原下标回填，空 `cached_path` 仍为 `None`）。
+
+
 ## [0.62.5-alpha] - 2026-12-01
 
 **默认采集范围补上 macOS 家目录根 `/Users`。**
