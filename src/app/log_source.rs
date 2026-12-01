@@ -89,6 +89,49 @@ pub fn is_under_roots(dir: &str, roots: &[String]) -> bool {
     })
 }
 
+/// **硬黑名单**（不可配置）：即使 `allowed_source_roots` 放宽，这些位置也永不采。
+///
+/// 为什么单独一层：roots 是**业务边界**（这台机器允许读哪些根，随现场变），
+/// 而这是**凭据边界**（读到就出事：私钥、系统口令、容器运行时数据）——
+/// 它不该随现场配置变，也不该靠“记得别写进 roots”来保证。
+///
+/// 目录段判定（`.ssh` / `.aws` …）是为了配合“roots 放宽到 `/home`”：家目录本身合法，
+/// 但家目录里的凭据目录不合法。文件级的同一张表在 agentd 侧执行
+///（见 `wist-agentd/src/telemetry/logs/files/glob_match.rs`）。
+pub fn sensitive_dir_reason(dir: &str) -> Option<&'static str> {
+    // 目录段：家目录里的凭据目录。
+    for segment in dir.split('/') {
+        if matches!(
+            segment,
+            ".ssh" | ".gnupg" | ".aws" | ".kube" | ".docker" | ".password-store"
+        ) {
+            return Some("凭据目录");
+        }
+    }
+    // 前缀：伪文件系统 / 密钥挂载 / root 家目录 / 系统口令与主机密钥 / 容器运行时数据。
+    const DENIED_PREFIXES: &[(&str, &str)] = &[
+        ("/proc", "伪文件系统"),
+        ("/sys", "伪文件系统"),
+        ("/dev", "设备节点"),
+        ("/run/secrets", "密钥挂载"),
+        ("/root", "root 家目录"),
+        ("/etc/shadow", "系统口令文件"),
+        ("/etc/gshadow", "系统口令文件"),
+        ("/etc/sudoers", "提权配置"),
+        ("/etc/ssh", "SSH 配置与主机密钥"),
+        ("/var/lib/docker", "容器运行时数据"),
+    ];
+    DENIED_PREFIXES
+        .iter()
+        .find(|(prefix, _)| {
+            dir == *prefix
+                || dir
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .map(|(_, reason)| *reason)
+}
+
 /// 规范化并校验 roots（装载期用）：每个 root 都必须是合法目录，且不是 `/`。
 ///
 /// 返回**去重后**的列表：重复 roots 无害，但它会让「roots 有几个」这类审计问题多出噪声。
@@ -442,5 +485,52 @@ mod tests {
         let roots = vec!["/data".to_string()];
         let escaped = candidate("override", "postgresql", "/etc/pg", "override");
         assert!(resolve_dirs([&escaped].into_iter(), "postgresql", &roots).is_empty());
+    }
+
+    #[test]
+    fn sensitive_directories_are_denied_even_inside_allowed_roots() {
+        // roots 放宽到 `/home` 之后，家目录本身合法，但家目录里的凭据目录不合法。
+        for dir in [
+            "/home/app/.ssh",
+            "/home/app/.aws/credentials",
+            "/home/app/.kube",
+            "/data/.gnupg",
+            "/data/app/.password-store",
+        ] {
+            assert!(
+                sensitive_dir_reason(dir).is_some(),
+                "{dir} 应当命中硬黑名单"
+            );
+        }
+        // 前缀类：伪文件系统 / 系统口令 / 容器运行时数据。
+        for dir in [
+            "/proc",
+            "/proc/1/fd",
+            "/sys/kernel",
+            "/dev/shm",
+            "/run/secrets",
+            "/root",
+            "/etc/shadow",
+            "/etc/ssh/sshd_config",
+            "/var/lib/docker/containers",
+        ] {
+            assert!(
+                sensitive_dir_reason(dir).is_some(),
+                "{dir} 应当命中硬黑名单"
+            );
+        }
+        // 正常目录不受影响（不能误伤 `/etc/shadow-export` 这种前缀相似的兄弟目录）。
+        for dir in [
+            "/var/log/app",
+            "/home/app/logs",
+            "/data/logs/myproj",
+            "/etc/shadow-export",
+            "/procfs",
+        ] {
+            assert!(
+                sensitive_dir_reason(dir).is_none(),
+                "{dir} 不应命中硬黑名单"
+            );
+        }
     }
 }

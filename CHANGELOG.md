@@ -3,6 +3,17 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.62.3-alpha] - 2026-12-01
+
+**采集路径加硬黑名单（不可配置）：凭据目录/文件永不采。**
+
+- 网关在写入时按**真实路径**（canonicalize 后）判定：
+  - 目录段：`.ssh` / `.gnupg` / `.aws` / `.kube` / `.docker` / `.password-store`；
+  - 前缀：`/proc` `/sys` `/dev` `/run/secrets` `/root` `/etc/shadow*` `/etc/gshadow*`
+    `/etc/sudoers*` `/etc/ssh` `/var/lib/docker`。
+  命中就 400 —— **即使落在 `allowed_source_roots` 内**（roots 是业务边界，这张表是凭据边界）。
+- 与 agentd `0.48.2` 的文件级黑名单配套：网关判“目录在哪”，agentd 判“具体哪个文件”。
+
 ## [0.62.2-alpha] - 2026-12-01
 
 **`source_id` 不再需要人填：新增接口由网关按目录派生。**

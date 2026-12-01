@@ -301,6 +301,16 @@ async fn validate_upsert_input(
                 state.config.allowed_source_roots
             )));
         }
+        // 硬黑名单按**真实路径**判：`/data/logs/app -> /root` 只做词法判定会漏。
+        if let Some(reason) = crate::app::log_source::sensitive_dir_reason(&resolved) {
+            return Err(invalid(format!(
+                "目录 {dir} 实际指向 {resolved}，命中硬黑名单（{reason}）：这一类位置不对外提供日志采集"
+            )));
+        }
+    } else if let Some(reason) = crate::app::log_source::sensitive_dir_reason(&dir) {
+        return Err(invalid(format!(
+            "目录 {dir} 命中硬黑名单（{reason}）：这一类位置不对外提供日志采集"
+        )));
     }
     if let Err(reason) = wist_contracts::work::validate_suffixes(&input.suffixes) {
         return Err(invalid(reason));

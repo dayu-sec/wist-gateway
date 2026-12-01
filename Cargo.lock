@@ -3588,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "wist-gateway"
-version = "0.62.2"
+version = "0.62.3"
 dependencies = [
  "async-trait",
  "axum",
