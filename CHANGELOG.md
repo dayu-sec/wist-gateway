@@ -3,6 +3,14 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.62.5-alpha] - 2026-12-01
+
+**默认采集范围补上 macOS 家目录根 `/Users`。**
+
+- `default_allowed_source_roots()`：`/var/log` `/data` `/srv` `/opt` `/home` `/root` `/Users`。
+  Linux 上 `/Users` 不存在，留着无害；macOS 上它就是家目录根。
+- 目录里的凭据依旧由硬黑名单在两层拦（`.ssh` / `id_rsa` / `*.pem` / 历史命令等）。
+
 ## [0.62.4-alpha] - 2026-12-01
 
 **硬黑名单口径改为“凭据材料”：家目录本身可采。**

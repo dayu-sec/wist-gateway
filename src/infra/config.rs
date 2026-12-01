@@ -191,7 +191,8 @@ pub struct AdminConfig {
     ///
     /// **这是网关策略，对所有人一致**：agent 上报什么、人显式指定什么，都要过这一关。
     /// 人工覆盖**不能**借它越权（要采 roots 外的东西 = 改这里，那是策略级变更）。
-    /// 缺省 `["/var/log", "/data", "/srv", "/opt"]`。
+    /// 缺省 `["/var/log", "/data", "/srv", "/opt", "/home", "/root", "/Users"]`
+    ///（`/Users` 是 macOS 的家目录根；Linux 上不存在，留着无害）。
     pub allowed_source_roots: Vec<String>,
     /// 启动期知识源：一个**已解开的包目录**（五份数据；`manifest.json` 不参与装载），
     /// 即 `[knowledge] source_dir`。
@@ -482,10 +483,14 @@ struct RawCollectionConfig {
 ///
 /// 不收 `/`（那等于放开整个盘），也不收相对路径：roots 是**边界**，写得越宽越难审计。
 pub fn default_allowed_source_roots() -> Vec<String> {
-    ["/var/log", "/data", "/srv", "/opt"]
-        .iter()
-        .map(|root| (*root).to_string())
-        .collect()
+    // 家目录根（Linux `/home` `/root`、macOS `/Users`）是真实客户放日志的常见位置；
+    // 目录里不该采的东西（`.ssh`、私钥、历史命令等）由硬黑名单在两层拦（见 `log_source`）。
+    [
+        "/var/log", "/data", "/srv", "/opt", "/home", "/root", "/Users",
+    ]
+    .iter()
+    .map(|root| (*root).to_string())
+    .collect()
 }
 
 /// `[knowledge] allowed_maturity` 缺省值：`stable` + `unknown`。
