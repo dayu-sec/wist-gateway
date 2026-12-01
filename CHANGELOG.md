@@ -3,6 +3,17 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.62.4-alpha] - 2026-12-01
+
+**硬黑名单口径改为“凭据材料”：家目录本身可采。**
+
+- 从目录级黑名单中**移除** `/root`：客户把日志放在 `/home` 或 `/root` 下是真实布局，
+  家目录本身不再被整块拒绝。
+- 仍拦住（不可配）：`.ssh` / `.gnupg` / `.aws` / `.kube` / `.docker` / `.password-store`
+  **目录段**（`/home`、`/root` 下都适用），以及 `/proc` `/sys` `/dev` `/run/secrets`
+  `/etc/shadow*` `/etc/gshadow*` `/etc/sudoers*` `/etc/ssh` `/var/lib/docker` 前缀。
+- 文件级（`id_rsa` / `*.pem` / `*.env` / 历史命令等）由 agentd `0.48.3` 拦。
+
 ## [0.62.3-alpha] - 2026-12-01
 
 **采集路径加硬黑名单（不可配置）：凭据目录/文件永不采。**

@@ -95,11 +95,11 @@ pub fn is_under_roots(dir: &str, roots: &[String]) -> bool {
 /// 而这是**凭据边界**（读到就出事：私钥、系统口令、容器运行时数据）——
 /// 它不该随现场配置变，也不该靠“记得别写进 roots”来保证。
 ///
-/// 目录段判定（`.ssh` / `.aws` …）是为了配合“roots 放宽到 `/home`”：家目录本身合法，
-/// 但家目录里的凭据目录不合法。文件级的同一张表在 agentd 侧执行
-///（见 `wist-agentd/src/telemetry/logs/files/glob_match.rs`）。
+/// 口径是“**凭据材料**”而不是“哪些目录不许读”：客户真实布局里日志可能就在
+/// `/home` 或 `/root` 下，所以家目录本身**不拉黑**，只拉黑家目录里的凭据目录（`.ssh` 等）；
+/// 文件级（`id_rsa` / `*.pem` / 历史命令文件）由 agentd 那一层拦。
 pub fn sensitive_dir_reason(dir: &str) -> Option<&'static str> {
-    // 目录段：家目录里的凭据目录。
+    // 目录段：家目录里的凭据目录（`/home`、`/root` 下都适用）。
     for segment in dir.split('/') {
         if matches!(
             segment,
@@ -108,13 +108,12 @@ pub fn sensitive_dir_reason(dir: &str) -> Option<&'static str> {
             return Some("凭据目录");
         }
     }
-    // 前缀：伪文件系统 / 密钥挂载 / root 家目录 / 系统口令与主机密钥 / 容器运行时数据。
+    // 前缀：伪文件系统 / 密钥挂载 / 系统口令与主机密钥 / 容器运行时数据。
     const DENIED_PREFIXES: &[(&str, &str)] = &[
         ("/proc", "伪文件系统"),
         ("/sys", "伪文件系统"),
         ("/dev", "设备节点"),
         ("/run/secrets", "密钥挂载"),
-        ("/root", "root 家目录"),
         ("/etc/shadow", "系统口令文件"),
         ("/etc/gshadow", "系统口令文件"),
         ("/etc/sudoers", "提权配置"),
@@ -509,7 +508,6 @@ mod tests {
             "/sys/kernel",
             "/dev/shm",
             "/run/secrets",
-            "/root",
             "/etc/shadow",
             "/etc/ssh/sshd_config",
             "/var/lib/docker/containers",
@@ -519,10 +517,13 @@ mod tests {
                 "{dir} 应当命中硬黑名单"
             );
         }
-        // 正常目录不受影响（不能误伤 `/etc/shadow-export` 这种前缀相似的兄弟目录）。
+        // 家目录本身**合法**（客户把日志放在 `/home` 或 `/root` 下是真实布局）。
         for dir in [
             "/var/log/app",
             "/home/app/logs",
+            "/home",
+            "/root",
+            "/root/app/logs",
             "/data/logs/myproj",
             "/etc/shadow-export",
             "/procfs",
