@@ -1,7 +1,27 @@
 # 更新日志
 
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
-版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
+版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
+
+## [0.62.7-alpha] - 2026-12-04
+
+**关键服务链路：用「主机上的服务实例」驱动采集，不再依赖机器用途。**
+
+- **DSNAP 文件订阅**：只读数据面最新的 `agent-dsnap.jsonl`，checkpoint 只推进到完整行
+  （`(inode, offset)`，轮转复位、重启续读），按 agent 归并最新快照。
+- **关键服务判定**：调用 `wist-contracts 0.17.1` 的 `key_service::extract`（与 atlas 共用）。
+  `roles` 含 `agent` 的平台组件、客户端/工具进程与认不出来路的业务进程都不入选。
+- **预授权策略 + 快增慢减状态机**：默认策略覆盖数据库 / 中间件 / Web；未知类型留候选；
+  消失 3 / 12 / 288 轮（可配）依次降级、暂停、撤销；只在快照真的更新时计数。
+- **授权与采集正交**：`granted + off` 是合法常态（缺凭据/探针）；`intent` 表示状态机
+  希望采什么，`collection` 表示实际状态。
+- **采集面下发**：PG / MySQL / Doris → `DatabaseMetrics`，Kafka → `MessageQueueMetrics`；
+  复用既有常驻工作授权（审计主体 `key-service`），已 `active` 的面不重复下发。
+- **管理接口**：`GET /api/v1/admin/key-services[/candidates]`、
+  `GET/POST/DELETE /api/v1/admin/key-collection-policies`。
+- **配置**：`[key_service]` 默认跟随 `[data_plane] work_dir`；`auto_collection` / 
+  `seed_builtin_policies` / 三个慢减阈值可配。
+- 依赖：`wist-contracts 0.17.1`（registry 版本，无本地 patch）。
 
 ## [0.62.6-alpha] - 2026-12-01
 
