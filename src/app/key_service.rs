@@ -25,12 +25,10 @@ use wist_contracts::key_service::{self, KeyService};
 pub mod collection;
 pub mod lifecycle;
 pub mod manual;
-pub mod policy;
 
 use collection::{AppliedFamilies, CollectionAction, CollectionCommand, CollectionExecutor};
 use lifecycle::{HostObservation, KeyServiceRegistry, ReconcileOutcome, Thresholds};
 use manual::ManualGrants;
-use policy::{PolicyContext, PolicySet};
 
 /// 默认轮询间隔。数据面是 5 分钟一轮，10 秒足够及时且不会空转太频繁。
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -44,15 +42,8 @@ pub struct SubscriberConfig {
     /// checkpoint、归并结果与状态机的落盘目录（`/config/state/key-services`）。
     pub state_dir: PathBuf,
     pub poll_interval: Duration,
-    /// 人工维护的策略种子文件；运行态 `policies.json` 不存在时用它。
-    pub policies_seed_file: Option<PathBuf>,
-    /// 没有运行态策略、也没种子时，是否装内置默认集（设计稿 §6.3）。
-    pub seed_builtin_policies: bool,
     /// 状态机阈值（快增慢减）。
     pub thresholds: Thresholds,
-    /// 部署归属（策略作用域判定用）。
-    pub tenant_id: String,
-    pub environment_id: String,
     /// 是否把状态机的采集意愿真的下成采集面工作（阶段 4）。
     /// 关掉时只记状态、不派活，回滚用。
     pub auto_collection: bool,
@@ -60,13 +51,12 @@ pub struct SubscriberConfig {
 
 /// 订阅端对外发布的快照（管理面读）。
 ///
-/// 只读副本：注册表与策略由订阅端持有，管理面只能读；写策略走 `policies.json`
+/// 只读副本：注册表与人工例外由订阅端持有，管理面只能读；写例外走 `grants.json`
 /// 并由订阅端下一轮重载（避免两把锁同时改同一个状态）。
 #[derive(Debug, Clone, Default)]
 pub struct KeyServiceSnapshot {
     pub registry: KeyServiceRegistry,
-    pub policies: PolicySet,
-    /// 人工授权的例外（key → granted/denied）：视图用它区分「手动」与「默认」。
+    /// 实例级人工授权（key → granted/denied）：授权只有一个来源。
     pub manual: ManualGrants,
     pub applied: AppliedFamilies,
     /// 最近一帧 DSNAP 的接收时间；空 = 还没收到任何快照。
@@ -272,7 +262,6 @@ pub struct DsnapSubscriber {
     config: SubscriberConfig,
     tailer: DsnapTailer,
     agents: BTreeMap<String, AgentSnapshot>,
-    policies: PolicySet,
     /// 实例级人工授权例外（管理面写 `grants.json`，本端每轮重载）。
     manual: ManualGrants,
     registry: KeyServiceRegistry,
@@ -287,25 +276,12 @@ impl DsnapSubscriber {
     pub fn load(config: SubscriberConfig) -> Self {
         let state = read_state(&config.state_dir).unwrap_or_default();
         let tailer = DsnapTailer::new(config.dsnap_file.clone(), state.checkpoint);
-        let policies = match PolicySet::load_or_seed(
-            &config.state_dir,
-            config.policies_seed_file.as_deref(),
-            config.seed_builtin_policies,
-        ) {
-            Ok(policies) => policies,
-            Err(err) => {
-                // 策略文件坏了不能直接放开授权；退成「没有策略」（全候选）并留错误日志。
-                log::error!("key-service policies unreadable, falling back to pending: {err}");
-                PolicySet::default()
-            }
-        };
         let registry = KeyServiceRegistry::load(&config.state_dir);
         let manual = ManualGrants::load(&config.state_dir);
         Self {
             config,
             tailer,
             agents: state.agents,
-            policies,
             manual,
             registry,
             applied: AppliedFamilies::new(),
@@ -338,7 +314,6 @@ impl DsnapSubscriber {
             .to_string();
         let view = KeyServiceSnapshot {
             registry: self.registry.clone(),
-            policies: self.policies.clone(),
             manual: self.manual.clone(),
             applied: self.applied.clone(),
             generated_at,
@@ -351,23 +326,6 @@ impl DsnapSubscriber {
 
     pub fn poll_once(&mut self) -> io::Result<PollOutcome> {
         let before = self.tailer.checkpoint();
-        // 管理面改策略只写 `policies.json`；订阅端每轮重载（文件很小）。
-        // 变了就立即调和一轮，不用等下一次 DSNAP 更新。
-        let policies_changed = match PolicySet::load_or_seed(
-            &self.config.state_dir,
-            self.config.policies_seed_file.as_deref(),
-            self.config.seed_builtin_policies,
-        ) {
-            Ok(loaded) if loaded != self.policies => {
-                self.policies = loaded;
-                true
-            }
-            Ok(_) => false,
-            Err(err) => {
-                log::warn!("key-service policies reload failed (keep current): {err}");
-                false
-            }
-        };
         let lines = self.tailer.poll()?;
         // 人工例外同样每轮重载（文件很小）：变了就立即调和一轮。
         let manual = ManualGrants::load(&self.config.state_dir);
@@ -396,13 +354,9 @@ impl DsnapSubscriber {
             }
         }
 
-        // 状态机每轮都跑（不只更新时）：已授权实例的 `max_instances` 占位要按全量算；
+        // 状态机每轮都跑（不只更新时）：人工例外一变就要重算；
         // 是否累计「未见」由每台主机的 `updated` 决定。
-        if outcome.updated > 0
-            || policies_changed
-            || manual_changed
-            || self.registry.records().is_empty()
-        {
+        if outcome.updated > 0 || manual_changed || self.registry.records().is_empty() {
             let reconcile = self.reconcile(&updated_hosts);
             // 实例被慢减淘汰后，它的人工例外不该永存。
             // **注册表为空时不动**：那是「还没收到快照 / 状态文件丢了」，不是「实例都没了」——
@@ -473,16 +427,10 @@ impl DsnapSubscriber {
                 services: &snapshot.key_services,
             })
             .collect();
-        let context = PolicyContext {
-            tenant_id: self.config.tenant_id.clone(),
-            environment_id: self.config.environment_id.clone(),
-        };
         self.registry.reconcile(
             &observations,
-            &self.policies,
             &self.manual,
             &self.config.thresholds,
-            &context,
             &chrono::Utc::now().to_rfc3339(),
         )
     }
@@ -506,10 +454,6 @@ impl DsnapSubscriber {
 
     pub fn registry(&self) -> &KeyServiceRegistry {
         &self.registry
-    }
-
-    pub fn policies(&self) -> &PolicySet {
-        &self.policies
     }
 }
 
@@ -765,33 +709,20 @@ mod tests {
 
     fn subscriber_config(path: PathBuf, state_dir: PathBuf) -> SubscriberConfig {
         // 默认集已清空（授权以实例为单位，默认不采）：这些用例测的是状态机与落盘，
-        // 用一份种子策略把 postgres 自动授权，保持原有断言。
+        // 用一份人工授权把 postgres 置为已授权，保持原有断言（预授权策略 0.64 已删）。
         fs::create_dir_all(&state_dir).expect("state dir");
-        let seed = state_dir.join("seed-policies.json");
-        crate::app::key_service::policy::PolicySet::new(vec![
-            crate::app::key_service::policy::KeyCollectionPolicy {
-                policy_id: "seed-postgres".to_string(),
-                scope: crate::app::key_service::policy::PolicyScope::default(),
-                service_types: vec!["postgres".to_string()],
-                action: crate::app::key_service::policy::PolicyAction::Grant,
-                expires_at: None,
-                max_instances: None,
-                created_by: "test".to_string(),
-                created_at: String::new(),
-            },
-        ])
-        .save(&seed)
-        .expect("seed policies");
+        let mut grants = ManualGrants::default();
+        grants.apply(
+            &["agent-a::postgres::5432".to_string()],
+            crate::app::key_service::manual::GrantAction::Grant,
+        );
+        grants.save(&state_dir).expect("seed grants");
         SubscriberConfig {
             enabled: true,
             dsnap_file: path,
             state_dir,
             poll_interval: DEFAULT_POLL_INTERVAL,
-            policies_seed_file: Some(seed),
-            seed_builtin_policies: false,
             thresholds: Thresholds::default(),
-            tenant_id: "tenant-default".to_string(),
-            environment_id: "env-default".to_string(),
             auto_collection: false,
         }
     }
@@ -817,7 +748,7 @@ mod tests {
         assert_eq!(subscriber.poll_once().unwrap().updated, 1);
         assert_eq!(subscriber.agents()["agent-a"].key_services.len(), 1);
 
-        // 内置默认策略直接生效：postgres 已授权。
+        // 人工授权的 postgres 仍然生效。
         let record = &subscriber.registry().records()["agent-a::postgres::5432"];
         assert_eq!(record.grant, lifecycle::Grant::Granted);
         assert_eq!(record.stage, lifecycle::LifecycleStage::Active);

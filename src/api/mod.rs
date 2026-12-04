@@ -127,8 +127,8 @@ mod self_state_history;
 // 复用 `admin_ops::grant_standing_work_as`（与人工授权同一实现），不另造采集配置。
 // 见 `app/key_service/collection.rs` 与设计 `key-service-collection.md` §11。
 mod key_collection;
-// NOTE(hand-added): 关键服务的只读管理面（实例 / 候选 / 预授权策略）。
-// 读订阅端发布的快照；写策略走 `policies.json`。见 api/key_services.rs。
+// NOTE(hand-added): 关键服务的只读管理面（实例 / 候选 / 实例级授权）。
+// 读订阅端发布的快照；写实例级例外走 `grants.json`。见 api/key_services.rs。
 mod key_services;
 
 pub use key_collection::KeyCollectionExecutor;
@@ -265,7 +265,7 @@ pub struct ApiState {
     pub metrics_registry: Arc<RegistrySource>,
     /// 关键服务链路的**只读快照**（订阅端每轮刷新；管理面读）。
     ///
-    /// 写侧只有订阅端；管理面改策略走 `policies.json`，由订阅端重载 ——
+    /// 写侧只有订阅端；管理面改实例级例外走 `grants.json`，由订阅端重载 ——
     /// 两把锁不交叉，避免“页面改了一半、状态机跑了一半”。
     pub key_services: Arc<std::sync::RwLock<crate::app::key_service::KeyServiceSnapshot>>,
 }
@@ -735,8 +735,9 @@ pub fn router_with_state(state: ApiState) -> Router {
                 .put(put_agent_metrics_labels)
                 .delete(delete_agent_metrics_labels),
         )
-        // NOTE(hand-added): 关键服务（实例 / 候选 / 预授权策略）管理面。见 api/key_services.rs 与设计
+        // NOTE(hand-added): 关键服务（实例 / 候选 / 实例级授权）管理面。见 api/key_services.rs 与设计
         // `wist-design/doc/design/edge/key-service-collection.md` §9.2。
+        // 预授权策略（`/key-collection-policies`）0.64 删除：默认不采，授权只落到实例。
         .route(
             "/api/v1/admin/key-services",
             get(key_services::list_key_services),
@@ -749,15 +750,6 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/key-services/grants",
             post(key_services::set_key_service_grants),
-        )
-        .route(
-            "/api/v1/admin/key-collection-policies",
-            get(key_services::list_key_collection_policies)
-                .post(key_services::put_key_collection_policy),
-        )
-        .route(
-            "/api/v1/admin/key-collection-policies/{policy_id}",
-            delete(key_services::delete_key_collection_policy),
         )
         // NOTE(hand-added): 数据采集吞吐视图（见 api/pipeline.rs 顶部说明）
         .route(

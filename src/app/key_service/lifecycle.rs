@@ -2,13 +2,15 @@
 //!
 //! 两个维度分开记：
 //!
-//! - **Grant（授权）**：`none`（候选）/ `granted` / `denied`，由策略决定；
+//! - **Grant（授权）**：`none`（候选）/ `granted` / `denied`，**只由实例级人工决定而来**
+//!   （`grants.json`）。产品口径是默认不采：没有「类型默认」或策略预授权这层，
+//!   要采就必须有人对**这个实例**表过态（策略机制 0.64 删除）；
 //! - **Collection（采集）**：
 //!   - `collection` 是**实际**状态，阶段 3 还没有采集器，所以恒为 `off`（或外部置的 `failing`）；
 //!   - `intent` 是状态机**希望**采什么，阶段 4 的采集器照着它启停。
 //!
 //! 分开的理由：授权到位不等于能采（缺凭据/缺探针是常态）。把两者混成一个字段，
-//! 页面就分不清「已授权、等凭据」和「采集中」，也分不清「策略已撤」和「采集失败」。
+//! 页面就分不清「已授权、等凭据」和「采集中」，也分不清「已恢复默认」和「采集失败」。
 //!
 //! ## 快增慢减
 //!
@@ -26,7 +28,6 @@ use serde::{Deserialize, Serialize};
 use wist_contracts::key_service::KeyService;
 
 use super::manual::ManualGrants;
-use super::policy::{PolicyAction, PolicyContext, PolicySet};
 
 /// 授权维度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,7 +171,11 @@ pub struct InstanceRecord {
     /// 状态机希望采集器做什么。
     pub intent: CollectionIntent,
     /// 授权来自哪条策略（审计）。
-    #[serde(default)]
+    ///
+    /// **已废弃（0.64 删策略机制）**：不再写入。保留字段只为读得懂旧 `registry.json` ——
+    /// 结构体开了 `deny_unknown_fields`，直接删字段会让带这个键的旧文件整份作废，
+    /// 把慢减倒计时清零。
+    #[serde(default, skip_serializing)]
     pub policy_id: Option<String>,
     /// 连续多少轮没见到（只在快照更新过的轮次累计）。
     #[serde(default)]
@@ -284,15 +289,12 @@ impl KeyServiceRegistry {
 
     /// 一次全量调和：观察集进、状态出。
     ///
-    /// 传**全部**主机的观测（不只本轮更新的）：已授权实例的占位要按全量算，否则
-    /// `max_instances` 会随轮询顺序抖动。是否累计「未见」只看各自观测的 `updated`。
+    /// 传**全部**主机的观测（不只本轮更新的）：是否累计「未见」只看各自观测的 `updated`。
     pub fn reconcile(
         &mut self,
         observations: &[HostObservation<'_>],
-        policies: &PolicySet,
         manual: &ManualGrants,
         thresholds: &Thresholds,
-        context: &PolicyContext,
         now: &str,
     ) -> ReconcileOutcome {
         let mut outcome = ReconcileOutcome::default();
@@ -305,18 +307,6 @@ impl KeyServiceRegistry {
                 seen.insert(service.key.as_str());
             }
         }
-        let all_observed: BTreeSet<&str> = observed_by_host.values().flatten().copied().collect();
-
-        // 先给「已经授权且仍然在场」的实例占位：新实例不能把它们挤掉。
-        let mut slots: BTreeMap<String, u32> = BTreeMap::new();
-        for record in self.records.values() {
-            if record.grant == Grant::Granted
-                && let Some(policy_id) = record.policy_id.as_deref()
-                && all_observed.contains(record.service.key.as_str())
-            {
-                *slots.entry(policy_id.to_string()).or_default() += 1;
-            }
-        }
 
         // 按 key 排序处理，`max_instances` 的截断结果才是确定的。
         let mut ordered: BTreeMap<&str, &KeyService> = BTreeMap::new();
@@ -327,53 +317,14 @@ impl KeyServiceRegistry {
         }
 
         for service in ordered.into_values() {
-            // 优先级：手动 > 策略默认 > 未表态。手动批准/拒绝绕过 `max_instances`：
-            // 那是策略的配额，人工的显式决定不该被配额挤成候选。
-            let manual_grant = manual.get(service.key.as_str());
-            let (mut action, policy_id, max_instances) = match manual_grant {
-                Some(Grant::Granted) => (PolicyAction::Grant, None, None),
-                Some(Grant::Denied) => (PolicyAction::Deny, None, None),
-                Some(Grant::None) | None => {
-                    let matched = policies.evaluate(
-                        &service.service_type,
-                        &service.host_id,
-                        &context.tenant_id,
-                        &context.environment_id,
-                        now,
-                    );
-                    match matched {
-                        Some(hit) => (
-                            hit.action,
-                            Some(hit.policy.policy_id.clone()),
-                            hit.policy.max_instances,
-                        ),
-                        None => (PolicyAction::Pending, None, None),
-                    }
-                }
+            // 授权只有一个来源：人对**这个实例**的决定（`grants.json`）。
+            // 没表过态就是候选 —— 默认不采，没有「类型默认」这层了。
+            let grant = match manual.get(service.key.as_str()) {
+                Some(Grant::Granted) => Grant::Granted,
+                Some(Grant::Denied) => Grant::Denied,
+                Some(Grant::None) | None => Grant::None,
             };
-
-            // `max_instances`：已授权的仍占位，新实例按 key 顺序排队，超限转人工。
-            if action == PolicyAction::Grant
-                && let Some(policy_id) = policy_id.as_deref()
-            {
-                let already = self
-                    .records
-                    .get(service.key.as_str())
-                    .is_some_and(|record| {
-                        record.grant == Grant::Granted
-                            && record.policy_id.as_deref() == Some(policy_id)
-                    });
-                if !already {
-                    let used = slots.get(policy_id).copied().unwrap_or(0);
-                    match max_instances {
-                        Some(max) if used >= max => action = PolicyAction::Pending,
-                        _ => *slots.entry(policy_id.to_string()).or_default() += 1,
-                    }
-                }
-            }
-
-            let grant = grant_of(action);
-            let stage = stage_after_seen(action);
+            let stage = stage_after_seen(grant);
 
             match self.records.get_mut(service.key.as_str()) {
                 Some(record) => {
@@ -386,7 +337,6 @@ impl KeyServiceRegistry {
                     record.service = service.clone();
                     record.stage = stage;
                     record.grant = grant;
-                    record.policy_id = policy_id;
                     record.missed_rounds = 0;
                     record.updated_at = now.to_string();
                 }
@@ -399,7 +349,7 @@ impl KeyServiceRegistry {
                             grant,
                             collection: Collection::Off,
                             intent: CollectionIntent::Off,
-                            policy_id,
+                            policy_id: None,
                             missed_rounds: 0,
                             first_seen_at: now.to_string(),
                             updated_at: now.to_string(),
@@ -437,10 +387,8 @@ impl KeyServiceRegistry {
                         LifecycleStage::Revoked => {
                             // 自动撤销：采集意图归零、授权回到「未表态」（除非有人工例外，
                             // 人工决定要保留 —— 实例再出现时直接生效）。
-                            // 服务再出现时策略会重新命中，不需要人工重新批准。
                             if manual.get(&record.service.key).is_none() {
                                 record.grant = Grant::None;
-                                record.policy_id = None;
                             }
                             outcome.revoked += 1;
                         }
@@ -506,19 +454,11 @@ pub fn registry_path(state_dir: &Path) -> PathBuf {
     state_dir.join(REGISTRY_FILE)
 }
 
-fn grant_of(action: PolicyAction) -> Grant {
-    match action {
-        PolicyAction::Grant => Grant::Granted,
-        PolicyAction::Deny => Grant::Denied,
-        PolicyAction::Pending => Grant::None,
-    }
-}
-
-fn stage_after_seen(action: PolicyAction) -> LifecycleStage {
-    match action {
-        PolicyAction::Grant => LifecycleStage::Active,
-        PolicyAction::Deny => LifecycleStage::Ignored,
-        PolicyAction::Pending => LifecycleStage::Candidate,
+fn stage_after_seen(grant: Grant) -> LifecycleStage {
+    match grant {
+        Grant::Granted => LifecycleStage::Active,
+        Grant::Denied => LifecycleStage::Ignored,
+        Grant::None => LifecycleStage::Candidate,
     }
 }
 
@@ -545,20 +485,11 @@ fn intent_of(grant: Grant, stage: LifecycleStage) -> CollectionIntent {
 
 #[cfg(test)]
 mod tests {
+    use super::super::manual::{GrantAction, ManualGrants as Manual};
     use super::*;
-    use crate::app::key_service::policy::{KeyCollectionPolicy, PolicyScope};
-    use wist_contracts::key_service::{KeyServiceEndpoint, KeyServiceIdentity, service_type};
+    use wist_contracts::key_service::{KeyServiceEndpoint, KeyServiceIdentity};
 
     const NOW: &str = "2026-12-04T10:00:00Z";
-    const TENANT: &str = "tenant-default";
-    const ENV: &str = "env-default";
-
-    fn context() -> PolicyContext {
-        PolicyContext {
-            tenant_id: TENANT.to_string(),
-            environment_id: ENV.to_string(),
-        }
-    }
 
     fn service(host: &str, service_type: &str, port: u16) -> KeyService {
         let key = format!("{host}::{service_type}::{port}");
@@ -582,17 +513,24 @@ mod tests {
         }
     }
 
-    fn grant_policy(types: &[&str]) -> PolicySet {
-        PolicySet::new(vec![KeyCollectionPolicy {
-            policy_id: "grant-test".to_string(),
-            scope: PolicyScope::default(),
-            service_types: types.iter().map(|item| item.to_string()).collect(),
-            action: PolicyAction::Grant,
-            expires_at: None,
-            max_instances: None,
-            created_by: "test".to_string(),
-            created_at: String::new(),
-        }])
+    /// 人工批准一组实例（策略机制删掉后，授权只剩这一个来源）。
+    fn granted(keys: &[&str]) -> Manual {
+        let mut manual = Manual::default();
+        manual.apply(
+            &keys.iter().map(|key| key.to_string()).collect::<Vec<_>>(),
+            GrantAction::Grant,
+        );
+        manual
+    }
+
+    /// 人工拒绝一组实例。
+    fn denied(keys: &[&str]) -> Manual {
+        let mut manual = Manual::default();
+        manual.apply(
+            &keys.iter().map(|key| key.to_string()).collect::<Vec<_>>(),
+            GrantAction::Deny,
+        );
+        manual
     }
 
     fn observe<'a>(
@@ -600,7 +538,7 @@ mod tests {
         host: &'a str,
         services: &'a [KeyService],
         updated: bool,
-        policies: &PolicySet,
+        manual: &Manual,
     ) -> ReconcileOutcome {
         registry.reconcile(
             &[HostObservation {
@@ -609,32 +547,8 @@ mod tests {
                 updated,
                 services,
             }],
-            policies,
-            &ManualGrants::default(),
-            &Thresholds::default(),
-            &context(),
-            NOW,
-        )
-    }
-
-    fn observe_with_manual<'a>(
-        registry: &mut KeyServiceRegistry,
-        host: &'a str,
-        services: &'a [KeyService],
-        manual: &ManualGrants,
-        policies: &PolicySet,
-    ) -> ReconcileOutcome {
-        registry.reconcile(
-            &[HostObservation {
-                host_id: host,
-                reported_at: NOW,
-                updated: true,
-                services,
-            }],
-            policies,
             manual,
             &Thresholds::default(),
-            &context(),
             NOW,
         )
     }
@@ -648,7 +562,7 @@ mod tests {
             "h1",
             &services,
             true,
-            &grant_policy(&["postgres"]),
+            &granted(&["h1::postgres::5432"]),
         );
 
         assert_eq!(outcome.new_instances, 1);
@@ -657,7 +571,6 @@ mod tests {
         assert_eq!(record.grant, Grant::Granted);
         assert_eq!(record.intent, CollectionIntent::On);
         assert_eq!(record.collection, Collection::Off, "阶段 3 没有采集器");
-        assert_eq!(record.policy_id.as_deref(), Some("grant-test"));
         assert_eq!(record.first_seen_at, NOW);
     }
 
@@ -665,7 +578,7 @@ mod tests {
     fn unmatched_service_stays_candidate_and_does_not_collect() {
         let mut registry = KeyServiceRegistry::default();
         let services = vec![service("h1", "business-app", 8080)];
-        observe(&mut registry, "h1", &services, true, &PolicySet::default());
+        observe(&mut registry, "h1", &services, true, &Manual::default());
 
         let record = &registry.records()["h1::business-app::8080"];
         assert_eq!(record.stage, LifecycleStage::Candidate);
@@ -676,19 +589,14 @@ mod tests {
     #[test]
     fn denied_service_is_ignored() {
         let mut registry = KeyServiceRegistry::default();
-        let mut set = grant_policy(&["*"]);
-        set.policies.push(KeyCollectionPolicy {
-            policy_id: "deny".to_string(),
-            scope: PolicyScope::default(),
-            service_types: vec!["postgres".to_string()],
-            action: PolicyAction::Deny,
-            expires_at: None,
-            max_instances: None,
-            created_by: "test".to_string(),
-            created_at: String::new(),
-        });
         let services = vec![service("h1", "postgres", 5432)];
-        observe(&mut registry, "h1", &services, true, &set);
+        observe(
+            &mut registry,
+            "h1",
+            &services,
+            true,
+            &denied(&["h1::postgres::5432"]),
+        );
 
         let record = &registry.records()["h1::postgres::5432"];
         assert_eq!(record.stage, LifecycleStage::Ignored);
@@ -699,21 +607,21 @@ mod tests {
     #[test]
     fn slow_decrement_walks_suspect_pending_revoke_revoked() {
         let mut registry = KeyServiceRegistry::default();
-        let policies = grant_policy(&["postgres"]);
+        let manual = granted(&["h1::postgres::5432"]);
         let services = vec![service("h1", "postgres", 5432)];
-        observe(&mut registry, "h1", &services, true, &policies);
+        observe(&mut registry, "h1", &services, true, &manual);
         let empty: Vec<KeyService> = Vec::new();
 
         // 前 2 轮仍然 Active。
         for _ in 0..2 {
-            observe(&mut registry, "h1", &empty, true, &policies);
+            observe(&mut registry, "h1", &empty, true, &manual);
             assert_eq!(
                 registry.records()["h1::postgres::5432"].stage,
                 LifecycleStage::Active
             );
         }
         // 第 3 轮 → Suspect，采集意图仍是 On（抖动不立刻停采）。
-        observe(&mut registry, "h1", &empty, true, &policies);
+        observe(&mut registry, "h1", &empty, true, &manual);
         let record = &registry.records()["h1::postgres::5432"];
         assert_eq!(record.stage, LifecycleStage::Suspect);
         assert_eq!(record.intent, CollectionIntent::On);
@@ -721,32 +629,33 @@ mod tests {
 
         // 第 12 轮 → PendingRevoke，采集意图转 Paused。
         for _ in 3..12 {
-            observe(&mut registry, "h1", &empty, true, &policies);
+            observe(&mut registry, "h1", &empty, true, &manual);
         }
         let record = &registry.records()["h1::postgres::5432"];
         assert_eq!(record.stage, LifecycleStage::PendingRevoke);
         assert_eq!(record.intent, CollectionIntent::Paused);
 
-        // 第 288 轮 → Revoked，授权回到未表态。
+        // 第 288 轮 → Revoked：阶段到底，采集意图归零。
+        // 人工决定**不随撤销丢失**（实例再出现时直接生效），所以 grant 仍是 granted。
         for _ in 12..288 {
-            observe(&mut registry, "h1", &empty, true, &policies);
+            observe(&mut registry, "h1", &empty, true, &manual);
         }
         let record = &registry.records()["h1::postgres::5432"];
         assert_eq!(record.stage, LifecycleStage::Revoked);
-        assert_eq!(record.grant, Grant::None);
+        assert_eq!(record.grant, Grant::Granted);
         assert_eq!(record.intent, CollectionIntent::Off);
     }
 
     #[test]
     fn missing_service_does_not_count_when_the_snapshot_did_not_update() {
         let mut registry = KeyServiceRegistry::default();
-        let policies = grant_policy(&["postgres"]);
+        let manual = granted(&["h1::postgres::5432"]);
         let services = vec![service("h1", "postgres", 5432)];
-        observe(&mut registry, "h1", &services, true, &policies);
+        observe(&mut registry, "h1", &services, true, &manual);
         let empty: Vec<KeyService> = Vec::new();
 
         for _ in 0..100 {
-            observe(&mut registry, "h1", &empty, false, &policies);
+            observe(&mut registry, "h1", &empty, false, &manual);
         }
         let record = &registry.records()["h1::postgres::5432"];
         assert_eq!(record.missed_rounds, 0);
@@ -756,19 +665,19 @@ mod tests {
     #[test]
     fn reappearing_service_resets_the_countdown() {
         let mut registry = KeyServiceRegistry::default();
-        let policies = grant_policy(&["postgres"]);
+        let manual = granted(&["h1::postgres::5432"]);
         let services = vec![service("h1", "postgres", 5432)];
         let empty: Vec<KeyService> = Vec::new();
-        observe(&mut registry, "h1", &services, true, &policies);
+        observe(&mut registry, "h1", &services, true, &manual);
         for _ in 0..5 {
-            observe(&mut registry, "h1", &empty, true, &policies);
+            observe(&mut registry, "h1", &empty, true, &manual);
         }
         assert_eq!(
             registry.records()["h1::postgres::5432"].stage,
             LifecycleStage::Suspect
         );
 
-        observe(&mut registry, "h1", &services, true, &policies);
+        observe(&mut registry, "h1", &services, true, &manual);
         let record = &registry.records()["h1::postgres::5432"];
         assert_eq!(record.stage, LifecycleStage::Active);
         assert_eq!(record.missed_rounds, 0);
@@ -776,50 +685,44 @@ mod tests {
     }
 
     #[test]
-    fn policy_expiry_moves_the_instance_back_to_candidate() {
+    fn inherit_moves_the_instance_back_to_candidate() {
         let mut registry = KeyServiceRegistry::default();
-        let policies = grant_policy(&["postgres"]);
+        let manual = granted(&["h1::postgres::5432"]);
         let services = vec![service("h1", "postgres", 5432)];
-        observe(&mut registry, "h1", &services, true, &policies);
+        observe(&mut registry, "h1", &services, true, &manual);
 
-        // 下一轮策略已过期（这里用空策略模拟「到期后不再命中」）。
-        observe(&mut registry, "h1", &services, true, &PolicySet::default());
+        // 「恢复默认」= 删掉这条人工决定；没有策略可回落，所以退回未表态（候选）。
+        observe(&mut registry, "h1", &services, true, &Manual::default());
         let record = &registry.records()["h1::postgres::5432"];
         assert_eq!(record.stage, LifecycleStage::Candidate);
         assert_eq!(record.grant, Grant::None);
         assert_eq!(record.intent, CollectionIntent::Off);
-        assert_eq!(record.policy_id, None);
     }
 
     #[test]
-    fn max_instances_grants_a_stable_prefix_and_leaves_the_rest_pending() {
+    fn ungranted_instances_never_share_a_quota() {
+        // 策略配额随机制一起去掉了：两个实例彼此独立，批一个不影响另一个。
         let mut registry = KeyServiceRegistry::default();
-        let mut set = grant_policy(&["postgres"]);
-        set.policies[0].max_instances = Some(1);
         let services = vec![
             service("h1", "postgres", 5432),
             service("h1", "postgres", 5433),
         ];
-        observe(&mut registry, "h1", &services, true, &set);
+        observe(
+            &mut registry,
+            "h1",
+            &services,
+            true,
+            &granted(&["h1::postgres::5432"]),
+        );
 
-        let granted: Vec<&str> = registry
+        let granted_keys: Vec<&str> = registry
             .records()
             .values()
             .filter(|record| record.grant == Grant::Granted)
             .map(|record| record.service.key.as_str())
             .collect();
-        assert_eq!(granted, vec!["h1::postgres::5432"], "按 key 排序取前缀");
+        assert_eq!(granted_keys, vec!["h1::postgres::5432"]);
         assert_eq!(registry.records()["h1::postgres::5433"].grant, Grant::None);
-
-        // 再跑一轮结果不变（不能因为轮询顺序抖动换人）。
-        observe(&mut registry, "h1", &services, true, &set);
-        let granted: Vec<&str> = registry
-            .records()
-            .values()
-            .filter(|record| record.grant == Grant::Granted)
-            .map(|record| record.service.key.as_str())
-            .collect();
-        assert_eq!(granted, vec!["h1::postgres::5432"]);
     }
 
     #[test]
@@ -841,16 +744,16 @@ mod tests {
     #[test]
     fn illegal_collection_is_pulled_back_to_off() {
         let mut registry = KeyServiceRegistry::default();
-        let policies = grant_policy(&["postgres"]);
+        let manual = granted(&["h1::postgres::5432"]);
         let services = vec![service("h1", "postgres", 5432)];
-        observe(&mut registry, "h1", &services, true, &policies);
+        observe(&mut registry, "h1", &services, true, &manual);
         registry
             .records
             .get_mut("h1::postgres::5432")
             .unwrap()
             .collection = Collection::On;
 
-        observe(&mut registry, "h1", &services, true, &PolicySet::default());
+        observe(&mut registry, "h1", &services, true, &Manual::default());
         let record = &registry.records()["h1::postgres::5432"];
         assert_eq!(record.grant, Grant::None);
         assert_eq!(record.collection, Collection::Off, "未授权不能停在采集中");
@@ -859,15 +762,15 @@ mod tests {
     #[test]
     fn revoked_records_are_pruned_after_a_second_long_window() {
         let mut registry = KeyServiceRegistry::default();
-        let policies = grant_policy(&["postgres"]);
+        let manual = granted(&["h1::postgres::5432"]);
         let services = vec![service("h1", "postgres", 5432)];
         let empty: Vec<KeyService> = Vec::new();
-        observe(&mut registry, "h1", &services, true, &policies);
+        observe(&mut registry, "h1", &services, true, &manual);
 
         // 到 Revoked 之后再走一个长窗口，记录被清掉（否则会无界增长）。
         let prune_at = 288 + 12;
         for _ in 0..prune_at {
-            observe(&mut registry, "h1", &empty, true, &policies);
+            observe(&mut registry, "h1", &empty, true, &manual);
         }
         assert!(registry.records().is_empty());
     }
@@ -883,9 +786,9 @@ mod tests {
                 .as_nanos()
         ));
         let mut registry = KeyServiceRegistry::default();
-        let policies = grant_policy(&["postgres"]);
+        let manual = granted(&["h1::postgres::5432"]);
         let services = vec![service("h1", "postgres", 5432)];
-        observe(&mut registry, "h1", &services, true, &policies);
+        observe(&mut registry, "h1", &services, true, &manual);
         registry.save(&dir).unwrap();
 
         let reloaded = KeyServiceRegistry::load(&dir);
@@ -906,12 +809,12 @@ mod tests {
                 .as_nanos()
         ));
         let mut registry = KeyServiceRegistry::default();
-        let policies = grant_policy(&["postgres"]);
+        let manual = granted(&["h1::postgres::5432"]);
         let services = vec![service("h1", "postgres", 5432)];
         let empty: Vec<KeyService> = Vec::new();
-        observe(&mut registry, "h1", &services, true, &policies);
-        observe(&mut registry, "h1", &empty, true, &policies);
-        observe(&mut registry, "h1", &empty, true, &policies);
+        observe(&mut registry, "h1", &services, true, &manual);
+        observe(&mut registry, "h1", &empty, true, &manual);
+        observe(&mut registry, "h1", &empty, true, &manual);
         registry.save(&dir).unwrap();
 
         let reloaded = KeyServiceRegistry::load(&dir);
@@ -938,74 +841,49 @@ mod tests {
     }
 
     #[test]
-    fn manual_grant_overrides_policy_default() {
-        let policies = grant_policy(&["postgres"]);
+    fn manual_decision_drives_the_stage() {
         let services = vec![service("h1", "postgres", 5432)];
-
-        // 人工拒绝：实例级，绕过策略默认。
-        let mut manual = ManualGrants::default();
-        manual.apply(
-            &["h1::postgres::5432".to_string()],
-            super::super::manual::GrantAction::Deny,
-        );
         let mut registry = KeyServiceRegistry::default();
-        observe_with_manual(&mut registry, "h1", &services, &manual, &policies);
+
+        // 批准 → 生效；拒绝 → 忽略（同一份快照，只差人工决定）。
+        observe(
+            &mut registry,
+            "h1",
+            &services,
+            true,
+            &granted(&["h1::postgres::5432"]),
+        );
+        let record = &registry.records()["h1::postgres::5432"];
+        assert_eq!(record.grant, Grant::Granted);
+        assert_eq!(record.stage, LifecycleStage::Active);
+
+        observe(
+            &mut registry,
+            "h1",
+            &services,
+            true,
+            &denied(&["h1::postgres::5432"]),
+        );
         let record = &registry.records()["h1::postgres::5432"];
         assert_eq!(record.grant, Grant::Denied);
         assert_eq!(record.stage, LifecycleStage::Ignored);
-        assert_eq!(record.policy_id, None, "人工决定不挂策略 id");
+        assert_eq!(record.intent, CollectionIntent::Off);
     }
 
     #[test]
-    fn manual_inherit_falls_back_to_policy_default() {
-        let policies = grant_policy(&["postgres"]);
+    fn inherit_from_deny_returns_to_candidate() {
         let services = vec![service("h1", "postgres", 5432)];
-        let key = "h1::postgres::5432".to_string();
-
-        let mut manual = ManualGrants::default();
-        manual.apply(&[key.clone()], super::super::manual::GrantAction::Deny);
+        let key = "h1::postgres::5432";
         let mut registry = KeyServiceRegistry::default();
-        observe_with_manual(&mut registry, "h1", &services, &manual, &policies);
-        assert_eq!(registry.records()[&key].grant, Grant::Denied);
 
-        // 恢复默认 → 回到策略默认（授权）。
-        manual.apply(&[key.clone()], super::super::manual::GrantAction::Inherit);
-        observe_with_manual(&mut registry, "h1", &services, &manual, &policies);
-        let record = &registry.records()[&key];
-        assert_eq!(record.grant, Grant::Granted);
-        assert_eq!(record.policy_id.as_deref(), Some("grant-test"));
-    }
+        observe(&mut registry, "h1", &services, true, &denied(&[key]));
+        assert_eq!(registry.records()[key].grant, Grant::Denied);
 
-    #[test]
-    fn manual_decisions_do_not_consume_policy_quota() {
-        // 策略配额只管策略自动授予；人工批准不该被 `max_instances` 挤成候选。
-        let limited = PolicySet::new(vec![KeyCollectionPolicy {
-            policy_id: "one-pg".to_string(),
-            scope: PolicyScope::default(),
-            service_types: vec![service_type::POSTGRES.to_string()],
-            action: PolicyAction::Grant,
-            expires_at: None,
-            max_instances: Some(1),
-            created_by: "test".to_string(),
-            created_at: String::new(),
-        }]);
-        let services = vec![
-            service("h1", "postgres", 5432),
-            service("h1", "postgres", 5433),
-        ];
-
-        let mut manual = ManualGrants::default();
-        manual.apply(
-            &["h1::postgres::5433".to_string()],
-            super::super::manual::GrantAction::Grant,
-        );
-        let mut registry = KeyServiceRegistry::default();
-        observe_with_manual(&mut registry, "h1", &services, &manual, &limited);
-        assert_eq!(
-            registry.records()["h1::postgres::5433"].grant,
-            Grant::Granted,
-            "人工批准不受策略配额限制"
-        );
+        // 恢复默认 = 删掉人工决定。没有策略可回落，所以回到候选。
+        observe(&mut registry, "h1", &services, true, &Manual::default());
+        let record = &registry.records()[key];
+        assert_eq!(record.grant, Grant::None);
+        assert_eq!(record.stage, LifecycleStage::Candidate);
     }
 
     #[test]

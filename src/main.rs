@@ -134,7 +134,7 @@ async fn run_main() -> Result<(), wist_gateway::AppError> {
     );
 
     // 关键服务链路第一段：只读数据面落下的 `agent-dsnap.jsonl`，按 agent 归并最新快照，
-    // 再跑策略匹配与快增慢减状态机。未配置（没挂数据面输出目录）时 `enabled = false`，这里直接不启。
+    // 再跑实例授权与快增慢减状态机。未配置（没挂数据面输出目录）时 `enabled = false`，这里直接不启。
     if let Some(dsnap_file) = state.config.key_service.dsnap_file.clone() {
         wist_gateway::app::key_service::spawn_subscriber(
             wist_gateway::app::key_service::SubscriberConfig {
@@ -144,15 +144,11 @@ async fn run_main() -> Result<(), wist_gateway::AppError> {
                 poll_interval: std::time::Duration::from_secs(
                     state.config.key_service.poll_interval_seconds,
                 ),
-                policies_seed_file: state.config.key_service.policies_file.clone(),
-                seed_builtin_policies: state.config.key_service.seed_builtin_policies,
                 thresholds: wist_gateway::app::key_service::lifecycle::Thresholds {
                     suspect_after: state.config.key_service.suspect_after_rounds,
                     pending_revoke_after: state.config.key_service.pending_revoke_after_rounds,
                     auto_revoke_after: state.config.key_service.auto_revoke_after_rounds,
                 },
-                tenant_id: state.config.tenant_id.clone(),
-                environment_id: state.config.environment_id.clone(),
                 auto_collection: state.config.key_service.auto_collection,
             },
             Some(std::sync::Arc::new(

@@ -3,6 +3,25 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.64.0-alpha] - 2026-12-05
+
+**删除预授权策略机制：授权只剩「人对实例的决定」这一条路。**
+
+- **移除策略**：`app/key_service/policy.rs` 整体删除 —— `PolicySet` / `KeyCollectionPolicy` /
+  `PolicyScope` / `expires_at` / `max_instances` / `builtin_defaults` / `policies.json`
+  全部不复存在。授权只有一个来源：`grants.json` 里对这个**实例**的 `granted` / `denied`；
+  没有例外就是 `none`（候选，不采）。
+- **接口**：删除 `GET/POST /api/v1/admin/key-collection-policies` 与
+  `DELETE /api/v1/admin/key-collection-policies/{id}`；`/key-services` 视图去掉
+  `grant_source`（`manual` / `default`）与 `policy_id` 两个字段。
+- **配置**：`[key_service]` 去掉 `policies_file` 与 `seed_builtin_policies`；
+  订阅端不再每轮重载策略，也不再需要 `tenant_id` / `environment_id`（只给策略作用域用过）。
+- **语义收紧**：`inherit`（恢复默认）之后回到「未表态」，不再回落到类型默认；
+  自动撤销那一轮 `intent` 归零，但人工决定保留（实例再现直接生效）。
+- **兼容**：旧 `registry.json` 里的 `policy_id` 仍可读入（只读字段，不再序列化），
+  避免升级瞬间把注册表当坏文件、把慢减倒计时清零；`policies.json` 不再被读取，可删。
+- 设计稿 `key-service-collection.md` §6.3 / §6.4 / §8 / §9.2 / §12 同步（并同步到 `wist-design`）。
+
 ## [0.63.0-alpha] - 2026-12-04
 
 **授权以实例为单位；默认不采。**

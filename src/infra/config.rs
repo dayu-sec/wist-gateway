@@ -99,13 +99,6 @@ pub struct KeyServiceConfig {
     /// checkpoint、归并结果与状态机的目录。
     pub state_dir: PathBuf,
     pub poll_interval_seconds: u64,
-    /// 人工维护的策略种子（运行态 `policies.json` 不存在时用它）。
-    pub policies_file: Option<PathBuf>,
-    /// 没有运行态策略、也没种子时，是否装内置默认集。
-    ///
-    /// **内置集当前为空**（2026-12-04 起产品不再预置默认授权）；开关保留给未来的内置基线，
-    /// 默认关。
-    pub seed_builtin_policies: bool,
     /// 是否把采集意愿真的下成采集面工作（阶段 4）。
     pub auto_collection: bool,
     /// 慢减阈值（轮数）：疑似消失 / 待撤销 / 自动撤销。
@@ -446,12 +439,6 @@ struct RawKeyServiceConfig {
     dsnap_file: Option<String>,
     #[serde(default)]
     poll_interval_seconds: Option<u64>,
-    /// 策略种子文件（相对配置目录）。
-    #[serde(default)]
-    policies_file: Option<String>,
-    /// 没有运行态策略、也没种子时，是否装内置默认集（内置集当前为空，默认关）。
-    #[serde(default)]
-    seed_builtin_policies: Option<bool>,
     /// 是否按关键服务自动开/停采集面（默认真）。
     #[serde(default)]
     auto_collection: Option<bool>,
@@ -1477,14 +1464,6 @@ fn resolve_key_service_config(
         .map(|dir| dir.join("key-services"))
         .unwrap_or_else(|| config_dir.join("state").join("key-services"));
 
-    let policies_file = normalize_optional(
-        raw.policies_file
-            .as_deref()
-            .map(|value| expand(env, value))
-            .transpose()?,
-    )
-    .map(|value| absolutize_path(config_dir, Path::new(&value)));
-
     // 慢减阈值：默认 3 / 12 / 288（设计稿 §5.3）；必须单调递增且非零。
     let suspect_after_rounds = raw.suspect_after_rounds.unwrap_or(3);
     let pending_revoke_after_rounds = raw.pending_revoke_after_rounds.unwrap_or(12);
@@ -1513,8 +1492,6 @@ fn resolve_key_service_config(
             .poll_interval_seconds
             .unwrap_or(KEY_SERVICE_DEFAULT_POLL_SECONDS)
             .max(1),
-        policies_file,
-        seed_builtin_policies: raw.seed_builtin_policies.unwrap_or(false),
         auto_collection: raw.auto_collection.unwrap_or(true),
         suspect_after_rounds,
         pending_revoke_after_rounds,
@@ -1854,8 +1831,6 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
             dsnap_file: None,
             state_dir: root.join("state").join("key-services"),
             poll_interval_seconds: KEY_SERVICE_DEFAULT_POLL_SECONDS,
-            policies_file: None,
-            seed_builtin_policies: false,
             auto_collection: true,
             suspect_after_rounds: 3,
             pending_revoke_after_rounds: 12,
@@ -2303,8 +2278,6 @@ policies = [
         assert!(!config.key_service.enabled);
         assert_eq!(config.key_service.dsnap_file, None);
         assert_eq!(config.key_service.poll_interval_seconds, 10);
-        assert!(config.key_service.policies_file.is_none());
-        assert!(!config.key_service.seed_builtin_policies);
         assert!(config.key_service.auto_collection);
         assert_eq!(config.key_service.suspect_after_rounds, 3);
         assert_eq!(config.key_service.pending_revoke_after_rounds, 12);
@@ -2356,22 +2329,12 @@ policies = [
     }
 
     #[test]
-    fn key_service_policies_and_thresholds_are_configurable() {
+    fn key_service_thresholds_are_configurable() {
         let path = write_temp_config(&config_with_key_service(
             "",
-            "policies_file = \"policies/key-service.json\"\nseed_builtin_policies = false\nauto_collection = false\nsuspect_after_rounds = 5\npending_revoke_after_rounds = 10\nauto_revoke_after_rounds = 100",
+            "auto_collection = false\nsuspect_after_rounds = 5\npending_revoke_after_rounds = 10\nauto_revoke_after_rounds = 100",
         ));
         let config = AdminConfig::load_from_path(&path).expect("config loads");
-        assert_eq!(
-            config.key_service.policies_file.as_deref(),
-            Some(
-                path.parent()
-                    .expect("parent")
-                    .join("policies/key-service.json")
-                    .as_path()
-            )
-        );
-        assert!(!config.key_service.seed_builtin_policies);
         assert!(!config.key_service.auto_collection);
         assert_eq!(config.key_service.suspect_after_rounds, 5);
         assert_eq!(config.key_service.pending_revoke_after_rounds, 10);
