@@ -18923,6 +18923,7 @@ async fn key_services_list_filters_and_counts_instances() {
     assert_eq!(postgres["grant"], "granted");
     assert_eq!(postgres["intent"], "on");
     assert_eq!(postgres["endpoints"][0]["port"], 5432);
+    assert_eq!(postgres["exposure"], "published");
 
     // 过滤：按授权维度。
     let response = call_key_services(
@@ -18936,6 +18937,42 @@ async fn key_services_list_filters_and_counts_instances() {
     let body: serde_json::Value = decode_json_response(response).await;
     assert_eq!(body["counts"]["total"], 1);
     assert_eq!(body["services"][0]["service_type"], "redis");
+}
+
+#[tokio::test]
+async fn key_services_expose_internal_resources_as_internal() {
+    use crate::app::key_service::lifecycle::{CollectionIntent, Grant, LifecycleStage};
+
+    let mut internal = key_instance(
+        "agent-node-a",
+        "postgres",
+        5432,
+        Grant::Granted,
+        LifecycleStage::Active,
+        CollectionIntent::On,
+    );
+    // 内部容器：没有发布宿主端口，端点为空。
+    internal.service.endpoints.clear();
+    internal.service.key = "agent-node-a::postgres::wist-field-stack-cost-pg".to_string();
+
+    let (_env, app) = key_services_app(vec![internal]).await;
+    let response = call_key_services(
+        &app,
+        "GET",
+        "/api/v1/admin/key-services",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["services"][0]["exposure"], "internal");
+    assert!(
+        body["services"][0]["endpoints"]
+            .as_array()
+            .expect("endpoints")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

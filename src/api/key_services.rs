@@ -56,6 +56,10 @@ pub struct KeyServiceView<'a> {
     pub version: Option<&'a str>,
     pub identity: &'a KeyServiceIdentity,
     pub endpoints: &'a [KeyServiceEndpoint],
+    /// `published`（有宿主侧端点，agentd 能自探）/ `internal`（只在容器内网，宿主碰不到）。
+    ///
+    /// 由 `endpoints` **派生**，不单独存储：两者是同一件事的两种表达，存两份迟早不一致。
+    pub exposure: &'static str,
     pub container_id: Option<&'a str>,
     pub evidence: &'a [String],
     pub last_seen: &'a str,
@@ -69,6 +73,14 @@ pub struct KeyServiceView<'a> {
     pub updated_at: &'a str,
 }
 
+/// 服务实例的宿主可达性。
+pub mod exposure {
+    /// 有宿主侧监听（含回环发布）：agentd 在本机能探到。
+    pub const PUBLISHED: &str = "published";
+    /// 没有任何宿主侧端点（只在容器内网）：授权仍可给，但采不到。
+    pub const INTERNAL: &str = "internal";
+}
+
 impl<'a> KeyServiceView<'a> {
     fn of(record: &'a InstanceRecord) -> Self {
         Self {
@@ -78,6 +90,11 @@ impl<'a> KeyServiceView<'a> {
             version: record.service.version.as_deref(),
             identity: &record.service.identity,
             endpoints: &record.service.endpoints,
+            exposure: if record.service.endpoints.is_empty() {
+                exposure::INTERNAL
+            } else {
+                exposure::PUBLISHED
+            },
             container_id: record.service.container_id.as_deref(),
             evidence: &record.service.evidence,
             last_seen: &record.service.last_seen,

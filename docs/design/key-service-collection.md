@@ -140,25 +140,41 @@ flowchart LR
 
 ```
 key = host_id + service_type + 稳定定位符
-稳定定位符 = 监听端口 | systemd unit | 镜像 repo（按身份优先级取一个）
+稳定定位符 = 监听端口 | 容器名 | systemd unit | 镜像 repo（按身份优先级取一个）
 ```
 
 **禁止进 key**：容器 ID、PID、容器 IP、snapshot revision。
-容器滚动重建时这些都会变，但服务没变。
+容器滚动重建时这些都会变，但服务没变。**容器名**（`docker compose` 的服务名，部署者命名）
+重建后不变，所以可以进 key —— 它只用于**没有宿主发布端口**的容器；有端口时仍按端口定位
+（现场已经按端口落了 key）。
 
 ### 5.2 入选与排除
 
 | 入选（满足任一） | 例子 |
 |---|---|
 | 稳定监听 | 非回环、端口 < 32768、有进程归属 |
+| 容器发布端口 | `-p 55439:5432`：宿主端口落在临时区间也入选 —— 那是部署决策，不是内核临时 socket |
 | 中间件角色 | postgres / mysql / mongodb / redis / kafka / rabbitmq / nats / pulsar / clickhouse / doris |
 | Web / 代理 | nginx / httpd / caddy / haproxy / envoy |
 | 显式治理 | systemd unit 命中治理规则，或人工标记 |
 
-**排除**：agentd / wparse 等平台自身组件、内核线程、僵尸、临时端口、已退役容器。
+容器只看镜像：镜像命中角色就入选，**不要求它发布宿主端口**。
+
+**排除**：agentd / wparse 等平台自身组件、内核线程、僵尸、临时端口（`service_endpoint` 上）、已退役容器。
 
 **身份优先级**：镜像 tag > 包名 > 可执行名。JVM 应用用主类（`kafka.Kafka`）判定角色，
 但身份仍优先取镜像/包。
+
+### 5.2.1 宿主可达性（`exposure`）
+
+管理面视图里的 `exposure` 由 `endpoints` **派生**，不单独存储：
+
+| 值 | 含义 | 采集行为 |
+|---|---|---|
+| `published` | 有宿主侧监听（含回环发布），agentd 在本机能探到 | 按授权正常开面 |
+| `internal` | 只在容器内网，宿主没有任何端点 | 授权可以给，但**不驱动采集面**（永远采不到） |
+
+页面把 `internal` 标成「内部资源」，端点列写「容器内网」，不提供采集预期。
 
 ### 5.3 生命周期（快增慢减）
 

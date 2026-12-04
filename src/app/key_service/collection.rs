@@ -86,6 +86,11 @@ pub type AppliedFamilies = BTreeMap<(String, String), CollectionAction>;
 pub fn desired_families(records: &BTreeMap<String, InstanceRecord>) -> AppliedFamilies {
     let mut desired: AppliedFamilies = BTreeMap::new();
     for record in records.values() {
+        // 内部资源（只在容器内网、没有宿主侧端点）：agentd 自探连不到，授权可以给，
+        // 但不该驱动采集面 —— 否则一台只跑内部库的机器会领到一份永远出不了数的工作。
+        if record.service.endpoints.is_empty() {
+            continue;
+        }
         let Some(family) = family_for_service_type(&record.service.service_type) else {
             continue;
         };
@@ -151,7 +156,7 @@ pub fn plan(
 mod tests {
     use super::*;
     use crate::app::key_service::lifecycle::{Grant, LifecycleStage};
-    use wist_contracts::key_service::{KeyService, KeyServiceIdentity};
+    use wist_contracts::key_service::{KeyService, KeyServiceEndpoint, KeyServiceIdentity};
 
     fn record(
         host: &str,
@@ -170,7 +175,11 @@ mod tests {
                     kind: "package".to_string(),
                     value: service_type.to_string(),
                 },
-                endpoints: Vec::new(),
+                endpoints: vec![KeyServiceEndpoint {
+                    protocol: "tcp".to_string(),
+                    bind_ip: "127.0.0.1".to_string(),
+                    port: 5432,
+                }],
                 container_id: None,
                 evidence: Vec::new(),
                 last_seen: "2026-12-04T10:00:00Z".to_string(),
@@ -232,6 +241,17 @@ mod tests {
         assert_eq!(
             desired[&("h1".to_string(), FAMILY_DATABASE_METRICS.to_string())],
             CollectionAction::Ensure
+        );
+    }
+
+    #[test]
+    fn internal_resource_does_not_drive_a_collection_family() {
+        let mut internal = record("h1", "postgres", CollectionIntent::On, Grant::Granted);
+        internal.service.endpoints.clear();
+        let desired = desired_families(&records(vec![internal]));
+        assert!(
+            desired.is_empty(),
+            "内部资源宿主碰不到，不该开采集面：{desired:?}"
         );
     }
 
