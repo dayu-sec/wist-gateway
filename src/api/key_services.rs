@@ -31,7 +31,9 @@ use crate::api::admin_auth::{admin_actor, require_admin_bearer};
 use crate::api::codes;
 use crate::api::error::ApiError;
 use crate::api::rate_limit;
+use crate::app::key_service::collection::family_for_service_type;
 use crate::app::key_service::lifecycle::{Grant, InstanceRecord};
+use crate::app::key_service::manual::{GrantAction, ManualGrants};
 use crate::app::key_service::policy::{self, KeyCollectionPolicy, PolicySet};
 
 /// 列表过滤（全部可选，AND 语义）。
@@ -60,11 +62,18 @@ pub struct KeyServiceView<'a> {
     ///
     /// 由 `endpoints` **派生**，不单独存储：两者是同一件事的两种表达，存两份迟早不一致。
     pub exposure: &'static str,
+    /// 现在是否真的能采：**有采集面**（该类型有探针）且**宿主可达**（有端点）。
+    ///
+    /// 页面用它回答「授权之后能不能真采到」，不用把「有没有探针」的知识复制到前端 ——
+    /// 探针清单只在 [`family_for_service_type`] 一处维护。
+    pub collectable: bool,
     pub container_id: Option<&'a str>,
     pub evidence: &'a [String],
     pub last_seen: &'a str,
     pub stage: &'static str,
     pub grant: &'static str,
+    /// 授权来源：`manual`（人工单行/批量）/ `default`（策略默认或未表态）。
+    pub grant_source: &'static str,
     pub collection: &'static str,
     pub intent: &'static str,
     pub policy_id: Option<&'a str>,
@@ -81,8 +90,14 @@ pub mod exposure {
     pub const INTERNAL: &str = "internal";
 }
 
+/// 授权来源。
+pub mod grant_source {
+    pub const MANUAL: &str = "manual";
+    pub const DEFAULT: &str = "default";
+}
+
 impl<'a> KeyServiceView<'a> {
-    fn of(record: &'a InstanceRecord) -> Self {
+    fn of(record: &'a InstanceRecord, manual: &ManualGrants) -> Self {
         Self {
             key: &record.service.key,
             host_id: &record.service.host_id,
@@ -95,11 +110,18 @@ impl<'a> KeyServiceView<'a> {
             } else {
                 exposure::PUBLISHED
             },
+            collectable: family_for_service_type(&record.service.service_type).is_some()
+                && !record.service.endpoints.is_empty(),
             container_id: record.service.container_id.as_deref(),
             evidence: &record.service.evidence,
             last_seen: &record.service.last_seen,
             stage: record.stage.as_str(),
             grant: record.grant.as_str(),
+            grant_source: if manual.get(&record.service.key).is_some() {
+                grant_source::MANUAL
+            } else {
+                grant_source::DEFAULT
+            },
             collection: record.collection.as_str(),
             intent: record.intent.as_str(),
             policy_id: record.policy_id.as_deref(),
@@ -128,7 +150,11 @@ pub struct KeyServiceList<'a> {
 }
 
 impl<'a> KeyServiceList<'a> {
-    fn build(generated_at: &'a str, records: impl Iterator<Item = &'a InstanceRecord>) -> Self {
+    fn build(
+        generated_at: &'a str,
+        manual: &'a ManualGrants,
+        records: impl Iterator<Item = &'a InstanceRecord>,
+    ) -> Self {
         let mut counts = KeyServiceCounts::default();
         let services: Vec<KeyServiceView<'a>> = records
             .map(|record| {
@@ -138,7 +164,7 @@ impl<'a> KeyServiceList<'a> {
                     Grant::Denied => counts.denied += 1,
                     Grant::None => counts.pending += 1,
                 }
-                KeyServiceView::of(record)
+                KeyServiceView::of(record, manual)
             })
             .collect();
         Self {
@@ -179,6 +205,7 @@ pub async fn list_key_services(
     };
     let list = KeyServiceList::build(
         &snapshot.generated_at,
+        &snapshot.manual,
         snapshot
             .registry
             .records()
@@ -207,6 +234,7 @@ pub async fn list_key_service_candidates(
     };
     let list = KeyServiceList::build(
         &snapshot.generated_at,
+        &snapshot.manual,
         snapshot
             .registry
             .records()
@@ -319,6 +347,104 @@ pub async fn delete_key_collection_policy(
         .into_response();
     }
     persist_and_publish(&state, set)
+}
+
+/// `POST /api/v1/admin/key-services/grants`
+///
+/// 实例级人工授权：允许 / 禁止 / 恢复默认。写 `grants.json`，订阅端下一拍重载并调和。
+#[derive(Debug, Deserialize)]
+pub struct KeyServiceGrantRequest {
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// `grant` / `deny` / `inherit`。
+    pub action: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KeyServiceGrantResponse {
+    /// 实际发生变化的实例数（已经是目标状态的不计）。
+    pub updated: usize,
+    /// 写入后的例外总数。
+    pub total_overrides: usize,
+}
+
+/// 一次批量最多多少个实例：页面全选也不会超过这个量级；防止误传全量库。
+const MAX_GRANT_KEYS: usize = 1000;
+
+/// 「加载-修改-保存」串行化：文件很小，竞争可忽略；不串行会丢并发写。
+fn grants_write_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+pub async fn set_key_service_grants(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Json(input): Json<KeyServiceGrantRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let Some(action) = GrantAction::parse(&input.action) else {
+        return ApiError::bad_request(
+            codes::KEY_SERVICE_GRANT_REQUEST_INVALID,
+            format!(
+                "action 必须是 grant / deny / inherit，收到 {:?}",
+                input.action
+            ),
+        )
+        .into_response();
+    };
+    let mut keys: Vec<String> = input
+        .keys
+        .into_iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        return ApiError::bad_request(
+            codes::KEY_SERVICE_GRANT_REQUEST_INVALID,
+            "keys 不能为空".to_string(),
+        )
+        .into_response();
+    }
+    if keys.len() > MAX_GRANT_KEYS {
+        return ApiError::bad_request(
+            codes::KEY_SERVICE_GRANT_REQUEST_INVALID,
+            format!("一次最多 {MAX_GRANT_KEYS} 个实例"),
+        )
+        .into_response();
+    }
+
+    let state_dir = &state.config.key_service.state_dir;
+    // 锁中毒也要继续：临界区只有文件读写，不能因为别的线程 panicked 就永久禁写。
+    let _guard = grants_write_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut grants = ManualGrants::load(state_dir);
+    let updated = grants.apply(&keys, action);
+    if updated > 0
+        && let Err(err) = grants.save(state_dir)
+    {
+        return ApiError::internal(
+            codes::KEY_SERVICE_GRANT_STORE_FAILED,
+            "failed to store manual grants",
+            err,
+        )
+        .into_response();
+    }
+    // **不动快照**：`grant` 与 `grant_source` 必须来自同一次调和，否则在订阅端下一拍
+    // （≤10s）之前，页面会把「旧的授权值」配上「新的来源」显示成「已拒绝（手动）」之类的假象。
+    // 页面已经用「下一轮轮询后重新判定」说明了这段延迟。
+    Json(KeyServiceGrantResponse {
+        updated,
+        total_overrides: grants.len(),
+    })
+    .into_response()
 }
 
 /// 作用域条目去空白、去空项（手工输入的 ID 常带尾随空格，留着只会永不命中）。

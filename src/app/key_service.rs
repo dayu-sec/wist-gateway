@@ -24,10 +24,12 @@ use wist_contracts::key_service::{self, KeyService};
 
 pub mod collection;
 pub mod lifecycle;
+pub mod manual;
 pub mod policy;
 
 use collection::{AppliedFamilies, CollectionAction, CollectionCommand, CollectionExecutor};
 use lifecycle::{HostObservation, KeyServiceRegistry, ReconcileOutcome, Thresholds};
+use manual::ManualGrants;
 use policy::{PolicyContext, PolicySet};
 
 /// 默认轮询间隔。数据面是 5 分钟一轮，10 秒足够及时且不会空转太频繁。
@@ -64,6 +66,8 @@ pub struct SubscriberConfig {
 pub struct KeyServiceSnapshot {
     pub registry: KeyServiceRegistry,
     pub policies: PolicySet,
+    /// 人工授权的例外（key → granted/denied）：视图用它区分「手动」与「默认」。
+    pub manual: ManualGrants,
     pub applied: AppliedFamilies,
     /// 最近一帧 DSNAP 的接收时间；空 = 还没收到任何快照。
     pub generated_at: String,
@@ -269,6 +273,8 @@ pub struct DsnapSubscriber {
     tailer: DsnapTailer,
     agents: BTreeMap<String, AgentSnapshot>,
     policies: PolicySet,
+    /// 实例级人工授权例外（管理面写 `grants.json`，本端每轮重载）。
+    manual: ManualGrants,
     registry: KeyServiceRegistry,
     /// 已成功下发的采集面（只在内存；重启后重发一次 Ensure 是幂等的）。
     applied: AppliedFamilies,
@@ -294,11 +300,13 @@ impl DsnapSubscriber {
             }
         };
         let registry = KeyServiceRegistry::load(&config.state_dir);
+        let manual = ManualGrants::load(&config.state_dir);
         Self {
             config,
             tailer,
             agents: state.agents,
             policies,
+            manual,
             registry,
             applied: AppliedFamilies::new(),
             snapshot: None,
@@ -331,6 +339,7 @@ impl DsnapSubscriber {
         let view = KeyServiceSnapshot {
             registry: self.registry.clone(),
             policies: self.policies.clone(),
+            manual: self.manual.clone(),
             applied: self.applied.clone(),
             generated_at,
         };
@@ -360,6 +369,12 @@ impl DsnapSubscriber {
             }
         };
         let lines = self.tailer.poll()?;
+        // 人工例外同样每轮重载（文件很小）：变了就立即调和一轮。
+        let manual = ManualGrants::load(&self.config.state_dir);
+        let manual_changed = manual != self.manual;
+        if manual_changed {
+            self.manual = manual;
+        }
         let mut outcome = PollOutcome {
             lines: lines.len(),
             ..PollOutcome::default()
@@ -383,8 +398,23 @@ impl DsnapSubscriber {
 
         // 状态机每轮都跑（不只更新时）：已授权实例的 `max_instances` 占位要按全量算；
         // 是否累计「未见」由每台主机的 `updated` 决定。
-        if outcome.updated > 0 || policies_changed || self.registry.records().is_empty() {
+        if outcome.updated > 0
+            || policies_changed
+            || manual_changed
+            || self.registry.records().is_empty()
+        {
             let reconcile = self.reconcile(&updated_hosts);
+            // 实例被慢减淘汰后，它的人工例外不该永存。
+            // **注册表为空时不动**：那是「还没收到快照 / 状态文件丢了」，不是「实例都没了」——
+            // 启动瞬间拿空集去 retain 会把用户已经做过的决定一次性删掉。
+            if !self.registry.records().is_empty() {
+                let alive = self.registry.keys();
+                if self.manual.retain(&alive) > 0
+                    && let Err(err) = self.manual.save(&self.config.state_dir)
+                {
+                    log::error!("key-service grants save failed (kept in memory): {err}");
+                }
+            }
             if reconcile.new_instances > 0
                 || reconcile.grant_changed > 0
                 || reconcile.stage_changed > 0
@@ -450,6 +480,7 @@ impl DsnapSubscriber {
         self.registry.reconcile(
             &observations,
             &self.policies,
+            &self.manual,
             &self.config.thresholds,
             &context,
             &chrono::Utc::now().to_rfc3339(),
@@ -733,13 +764,31 @@ mod tests {
     }
 
     fn subscriber_config(path: PathBuf, state_dir: PathBuf) -> SubscriberConfig {
+        // 默认集已清空（授权以实例为单位，默认不采）：这些用例测的是状态机与落盘，
+        // 用一份种子策略把 postgres 自动授权，保持原有断言。
+        fs::create_dir_all(&state_dir).expect("state dir");
+        let seed = state_dir.join("seed-policies.json");
+        crate::app::key_service::policy::PolicySet::new(vec![
+            crate::app::key_service::policy::KeyCollectionPolicy {
+                policy_id: "seed-postgres".to_string(),
+                scope: crate::app::key_service::policy::PolicyScope::default(),
+                service_types: vec!["postgres".to_string()],
+                action: crate::app::key_service::policy::PolicyAction::Grant,
+                expires_at: None,
+                max_instances: None,
+                created_by: "test".to_string(),
+                created_at: String::new(),
+            },
+        ])
+        .save(&seed)
+        .expect("seed policies");
         SubscriberConfig {
             enabled: true,
             dsnap_file: path,
             state_dir,
             poll_interval: DEFAULT_POLL_INTERVAL,
-            policies_seed_file: None,
-            seed_builtin_policies: true,
+            policies_seed_file: Some(seed),
+            seed_builtin_policies: false,
             thresholds: Thresholds::default(),
             tenant_id: "tenant-default".to_string(),
             environment_id: "env-default".to_string(),
@@ -784,6 +833,33 @@ mod tests {
         assert_eq!(
             reloaded.registry().records()["agent-a::postgres::5432"].grant,
             lifecycle::Grant::Granted
+        );
+    }
+
+    #[test]
+    fn manual_grants_survive_an_empty_registry() {
+        // 注册表为空 = 还没收到快照（或状态文件丢了），不是「实例都没了」。
+        // 这时拿空集去 retain 会把用户做过的决定一次性删掉。
+        let dir = temp_dir("grants-empty-registry");
+        let path = dir.join("agent-dsnap.jsonl");
+        fs::write(&path, "").expect("write");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        let mut grants = crate::app::key_service::manual::ManualGrants::default();
+        grants.apply(
+            &["agent-a::postgres::5432".to_string()],
+            crate::app::key_service::manual::GrantAction::Grant,
+        );
+        grants.save(&state_dir).expect("save grants");
+
+        let mut subscriber = DsnapSubscriber::load(subscriber_config(path, state_dir.clone()));
+        subscriber.poll_once().expect("poll");
+
+        let reloaded = crate::app::key_service::manual::ManualGrants::load(&state_dir);
+        assert_eq!(
+            reloaded.get("agent-a::postgres::5432"),
+            Some(lifecycle::Grant::Granted),
+            "空注册表不能清掉已有人工决定"
         );
     }
 

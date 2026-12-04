@@ -252,26 +252,20 @@ agent 离线、网关重启、文件轮转都不计数，否则一次抖动会�
 | `max_instances` | 单条策略最多匹配数量，超限转人工 |
 | `created_by` | 审计 |
 
-**默认策略集（建议）**
+**默认：不采**（2026-12-04 变更）
 
-| service_type | action | 采集面 |
-|---|---|---|
-| postgres / mysql / mongodb / redis | `grant` | 探针 |
-| kafka / rabbitmq / nats / pulsar | `grant` | 中间件探针 |
-| clickhouse / doris | `grant` | 探针 |
-| nginx / httpd / caddy / haproxy / envoy | `grant` | 日志 |
-| 未知中间件 / 业务 jar | `pending` | 不自动采 |
-| agentd / wparse / 平台组件 | `deny` | 不采 |
+产品**不再预置**任何默认授权集（`PolicySet::builtin_defaults()` 返回空集）。新实例一律
+`none`（未表态），由人工单行或批量批准。站点要「一类服务自动放行」时自己写策略
+（种子文件或 `policies.json`）—— 此时策略的角色是**类型默认值**，不是产品的默认行为。
 
-**Web / 代理全部纳入默认 `grant`**（nginx / httpd / caddy / haproxy / envoy）：
-这类服务几乎每台机都有，候选数量会明显增加，但采纳「授权与采集正交」后，
-多出来的只是授权记录，不会自动产生采集负载。
+| 情况 | 结果 |
+|---|---|
+| 没有策略、没有人工例外 | `none`（候选，不采） |
+| 命中策略 | 按策略 `grant` / `deny` / `pending` |
+| 有人工例外（`grants.json`） | 人工为准（优先级最高） |
 
-**暂无探针的类型先 `grant + off`**（redis / mongodb / rabbitmq 等）：
-探针后续支持，授权现在就给，避免探针上线时再重新走一遍授权；
-采集状态在探针就绪后从 `off` 自动转 `on`。
-
-每个实例的授权记录带 `policy_id`，便于批量复核与撤销。
+**为什么改**：内置默认把常见类型全自动授权，候选队列常年为空，「人工批准」形同虚设；
+而且授权的最小单位实际是实例 —— 默认值应由站点显式选择，而不是产品替他们选。
 
 ### 6.4 实现要点（阶段 3，**【现状】**）
 
@@ -283,8 +277,7 @@ agent 离线、网关重启、文件轮转都不计数，否则一次抖动会�
   出现而换来换去），剩下的按 key 升序填；超限落回 `pending`（人工）。
 - **策略来源优先级**：运行态 `policies.json` > 配置里的 `policies_file` 种子 > 内置默认集
   （`seed_builtin_policies = true` 时）。运行态文件存在但为空，视为「没有策略」，不往下退。
-- **内置默认集**分四条策略（databases / middleware / olap / web），
-  `created_by = "builtin-default"`，无过期、无上限。
+- **内置默认集**为空：见 §6.3「默认：不采」。
 
 ### 6.5 `collection` 与 `intent`（阶段 3 新增）
 
@@ -295,8 +288,51 @@ agent 离线、网关重启、文件轮转都不计数，否则一次抖动会�
 | `collection` | **实际**采集状态（off/on/paused/failing） | 阶段 4 的采集器（阶段 3 恒为 `off`，外部可置 `failing`） |
 | `intent` | 状态机**希望**采什么（off/on/paused） | 本状态机 |
 
-这样页面能同时回答「该不该采」与「实际有没有在采」；`granted + off + intent=on`
-就是设计稿 §7 说的「已授权、等待凭据/探针」，不会被误报成采集中。
+这样页面能同时回答「该不该采」与「实际有没有在采」。
+
+### 6.5.1 页面显示：`collectable` 与合并的「采集」列
+
+`intent` 是 `(grant, stage)` 的纯函数（`granted + active → on`，`granted + pending_revoke → paused`，
+其余 `off`），**作为页面上的一列是冗余的**；对内部资源它还会显示「希望采集」，
+与「永远采不到」相矛盾。所以页面不展示 `intent`，改用派生的 `collectable`：
+
+```
+collectable = family_for_service_type(type).is_some() && !endpoints.is_empty()
+```
+
+| 情况 | `collectable` | 例子 |
+|---|---|---|
+| 有探针 + 宿主可达 | `true` | 发布端口的 PG / MySQL / Doris / Kafka |
+| 有探针但宿主碰不到 | `false` | 只在容器内网的 PG |
+| 无探针 | `false` | nginx / redis（采集面还是 draft） |
+
+页面把「实际采集」与「可采集」合并成一列「采集」：
+
+| 文案 | 含义 |
+|---|---|
+| `采集中` / `采集失败` / `已暂停` | 采集器实际状态 |
+| `未采 · 待下发` | 可采但还没开面 |
+| `未采 · 无采集面` | 该类型暂无探针（draft） |
+| `未采 · 宿主不可达` | 内部资源 / 无宿主端点 |
+
+探针清单仍然只在 `family_for_service_type` 一处维护，前端不复制。
+
+### 6.5.2 实例级授权例外（`grants.json`）
+
+授权的最小单位是**实例**。人工的单行/批量操作写到 `grants.json`（与 `policies.json` 同目录）：
+
+```json
+{ "overrides": { "host-1::postgres::55439": "granted" } }
+```
+
+- 优先级：**手动 > 策略默认 > 未表态**。
+- 接口：`POST /api/v1/admin/key-services/grants {keys, action}`，
+  `action = grant | deny | inherit`（`inherit` = 删除例外、回到默认）；一次最多 1000 个实例。
+- 人工批准/拒绝**不受 `max_instances` 限制**（配额是策略的，不是人工的）。
+- 实例被慢减淘汰后，它的例外一并清除（订阅端每轮 `retain`）；注册表为空
+  （还没收到快照 / 状态文件丢了）时不动，避免启动瞬间清掉用户的决定。
+- 视图用 `grant_source`（`manual` / `default`）区分来源；它和 `grant` 必须来自同一次调和
+  （写接口只落盘，不即时改快照）。
 
 ### 6.6 采集面映射与下发（阶段 4，**【现状】**）
 
@@ -450,22 +486,21 @@ atlas 与网关调用同一函数，禁止各写一份（与 `fact_summary` 同�
 ```
 GET    /api/v1/admin/key-services                     实例清单（?grant=&stage=&service_type=&host_id=）
 GET    /api/v1/admin/key-services/candidates          候选（grant=none 且未 revoked）
-GET    /api/v1/admin/key-collection-policies          生效策略 + 内置默认集 + 覆盖类型
+POST   /api/v1/admin/key-services/grants              实例级授权：{keys, action=grant|deny|inherit}
+GET    /api/v1/admin/key-collection-policies          生效策略（类型默认）+ 覆盖类型
 POST   /api/v1/admin/key-collection-policies          新增/按 policy_id 覆盖
-DELETE /api/v1/admin/key-collection-policies/{id}     删除（删到空集 = 关掉全部预授权）
+DELETE /api/v1/admin/key-collection-policies/{id}     删除（删到空集 = 全部回到未表态）
 ```
 
 实现约定：
 
 - 读的是订阅端发布的**只读快照**（`ApiState::key_services`），不直接碰状态机；
-- 写策略只写 `policies.json` + 同步快照，订阅端下一拍（≈10s）重载并**立即调和一轮**；
+- 写策略只写 `policies.json` + 同步快照；写人工例外只写 `grants.json` + 同步快照；
+  订阅端下一拍（≈10s）重载并**立即调和一轮**；
 - 审计字段由网关写（`created_by = admin:<token指纹>`），不接受客户端自称；
-- 形状校验失败（空 `policy_id`/`service_types`、`max_instances = 0`、`expires_at` 非 RFC3339）
-  直接 400，**不落盘**；
-- 列表返回 `counts`（total / granted / pending / denied）与 `generated_at`。
-
-手动单实例 `grant/deny` 还没做：现在的人工兜底是“加一条策略”（按类型/主机范围），
-这与预授权模型一致；单实例例外要另设计持久化覆盖层，不与策略混在一起。
+- 形状校验失败（空 `policy_id`/`service_types`、`max_instances = 0`、`expires_at` 非 RFC3339、
+  空 `keys`、未知 `action`）直接 400，**不落盘**；
+- 列表返回 `counts`（total / granted / pending / denied）、`grant_source` 与 `generated_at`。
 
 页面：`wist-gateway-web` 的 `/key-services`（采集组）——
 「待授权候选」默认 tab（逐行批准 = 写一条 `scope = 主机 × 类型` 的 grant 策略）、

@@ -79,6 +79,8 @@ codes! {
     KEY_COLLECTION_POLICY_INVALID => "key_collection_policy_invalid",
     KEY_COLLECTION_POLICY_NOT_FOUND => "key_collection_policy_not_found",
     KEY_COLLECTION_POLICY_STORE_FAILED => "key_collection_policy_store_failed",
+    KEY_SERVICE_GRANT_REQUEST_INVALID => "key_service_grant_request_invalid",
+    KEY_SERVICE_GRANT_STORE_FAILED => "key_service_grant_store_failed",
     KEY_SERVICE_UNAVAILABLE => "key_service_unavailable",
     AGENT_PACKAGE_NOT_CONFIGURED => "agent_package_not_configured",
     AGENT_PACKAGE_NOT_FOUND => "agent_package_not_found",

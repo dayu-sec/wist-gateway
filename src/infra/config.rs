@@ -102,6 +102,9 @@ pub struct KeyServiceConfig {
     /// 人工维护的策略种子（运行态 `policies.json` 不存在时用它）。
     pub policies_file: Option<PathBuf>,
     /// 没有运行态策略、也没种子时，是否装内置默认集。
+    ///
+    /// **内置集当前为空**（2026-12-04 起产品不再预置默认授权）；开关保留给未来的内置基线，
+    /// 默认关。
     pub seed_builtin_policies: bool,
     /// 是否把采集意愿真的下成采集面工作（阶段 4）。
     pub auto_collection: bool,
@@ -446,7 +449,7 @@ struct RawKeyServiceConfig {
     /// 策略种子文件（相对配置目录）。
     #[serde(default)]
     policies_file: Option<String>,
-    /// 没有运行态策略、也没种子时，是否装内置默认集（默认真）。
+    /// 没有运行态策略、也没种子时，是否装内置默认集（内置集当前为空，默认关）。
     #[serde(default)]
     seed_builtin_policies: Option<bool>,
     /// 是否按关键服务自动开/停采集面（默认真）。
@@ -1511,7 +1514,7 @@ fn resolve_key_service_config(
             .unwrap_or(KEY_SERVICE_DEFAULT_POLL_SECONDS)
             .max(1),
         policies_file,
-        seed_builtin_policies: raw.seed_builtin_policies.unwrap_or(true),
+        seed_builtin_policies: raw.seed_builtin_policies.unwrap_or(false),
         auto_collection: raw.auto_collection.unwrap_or(true),
         suspect_after_rounds,
         pending_revoke_after_rounds,
@@ -1852,7 +1855,7 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
             state_dir: root.join("state").join("key-services"),
             poll_interval_seconds: KEY_SERVICE_DEFAULT_POLL_SECONDS,
             policies_file: None,
-            seed_builtin_policies: true,
+            seed_builtin_policies: false,
             auto_collection: true,
             suspect_after_rounds: 3,
             pending_revoke_after_rounds: 12,
@@ -2301,7 +2304,7 @@ policies = [
         assert_eq!(config.key_service.dsnap_file, None);
         assert_eq!(config.key_service.poll_interval_seconds, 10);
         assert!(config.key_service.policies_file.is_none());
-        assert!(config.key_service.seed_builtin_policies);
+        assert!(!config.key_service.seed_builtin_policies);
         assert!(config.key_service.auto_collection);
         assert_eq!(config.key_service.suspect_after_rounds, 3);
         assert_eq!(config.key_service.pending_revoke_after_rounds, 12);

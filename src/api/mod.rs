@@ -745,6 +745,11 @@ pub fn router_with_state(state: ApiState) -> Router {
             "/api/v1/admin/key-services/candidates",
             get(key_services::list_key_service_candidates),
         )
+        // 实例级人工授权（允许 / 禁止 / 恢复默认）。见 api/key_services.rs 与设计稿 §6.5.2。
+        .route(
+            "/api/v1/admin/key-services/grants",
+            post(key_services::set_key_service_grants),
+        )
         .route(
             "/api/v1/admin/key-collection-policies",
             get(key_services::list_key_collection_policies)

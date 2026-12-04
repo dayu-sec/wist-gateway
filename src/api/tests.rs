@@ -18860,6 +18860,17 @@ fn key_services_fixture() -> Vec<crate::app::key_service::lifecycle::InstanceRec
 async fn key_services_app(
     records: Vec<crate::app::key_service::lifecycle::InstanceRecord>,
 ) -> (TestEnv, axum::Router) {
+    key_services_app_with_manual(
+        records,
+        crate::app::key_service::manual::ManualGrants::default(),
+    )
+    .await
+}
+
+async fn key_services_app_with_manual(
+    records: Vec<crate::app::key_service::lifecycle::InstanceRecord>,
+    manual: crate::app::key_service::manual::ManualGrants,
+) -> (TestEnv, axum::Router) {
     let env = TestEnv::new().await;
     let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
     {
@@ -18868,6 +18879,7 @@ async fn key_services_app(
         snapshot.registry =
             crate::app::key_service::lifecycle::KeyServiceRegistry::with_records(records);
         snapshot.policies = crate::app::key_service::policy::PolicySet::builtin_defaults();
+        snapshot.manual = manual;
     }
     let app = super::router_with_state(state);
     (env, app)
@@ -18924,6 +18936,14 @@ async fn key_services_list_filters_and_counts_instances() {
     assert_eq!(postgres["intent"], "on");
     assert_eq!(postgres["endpoints"][0]["port"], 5432);
     assert_eq!(postgres["exposure"], "published");
+    // 有探针 + 宿主可达 → 可采集。
+    assert_eq!(postgres["collectable"], true);
+    // nginx 目前没有采集面（NetworkService 还是 draft）：有端点也不可采。
+    let nginx = services
+        .iter()
+        .find(|service| service["service_type"] == "nginx")
+        .expect("nginx listed");
+    assert_eq!(nginx["collectable"], false);
 
     // 过滤：按授权维度。
     let response = call_key_services(
@@ -18967,12 +18987,105 @@ async fn key_services_expose_internal_resources_as_internal() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = decode_json_response(response).await;
     assert_eq!(body["services"][0]["exposure"], "internal");
+    assert_eq!(
+        body["services"][0]["collectable"], false,
+        "内部资源宿主碰不到，不可采集"
+    );
     assert!(
         body["services"][0]["endpoints"]
             .as_array()
             .expect("endpoints")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn key_service_grant_batch_writes_manual_overrides() {
+    let (env, app) = key_services_app(key_services_fixture()).await;
+
+    let response = call_key_services(
+        &app,
+        "POST",
+        "/api/v1/admin/key-services/grants",
+        Some(TEST_ADMIN_API_TOKEN),
+        Some(serde_json::json!({
+            "keys": ["agent-node-a::postgres::5432"],
+            "action": "deny"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["updated"], 1);
+    assert_eq!(body["total_overrides"], 1);
+
+    let path = crate::app::key_service::manual::grants_path(&env.config.key_service.state_dir);
+    let grants =
+        crate::app::key_service::manual::ManualGrants::load(&env.config.key_service.state_dir);
+    assert_eq!(
+        grants.get("agent-node-a::postgres::5432"),
+        Some(crate::app::key_service::lifecycle::Grant::Denied),
+        "人工例外要落盘：{path:?}"
+    );
+
+    // 幂等：同一动作重复提交不再算改动。
+    let response = call_key_services(
+        &app,
+        "POST",
+        "/api/v1/admin/key-services/grants",
+        Some(TEST_ADMIN_API_TOKEN),
+        Some(serde_json::json!({
+            "keys": ["agent-node-a::postgres::5432"],
+            "action": "deny"
+        })),
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["updated"], 0);
+
+    // 视图的来源字段（`grant_source`）来自调和后的快照：手工装一份验证串行化形状。
+    let mut manual = crate::app::key_service::manual::ManualGrants::default();
+    manual.apply(
+        &["agent-node-a::postgres::5432".to_string()],
+        crate::app::key_service::manual::GrantAction::Deny,
+    );
+    let (_env2, app2) = key_services_app_with_manual(key_services_fixture(), manual).await;
+    let response = call_key_services(
+        &app2,
+        "GET",
+        "/api/v1/admin/key-services",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(response).await;
+    let postgres = body["services"]
+        .as_array()
+        .expect("services")
+        .iter()
+        .find(|service| service["key"] == "agent-node-a::postgres::5432")
+        .expect("postgres");
+    assert_eq!(postgres["grant_source"], "manual");
+
+    // 非法 action / 空 keys / 超过上限：400。
+    for payload in [
+        serde_json::json!({"keys": ["agent-node-a::postgres::5432"], "action": "allow"}),
+        serde_json::json!({"keys": [], "action": "grant"}),
+        serde_json::json!({
+            "keys": (0..1001).map(|i| format!("h::postgres::{i}")).collect::<Vec<_>>(),
+            "action": "grant"
+        }),
+    ] {
+        let response = call_key_services(
+            &app,
+            "POST",
+            "/api/v1/admin/key-services/grants",
+            Some(TEST_ADMIN_API_TOKEN),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
 }
 
 #[tokio::test]
@@ -19019,12 +19132,12 @@ async fn key_collection_policies_are_listed_created_and_deleted() {
     )
     .await;
     let body: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(body["policies"].as_array().map(Vec::len), Some(4));
-    assert_eq!(body["builtin_defaults"].as_array().map(Vec::len), Some(4));
-    assert!(
-        body["covered_service_types"]
-            .as_array()
-            .is_some_and(|types| types.iter().any(|item| item == "postgres")),
+    // 内置默认集已清空：产品不再预置自动授权，初始生效集为空。
+    assert_eq!(body["policies"].as_array().map(Vec::len), Some(0));
+    assert_eq!(body["builtin_defaults"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        body["covered_service_types"].as_array().map(Vec::len),
+        Some(0),
         "{body}"
     );
 
@@ -19045,7 +19158,7 @@ async fn key_collection_policies_are_listed_created_and_deleted() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(body["policies"].as_array().map(Vec::len), Some(5));
+    assert_eq!(body["policies"].as_array().map(Vec::len), Some(1));
     let created = body["policies"]
         .as_array()
         .expect("policies")
@@ -19062,7 +19175,7 @@ async fn key_collection_policies_are_listed_created_and_deleted() {
         &crate::app::key_service::policy::policies_path(&env.config.key_service.state_dir),
     )
     .expect("load policies");
-    assert_eq!(persisted.policies.len(), 5);
+    assert_eq!(persisted.policies.len(), 1);
 
     // 非法形状：max_instances = 0 → 400，且不写入。
     let response = call_key_services(
@@ -19083,9 +19196,9 @@ async fn key_collection_policies_are_listed_created_and_deleted() {
         &crate::app::key_service::policy::policies_path(&env.config.key_service.state_dir),
     )
     .expect("load policies");
-    assert_eq!(persisted.policies.len(), 5, "非法请求不落盘");
+    assert_eq!(persisted.policies.len(), 1, "非法请求不落盘");
 
-    // 删除 → 回到 4；再删同一条 → 404。
+    // 删除 → 回到 0；再删同一条 → 404。
     let response = call_key_services(
         &app,
         "DELETE",
@@ -19096,7 +19209,7 @@ async fn key_collection_policies_are_listed_created_and_deleted() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(body["policies"].as_array().map(Vec::len), Some(4));
+    assert_eq!(body["policies"].as_array().map(Vec::len), Some(0));
 
     let response = call_key_services(
         &app,

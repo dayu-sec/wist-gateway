@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use wist_contracts::key_service::KeyService;
 
+use super::manual::ManualGrants;
 use super::policy::{PolicyAction, PolicyContext, PolicySet};
 
 /// 授权维度。
@@ -272,6 +273,11 @@ impl KeyServiceRegistry {
         &self.records
     }
 
+    /// 注册表里还存在的 key（用于清理过期的人工授权例外）。
+    pub fn keys(&self) -> BTreeSet<String> {
+        self.records.keys().cloned().collect()
+    }
+
     pub fn hosts(&self) -> &BTreeMap<String, HostScan> {
         &self.hosts
     }
@@ -284,6 +290,7 @@ impl KeyServiceRegistry {
         &mut self,
         observations: &[HostObservation<'_>],
         policies: &PolicySet,
+        manual: &ManualGrants,
         thresholds: &Thresholds,
         context: &PolicyContext,
         now: &str,
@@ -320,20 +327,29 @@ impl KeyServiceRegistry {
         }
 
         for service in ordered.into_values() {
-            let matched = policies.evaluate(
-                &service.service_type,
-                &service.host_id,
-                &context.tenant_id,
-                &context.environment_id,
-                now,
-            );
-            let (mut action, policy_id, max_instances) = match matched {
-                Some(hit) => (
-                    hit.action,
-                    Some(hit.policy.policy_id.clone()),
-                    hit.policy.max_instances,
-                ),
-                None => (PolicyAction::Pending, None, None),
+            // 优先级：手动 > 策略默认 > 未表态。手动批准/拒绝绕过 `max_instances`：
+            // 那是策略的配额，人工的显式决定不该被配额挤成候选。
+            let manual_grant = manual.get(service.key.as_str());
+            let (mut action, policy_id, max_instances) = match manual_grant {
+                Some(Grant::Granted) => (PolicyAction::Grant, None, None),
+                Some(Grant::Denied) => (PolicyAction::Deny, None, None),
+                Some(Grant::None) | None => {
+                    let matched = policies.evaluate(
+                        &service.service_type,
+                        &service.host_id,
+                        &context.tenant_id,
+                        &context.environment_id,
+                        now,
+                    );
+                    match matched {
+                        Some(hit) => (
+                            hit.action,
+                            Some(hit.policy.policy_id.clone()),
+                            hit.policy.max_instances,
+                        ),
+                        None => (PolicyAction::Pending, None, None),
+                    }
+                }
             };
 
             // `max_instances`：已授权的仍占位，新实例按 key 顺序排队，超限转人工。
@@ -419,10 +435,13 @@ impl KeyServiceRegistry {
                         LifecycleStage::Suspect => outcome.suspected += 1,
                         LifecycleStage::PendingRevoke => outcome.pending_revoke += 1,
                         LifecycleStage::Revoked => {
-                            // 自动撤销：采集意图归零、授权回到「未表态」。
+                            // 自动撤销：采集意图归零、授权回到「未表态」（除非有人工例外，
+                            // 人工决定要保留 —— 实例再出现时直接生效）。
                             // 服务再出现时策略会重新命中，不需要人工重新批准。
-                            record.grant = Grant::None;
-                            record.policy_id = None;
+                            if manual.get(&record.service.key).is_none() {
+                                record.grant = Grant::None;
+                                record.policy_id = None;
+                            }
                             outcome.revoked += 1;
                         }
                         LifecycleStage::Candidate
@@ -528,7 +547,7 @@ fn intent_of(grant: Grant, stage: LifecycleStage) -> CollectionIntent {
 mod tests {
     use super::*;
     use crate::app::key_service::policy::{KeyCollectionPolicy, PolicyScope};
-    use wist_contracts::key_service::{KeyServiceEndpoint, KeyServiceIdentity};
+    use wist_contracts::key_service::{KeyServiceEndpoint, KeyServiceIdentity, service_type};
 
     const NOW: &str = "2026-12-04T10:00:00Z";
     const TENANT: &str = "tenant-default";
@@ -591,6 +610,29 @@ mod tests {
                 services,
             }],
             policies,
+            &ManualGrants::default(),
+            &Thresholds::default(),
+            &context(),
+            NOW,
+        )
+    }
+
+    fn observe_with_manual<'a>(
+        registry: &mut KeyServiceRegistry,
+        host: &'a str,
+        services: &'a [KeyService],
+        manual: &ManualGrants,
+        policies: &PolicySet,
+    ) -> ReconcileOutcome {
+        registry.reconcile(
+            &[HostObservation {
+                host_id: host,
+                reported_at: NOW,
+                updated: true,
+                services,
+            }],
+            policies,
+            manual,
             &Thresholds::default(),
             &context(),
             NOW,
@@ -893,6 +935,77 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(registry_path(&dir), b"{not json").unwrap();
         assert!(KeyServiceRegistry::load(&dir).records().is_empty());
+    }
+
+    #[test]
+    fn manual_grant_overrides_policy_default() {
+        let policies = grant_policy(&["postgres"]);
+        let services = vec![service("h1", "postgres", 5432)];
+
+        // 人工拒绝：实例级，绕过策略默认。
+        let mut manual = ManualGrants::default();
+        manual.apply(
+            &["h1::postgres::5432".to_string()],
+            super::super::manual::GrantAction::Deny,
+        );
+        let mut registry = KeyServiceRegistry::default();
+        observe_with_manual(&mut registry, "h1", &services, &manual, &policies);
+        let record = &registry.records()["h1::postgres::5432"];
+        assert_eq!(record.grant, Grant::Denied);
+        assert_eq!(record.stage, LifecycleStage::Ignored);
+        assert_eq!(record.policy_id, None, "人工决定不挂策略 id");
+    }
+
+    #[test]
+    fn manual_inherit_falls_back_to_policy_default() {
+        let policies = grant_policy(&["postgres"]);
+        let services = vec![service("h1", "postgres", 5432)];
+        let key = "h1::postgres::5432".to_string();
+
+        let mut manual = ManualGrants::default();
+        manual.apply(&[key.clone()], super::super::manual::GrantAction::Deny);
+        let mut registry = KeyServiceRegistry::default();
+        observe_with_manual(&mut registry, "h1", &services, &manual, &policies);
+        assert_eq!(registry.records()[&key].grant, Grant::Denied);
+
+        // 恢复默认 → 回到策略默认（授权）。
+        manual.apply(&[key.clone()], super::super::manual::GrantAction::Inherit);
+        observe_with_manual(&mut registry, "h1", &services, &manual, &policies);
+        let record = &registry.records()[&key];
+        assert_eq!(record.grant, Grant::Granted);
+        assert_eq!(record.policy_id.as_deref(), Some("grant-test"));
+    }
+
+    #[test]
+    fn manual_decisions_do_not_consume_policy_quota() {
+        // 策略配额只管策略自动授予；人工批准不该被 `max_instances` 挤成候选。
+        let limited = PolicySet::new(vec![KeyCollectionPolicy {
+            policy_id: "one-pg".to_string(),
+            scope: PolicyScope::default(),
+            service_types: vec![service_type::POSTGRES.to_string()],
+            action: PolicyAction::Grant,
+            expires_at: None,
+            max_instances: Some(1),
+            created_by: "test".to_string(),
+            created_at: String::new(),
+        }]);
+        let services = vec![
+            service("h1", "postgres", 5432),
+            service("h1", "postgres", 5433),
+        ];
+
+        let mut manual = ManualGrants::default();
+        manual.apply(
+            &["h1::postgres::5433".to_string()],
+            super::super::manual::GrantAction::Grant,
+        );
+        let mut registry = KeyServiceRegistry::default();
+        observe_with_manual(&mut registry, "h1", &services, &manual, &limited);
+        assert_eq!(
+            registry.records()["h1::postgres::5433"].grant,
+            Grant::Granted,
+            "人工批准不受策略配额限制"
+        );
     }
 
     #[test]

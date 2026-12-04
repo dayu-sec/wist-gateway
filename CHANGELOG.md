@@ -3,6 +3,21 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.63.0-alpha] - 2026-12-04
+
+**授权以实例为单位；默认不采。**
+
+- **实例级授权（新）**：`POST /api/v1/admin/key-services/grants {keys, action}`，
+  `action = grant | deny | inherit`；写 `grants.json`（与 `policies.json` 同目录），
+  优先级 **手动 > 策略默认 > 未表态**；一次最多 1000 个实例，人工决定不受 `max_instances` 限制。
+  实例被慢减淘汰后例外一并清除（注册表为空时不清理，避免启动瞬间丢掉决定）。
+- **默认不采**：内置默认集清空，`seed_builtin_policies` 默认改 `false`。新实例一律
+  「未表态」，由人工单行/批量批准；策略降为「类型默认」。
+- **视图**：新增 `grant_source`（`manual` / `default`）与 `collectable`（有探针 且 宿主可达）；
+  内部资源（无宿主端点）不驱动采集面。
+- **跟版 `wist-contracts 0.17.2`**：无发布端口的容器用容器名做定位符。
+- 设计稿 §6.3 / §6.5.1 / §6.5.2 / §9.2 同步（默认不采、grants.json、采集列口径）。
+
 ## [0.62.8-alpha] - 2026-12-04
 
 **关键服务：内部资源可识别但不驱动采集；容器发布端口不再被当成临时端口。**

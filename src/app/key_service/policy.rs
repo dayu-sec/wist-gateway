@@ -20,8 +20,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use wist_contracts::key_service::service_type;
-
 /// 策略动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -234,48 +232,13 @@ impl PolicySet {
             .find(|policy| policy.policy_id == policy_id)
     }
 
-    /// 内置默认集（设计稿 §6.3 已确认的那一版）。
+    /// 内置默认集：**空**。
     ///
-    /// 覆盖中间件与 Web/代理；未知服务不在表里 → 自然落回 `pending`，不需要一条兜底策略。
+    /// 设计变更（2026-12-04）：授权的最小单位改成「实例」，默认值不再自动放行。
+    /// 新实例一律「未表态」，由人工（单行或批量）批准；站点要「一类服务自动放行」
+    /// 时自己写策略（种子文件或 `policies.json`），不再由产品预置。
     pub fn builtin_defaults() -> Self {
-        let policies = vec![
-            builtin_policy(
-                "builtin-databases",
-                &[
-                    service_type::POSTGRES,
-                    service_type::MYSQL,
-                    service_type::MONGODB,
-                    service_type::REDIS,
-                ],
-            ),
-            builtin_policy(
-                "builtin-middleware",
-                &[
-                    service_type::KAFKA,
-                    service_type::RABBITMQ,
-                    service_type::NATS,
-                    service_type::PULSAR,
-                    service_type::ROCKETMQ,
-                ],
-            ),
-            builtin_policy(
-                "builtin-olap",
-                &[service_type::CLICKHOUSE, service_type::DORIS],
-            ),
-            builtin_policy(
-                "builtin-web",
-                &[
-                    service_type::NGINX,
-                    service_type::HTTPD,
-                    service_type::CADDY,
-                    service_type::HAPROXY,
-                    service_type::TRAEFIK,
-                    service_type::ENVOY,
-                    service_type::VARNISH,
-                ],
-            ),
-        ];
-        Self { policies }
+        Self::default()
     }
 
     /// 默认集覆盖的服务类型（审计 / 页面用）。
@@ -288,19 +251,6 @@ impl PolicySet {
     }
 }
 
-fn builtin_policy(policy_id: &str, service_types: &[&str]) -> KeyCollectionPolicy {
-    KeyCollectionPolicy {
-        policy_id: policy_id.to_string(),
-        scope: PolicyScope::default(),
-        service_types: service_types.iter().map(|item| item.to_string()).collect(),
-        action: PolicyAction::Grant,
-        expires_at: None,
-        max_instances: None,
-        created_by: "builtin-default".to_string(),
-        created_at: String::new(),
-    }
-}
-
 /// 运行态策略文件路径。
 pub fn policies_path(state_dir: &Path) -> PathBuf {
     state_dir.join(POLICIES_FILE)
@@ -309,6 +259,7 @@ pub fn policies_path(state_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wist_contracts::key_service::service_type;
 
     fn policy(id: &str, action: PolicyAction, types: &[&str]) -> KeyCollectionPolicy {
         KeyCollectionPolicy {
@@ -335,8 +286,10 @@ mod tests {
     }
 
     #[test]
-    fn builtin_defaults_cover_the_agreed_catalog() {
+    fn builtin_defaults_are_empty_so_nothing_is_auto_granted() {
+        // 默认值不再自动放行：授权的最小单位是实例，新实例一律「未表态」。
         let set = PolicySet::builtin_defaults();
+        assert!(set.policies.is_empty());
         for service_type in [
             service_type::POSTGRES,
             service_type::KAFKA,
@@ -344,16 +297,11 @@ mod tests {
             service_type::ENVOY,
             service_type::REDIS,
         ] {
-            let hit = set
-                .evaluate(service_type, "h1", "t1", "e1", NOW)
-                .unwrap_or_else(|| panic!("{service_type} should be granted by default"));
-            assert_eq!(hit.action, PolicyAction::Grant);
+            assert!(
+                set.evaluate(service_type, "h1", "t1", "e1", NOW).is_none(),
+                "{service_type} 不应被内置默认集自动授权"
+            );
         }
-        // 未知类型不在默认集里 → 候选。
-        assert!(
-            set.evaluate("some-business-app", "h1", "t1", "e1", NOW)
-                .is_none()
-        );
     }
 
     #[test]
@@ -492,9 +440,9 @@ mod tests {
         let set = PolicySet::load_or_seed(&dir, None, false).unwrap();
         assert!(set.policies.is_empty());
 
-        // 2) 开内置 → 默认集。
+        // 2) 开内置也不再自动授权：内置默认集已清空（授权以实例为单位）。
         let set = PolicySet::load_or_seed(&dir, None, true).unwrap();
-        assert_eq!(set.policies.len(), 4);
+        assert!(set.policies.is_empty());
 
         // 3) 种子文件优先于内置。
         let seed = dir.join("seed.json");
@@ -533,7 +481,11 @@ mod tests {
                 .as_nanos()
         ));
         let path = policies_path(&dir);
-        let set = PolicySet::builtin_defaults();
+        let set = PolicySet::new(vec![policy(
+            "allow-pg",
+            PolicyAction::Grant,
+            &[service_type::POSTGRES],
+        )]);
         set.save(&path).unwrap();
         assert_eq!(PolicySet::load_or_empty(&path).unwrap(), set);
     }
