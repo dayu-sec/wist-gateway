@@ -123,6 +123,15 @@ mod gateway_agents;
 // 与 `work_expiry` / `revocation_gc` 同一模式（自身 tick，不搭在任何请求路径上）。
 // 重新生成控制面代码时需回补本模块与 `main` 里那一行 spawn。
 mod self_state_history;
+// NOTE(hand-added): 关键服务 → 采集面执行器（阶段 4）。把状态机的采集意愿落到常驻工作，
+// 复用 `admin_ops::grant_standing_work_as`（与人工授权同一实现），不另造采集配置。
+// 见 `app/key_service/collection.rs` 与设计 `key-service-collection.md` §11。
+mod key_collection;
+// NOTE(hand-added): 关键服务的只读管理面（实例 / 候选 / 预授权策略）。
+// 读订阅端发布的快照；写策略走 `policies.json`。见 api/key_services.rs。
+mod key_services;
+
+pub use key_collection::KeyCollectionExecutor;
 // NOTE(hand-added): 网关侧「接入请求」通道（页面发起接入；CR-003）。对应 jumo 模型
 // Control.GatewayApp.LinkRequestInterface（环回），故路由手加。见 api/link_request.rs 与设计
 // `wist-design/doc/design/edge/gateway-onboard-request.md`。重新生成控制面代码时需回补本模块与下方路由。
@@ -254,6 +263,11 @@ pub struct ApiState {
     pub local_peers: LocalPeers,
     /// `app` / `role` 的推断注册表。按文件 mtime 缓存 —— 补登记不必重启网关。
     pub metrics_registry: Arc<RegistrySource>,
+    /// 关键服务链路的**只读快照**（订阅端每轮刷新；管理面读）。
+    ///
+    /// 写侧只有订阅端；管理面改策略走 `policies.json`，由订阅端重载 ——
+    /// 两把锁不交叉，避免“页面改了一半、状态机跑了一半”。
+    pub key_services: Arc<std::sync::RwLock<crate::app::key_service::KeyServiceSnapshot>>,
 }
 
 impl ApiState {
@@ -343,6 +357,9 @@ pub fn build_state_with_knowledge(
         link_request: Arc::new(Mutex::new(None)),
         local_peers,
         metrics_registry: Arc::new(RegistrySource::default()),
+        key_services: Arc::new(std::sync::RwLock::new(
+            crate::app::key_service::KeyServiceSnapshot::default(),
+        )),
     }
 }
 
@@ -717,6 +734,25 @@ pub fn router_with_state(state: ApiState) -> Router {
             get(view_agent_metrics_labels)
                 .put(put_agent_metrics_labels)
                 .delete(delete_agent_metrics_labels),
+        )
+        // NOTE(hand-added): 关键服务（实例 / 候选 / 预授权策略）管理面。见 api/key_services.rs 与设计
+        // `wist-design/doc/design/edge/key-service-collection.md` §9.2。
+        .route(
+            "/api/v1/admin/key-services",
+            get(key_services::list_key_services),
+        )
+        .route(
+            "/api/v1/admin/key-services/candidates",
+            get(key_services::list_key_service_candidates),
+        )
+        .route(
+            "/api/v1/admin/key-collection-policies",
+            get(key_services::list_key_collection_policies)
+                .post(key_services::put_key_collection_policy),
+        )
+        .route(
+            "/api/v1/admin/key-collection-policies/{policy_id}",
+            delete(key_services::delete_key_collection_policy),
         )
         // NOTE(hand-added): 数据采集吞吐视图（见 api/pipeline.rs 顶部说明）
         .route(

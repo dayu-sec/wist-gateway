@@ -15,6 +15,11 @@ use wist_error::ConfigReason;
 const DEFAULT_CONFIG_PATH: &str = "wist-gateway.toml";
 /// `[ingest]` 段缺省时的内部接入端点：只绑环回，避免明文监听被动暴露到网卡上。
 const DEFAULT_INGEST_LISTEN_ADDR: &str = "127.0.0.1:3001";
+
+/// 关键服务链路：DSNAP 输出文件相对 `[data_plane] work_dir` 的位置。
+const KEY_SERVICE_DSNAP_RELATIVE: &str = "data/out_dat/agent-dsnap.jsonl";
+/// 关键服务链路：默认轮询间隔（秒）。数据面 5 分钟一轮，10 秒足够及时。
+const KEY_SERVICE_DEFAULT_POLL_SECONDS: u64 = 10;
 const CONFIG_ENV: &str = "WIST_GATEWAY_CONFIG";
 /// 可选的**接口层**配置（默认文件名 `wist-gateway-pub.toml`）：现场选择（对外地址 / 身份引用 /
 /// 归属）单独一份，与主配置**分文件**。
@@ -84,6 +89,28 @@ const WEAK_ADMIN_API_TOKENS: &[&str] = &[
     "install-test-admin-token",
 ];
 
+/// 关键服务链路：DSNAP 文件订阅的落地配置。
+#[derive(Debug, Clone)]
+pub struct KeyServiceConfig {
+    /// 关闭时不读文件、不消费 CPU。
+    pub enabled: bool,
+    /// `agent-dsnap.jsonl` 的绝对路径；`None` = 无法定位（不启用）。
+    pub dsnap_file: Option<PathBuf>,
+    /// checkpoint、归并结果与状态机的目录。
+    pub state_dir: PathBuf,
+    pub poll_interval_seconds: u64,
+    /// 人工维护的策略种子（运行态 `policies.json` 不存在时用它）。
+    pub policies_file: Option<PathBuf>,
+    /// 没有运行态策略、也没种子时，是否装内置默认集。
+    pub seed_builtin_policies: bool,
+    /// 是否把采集意愿真的下成采集面工作（阶段 4）。
+    pub auto_collection: bool,
+    /// 慢减阈值（轮数）：疑似消失 / 待撤销 / 自动撤销。
+    pub suspect_after_rounds: u32,
+    pub pending_revoke_after_rounds: u32,
+    pub auto_revoke_after_rounds: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct AdminConfig {
     pub listen_addr: String,
@@ -148,6 +175,8 @@ pub struct AdminConfig {
     /// 管理面「配置与规则」从这里读 conf / topology / connectors / models。
     /// `None` = 没挂载（该页面回 503）。
     pub data_plane_work_dir: Option<PathBuf>,
+    /// 关键服务链路：DSNAP 文件订阅（见 `docs/design/key-service-collection.md`）。
+    pub key_service: KeyServiceConfig,
     /// 允许触发的一次性调查面（`None` = 全部已知面；空表 = 一个都不许）。
     ///
     /// 这是**上界**：每台机器实际开哪几面由 `investigation_grant` 决定，**默认全关**
@@ -304,6 +333,9 @@ struct RawAdminConfig {
     /// `[data_plane]` 段：数据面工作根的只读浏览器（管理面页面用）。
     #[serde(default)]
     data_plane: RawDataPlaneConfig,
+    /// `[key_service]` 段：DSNAP 文件订阅（关键服务链路）。
+    #[serde(default)]
+    key_service: RawKeyServiceConfig,
     /// `[investigations]` 段：一次性调查的**网关侧**授权与配额。
     #[serde(default)]
     investigations: RawInvestigationConfig,
@@ -399,6 +431,33 @@ struct RawKnowledgeConfig {
 struct RawIngestConfig {
     #[serde(default)]
     listen_addr: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawKeyServiceConfig {
+    /// 缺省跟随 `[data_plane] work_dir` 是否能定位到输出文件。
+    #[serde(default)]
+    enabled: Option<bool>,
+    /// 显式指定 `agent-dsnap.jsonl` 路径（相对配置目录）。
+    #[serde(default)]
+    dsnap_file: Option<String>,
+    #[serde(default)]
+    poll_interval_seconds: Option<u64>,
+    /// 策略种子文件（相对配置目录）。
+    #[serde(default)]
+    policies_file: Option<String>,
+    /// 没有运行态策略、也没种子时，是否装内置默认集（默认真）。
+    #[serde(default)]
+    seed_builtin_policies: Option<bool>,
+    /// 是否按关键服务自动开/停采集面（默认真）。
+    #[serde(default)]
+    auto_collection: Option<bool>,
+    #[serde(default)]
+    suspect_after_rounds: Option<u32>,
+    #[serde(default)]
+    pending_revoke_after_rounds: Option<u32>,
+    #[serde(default)]
+    auto_revoke_after_rounds: Option<u32>,
 }
 
 /// `[data_plane]` 段：数据面工作根（只读浏览）。
@@ -796,6 +855,23 @@ impl AdminConfig {
         )?;
         require_non_weak_admin_token(&admin_api_token)?;
         let trust_bundle = read_trust_bundle_file(config_dir, &raw.agent.trust_bundle_file, &env)?;
+        // `[data_plane] work_dir` 既是管理面只读浏览的根，也是关键服务找 DSNAP 文件的基准，
+        // 先算出来复用，不在结构体字面量里算两遍。
+        let data_plane_work_dir = normalize_optional(
+            raw.data_plane
+                .work_dir
+                .as_deref()
+                .map(|value| expand(&env, value))
+                .transpose()?,
+        )
+        .map(|value| absolutize_path(config_dir, Path::new(&value)));
+        let key_service = resolve_key_service_config(
+            &raw.key_service,
+            &env,
+            config_dir,
+            data_plane_work_dir.as_deref(),
+            &raw.agent.store_file,
+        )?;
         Ok(Self {
             listen_addr: expand(&env, &raw.server.listen_addr)?,
             public_base_url: trim_trailing_slash(expand(&env, &raw.server.public_base_url)?),
@@ -896,14 +972,8 @@ impl AdminConfig {
                 None => Some(DEFAULT_INGEST_LISTEN_ADDR.to_string()),
                 Some(value) => normalize_optional(Some(expand(&env, value)?)),
             },
-            data_plane_work_dir: normalize_optional(
-                raw.data_plane
-                    .work_dir
-                    .as_deref()
-                    .map(|value| expand(&env, value))
-                    .transpose()?,
-            )
-            .map(|value| absolutize_path(config_dir, Path::new(&value))),
+            data_plane_work_dir,
+            key_service,
             investigation_allowed_topics: raw.investigations.allowed_topics.map(|topics| {
                 topics
                     .into_iter()
@@ -1374,6 +1444,81 @@ fn resolved_database_url(
     Ok(normalize_optional(value))
 }
 
+/// 关键服务链路：把 `[key_service]` 段落成 [`KeyServiceConfig`]。
+///
+/// 文件位置优先取显式 `dsnap_file`（相对配置目录）；否则退到
+/// `[data_plane] work_dir` + [`KEY_SERVICE_DSNAP_RELATIVE`]。两者都没有 → 关闭，
+/// 不猜测、不空转（容器没挂数据面输出目录时读不到任何东西）。
+fn resolve_key_service_config(
+    raw: &RawKeyServiceConfig,
+    env: &EnvDict,
+    config_dir: &Path,
+    data_plane_work_dir: Option<&Path>,
+    store_file: &str,
+) -> Result<KeyServiceConfig, ConfigError> {
+    let dsnap_file = normalize_optional(
+        raw.dsnap_file
+            .as_deref()
+            .map(|value| expand(env, value))
+            .transpose()?,
+    )
+    .map(|value| absolutize_path(config_dir, Path::new(&value)))
+    .or_else(|| data_plane_work_dir.map(|dir| dir.join(KEY_SERVICE_DSNAP_RELATIVE)));
+    let enabled = raw.enabled.unwrap_or(dsnap_file.is_some()) && dsnap_file.is_some();
+
+    // 与 SQLite 同级：`/config/state/key-services`。checkpoint 与归并结果都在这里，
+    // 跟着网关自己的状态目录走，换数据卷不会丢。
+    let sqlite_path = default_sqlite_path(config_dir, store_file, env)?;
+    let state_dir = sqlite_path
+        .parent()
+        .map(|dir| dir.join("key-services"))
+        .unwrap_or_else(|| config_dir.join("state").join("key-services"));
+
+    let policies_file = normalize_optional(
+        raw.policies_file
+            .as_deref()
+            .map(|value| expand(env, value))
+            .transpose()?,
+    )
+    .map(|value| absolutize_path(config_dir, Path::new(&value)));
+
+    // 慢减阈值：默认 3 / 12 / 288（设计稿 §5.3）；必须单调递增且非零。
+    let suspect_after_rounds = raw.suspect_after_rounds.unwrap_or(3);
+    let pending_revoke_after_rounds = raw.pending_revoke_after_rounds.unwrap_or(12);
+    let auto_revoke_after_rounds = raw.auto_revoke_after_rounds.unwrap_or(288);
+    if suspect_after_rounds == 0 {
+        return Err(config_validation(
+            "key_service.suspect_after_rounds 必须 >= 1".to_string(),
+        ));
+    }
+    if pending_revoke_after_rounds < suspect_after_rounds {
+        return Err(config_validation(
+            "key_service.pending_revoke_after_rounds 必须 >= suspect_after_rounds".to_string(),
+        ));
+    }
+    if auto_revoke_after_rounds < pending_revoke_after_rounds {
+        return Err(config_validation(
+            "key_service.auto_revoke_after_rounds 必须 >= pending_revoke_after_rounds".to_string(),
+        ));
+    }
+
+    Ok(KeyServiceConfig {
+        enabled,
+        dsnap_file,
+        state_dir,
+        poll_interval_seconds: raw
+            .poll_interval_seconds
+            .unwrap_or(KEY_SERVICE_DEFAULT_POLL_SECONDS)
+            .max(1),
+        policies_file,
+        seed_builtin_policies: raw.seed_builtin_policies.unwrap_or(true),
+        auto_collection: raw.auto_collection.unwrap_or(true),
+        suspect_after_rounds,
+        pending_revoke_after_rounds,
+        auto_revoke_after_rounds,
+    })
+}
+
 fn normalize_optional(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
@@ -1701,6 +1846,18 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
         content_templates_file: None,
         ingest_listen_addr: None,
         data_plane_work_dir: None,
+        key_service: KeyServiceConfig {
+            enabled: false,
+            dsnap_file: None,
+            state_dir: root.join("state").join("key-services"),
+            poll_interval_seconds: KEY_SERVICE_DEFAULT_POLL_SECONDS,
+            policies_file: None,
+            seed_builtin_policies: true,
+            auto_collection: true,
+            suspect_after_rounds: 3,
+            pending_revoke_after_rounds: 12,
+            auto_revoke_after_rounds: 288,
+        },
         investigation_allowed_topics: None,
         investigation_max_per_agent_per_hour: DEFAULT_INVESTIGATION_MAX_PER_AGENT_PER_HOUR,
         investigation_report_retention_days: DEFAULT_INVESTIGATION_REPORT_RETENTION_DAYS,
@@ -2126,6 +2283,111 @@ policies = [
         )))
         .expect("config loads");
         assert_eq!(config.investigation_report_dir, None);
+    }
+
+    /// 同 `config_with_purpose`，但给出 `[data_plane]` 与 `[key_service]` 两段表体。
+    fn config_with_key_service(data_plane_body: &str, key_service_body: &str) -> String {
+        format!(
+            "[data_plane]\n{data_plane_body}\n\n[key_service]\n{key_service_body}\n\n[server]\nlisten_addr = \"127.0.0.1:3000\"\npublic_base_url = \"https://127.0.0.1:3000\"\nadmin_api_token = \"test-admin-token\"\n\n[agent]\ntrust_bundle = \"internal-ca-stub\"\ntenant_id = \"tenant-default\"\nenvironment_id = \"env-default\"\n",
+        )
+    }
+
+    #[test]
+    fn key_service_defaults_off_without_work_dir() {
+        // 既无 `[data_plane]` 也无 `[key_service]`：定位不到文件 → 关，不空转。
+        let path = write_temp_config(&config_with_key_service("", ""));
+        let config = AdminConfig::load_from_path(&path).expect("config loads");
+        assert!(!config.key_service.enabled);
+        assert_eq!(config.key_service.dsnap_file, None);
+        assert_eq!(config.key_service.poll_interval_seconds, 10);
+        assert!(config.key_service.policies_file.is_none());
+        assert!(config.key_service.seed_builtin_policies);
+        assert!(config.key_service.auto_collection);
+        assert_eq!(config.key_service.suspect_after_rounds, 3);
+        assert_eq!(config.key_service.pending_revoke_after_rounds, 12);
+        assert_eq!(config.key_service.auto_revoke_after_rounds, 288);
+        assert!(
+            config.key_service.state_dir.ends_with("key-services"),
+            "state 目录应跟 SQLite 同级：{:?}",
+            config.key_service.state_dir
+        );
+        assert!(config.key_service.state_dir.is_absolute());
+    }
+
+    #[test]
+    fn key_service_follows_data_plane_work_dir() {
+        // 有工作根就默认开，文件位置 = `<work_dir>/data/out_dat/agent-dsnap.jsonl`。
+        let path = write_temp_config(&config_with_key_service("work_dir = \"data-plane\"", ""));
+        let config = AdminConfig::load_from_path(&path).expect("config loads");
+        assert!(config.key_service.enabled);
+        let work_dir = config.data_plane_work_dir.clone().expect("work dir");
+        assert_eq!(
+            config.key_service.dsnap_file.as_deref(),
+            Some(work_dir.join("data/out_dat/agent-dsnap.jsonl").as_path())
+        );
+    }
+
+    #[test]
+    fn key_service_explicit_file_wins_and_can_be_disabled() {
+        // 显式路径优先，且相对配置目录解析；显式 `enabled = false` 能压过工作根的默认开。
+        let path = write_temp_config(&config_with_key_service(
+            "work_dir = \"data-plane\"",
+            "dsnap_file = \"in/dsnap.jsonl\"\npoll_interval_seconds = 0",
+        ));
+        let config = AdminConfig::load_from_path(&path).expect("config loads");
+        let expected = path.parent().expect("parent").join("in/dsnap.jsonl");
+        assert_eq!(
+            config.key_service.dsnap_file.as_deref(),
+            Some(expected.as_path())
+        );
+        // `0` 会被抬到 1，避免热循环。
+        assert_eq!(config.key_service.poll_interval_seconds, 1);
+
+        let path = write_temp_config(&config_with_key_service(
+            "work_dir = \"data-plane\"",
+            "enabled = false",
+        ));
+        let config = AdminConfig::load_from_path(&path).expect("config loads");
+        assert!(!config.key_service.enabled);
+        assert!(config.key_service.dsnap_file.is_some(), "文件仍可解析出来");
+    }
+
+    #[test]
+    fn key_service_policies_and_thresholds_are_configurable() {
+        let path = write_temp_config(&config_with_key_service(
+            "",
+            "policies_file = \"policies/key-service.json\"\nseed_builtin_policies = false\nauto_collection = false\nsuspect_after_rounds = 5\npending_revoke_after_rounds = 10\nauto_revoke_after_rounds = 100",
+        ));
+        let config = AdminConfig::load_from_path(&path).expect("config loads");
+        assert_eq!(
+            config.key_service.policies_file.as_deref(),
+            Some(
+                path.parent()
+                    .expect("parent")
+                    .join("policies/key-service.json")
+                    .as_path()
+            )
+        );
+        assert!(!config.key_service.seed_builtin_policies);
+        assert!(!config.key_service.auto_collection);
+        assert_eq!(config.key_service.suspect_after_rounds, 5);
+        assert_eq!(config.key_service.pending_revoke_after_rounds, 10);
+        assert_eq!(config.key_service.auto_revoke_after_rounds, 100);
+    }
+
+    #[test]
+    fn key_service_rejects_non_monotonic_thresholds() {
+        for body in [
+            "suspect_after_rounds = 0",
+            "suspect_after_rounds = 10\npending_revoke_after_rounds = 5",
+            "pending_revoke_after_rounds = 20\nauto_revoke_after_rounds = 10",
+        ] {
+            let path = write_temp_config(&config_with_key_service("", body));
+            assert!(
+                AdminConfig::load_from_path(&path).is_err(),
+                "阈值写反了必须在启动时拒绝：{body}"
+            );
+        }
     }
 
     #[test]

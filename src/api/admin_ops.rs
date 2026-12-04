@@ -925,10 +925,22 @@ async fn auto_probe_on_conflict(state: &ApiState, agent_id: &str, status: Status
 ///
 /// 顺序不是随意排的：先要判定（否则不知道是哪类机器、取不到模板），再要采集就绪
 /// （否则展开出来的单元落不了数据面），最后才谈内容。
+#[allow(clippy::result_large_err)]
 async fn grant_standing_work(
     state: &ApiState,
     agent_id: &str,
     input: &GrantWorkRequest,
+) -> Response {
+    grant_standing_work_as(state, agent_id, input, "admin").await
+}
+
+/// 同 [`grant_standing_work`]，但记录是**谁**下的授权（审计）：
+/// 人工点击是 `admin`，关键服务自动开面是 `key-service`。
+pub(crate) async fn grant_standing_work_as(
+    state: &ApiState,
+    agent_id: &str,
+    input: &GrantWorkRequest,
+    updated_by: &str,
 ) -> Response {
     let knowledge = state.knowledge();
     let Some(content) = knowledge.content.as_deref() else {
@@ -1133,7 +1145,7 @@ async fn grant_standing_work(
         plan_version,
         effective_from: now.clone(),
         status: "active".to_string(),
-        updated_by: "admin".to_string(),
+        updated_by: updated_by.to_string(),
         updated_at: now.clone(),
     };
     if let Err(err) = state.store.save_standing_work(&work).await {

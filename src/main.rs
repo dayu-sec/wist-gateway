@@ -133,6 +133,37 @@ async fn run_main() -> Result<(), wist_gateway::AppError> {
         state.config.agent_log_retention(),
     );
 
+    // 关键服务链路第一段：只读数据面落下的 `agent-dsnap.jsonl`，按 agent 归并最新快照，
+    // 再跑策略匹配与快增慢减状态机。未配置（没挂数据面输出目录）时 `enabled = false`，这里直接不启。
+    if let Some(dsnap_file) = state.config.key_service.dsnap_file.clone() {
+        wist_gateway::app::key_service::spawn_subscriber(
+            wist_gateway::app::key_service::SubscriberConfig {
+                enabled: state.config.key_service.enabled,
+                dsnap_file,
+                state_dir: state.config.key_service.state_dir.clone(),
+                poll_interval: std::time::Duration::from_secs(
+                    state.config.key_service.poll_interval_seconds,
+                ),
+                policies_seed_file: state.config.key_service.policies_file.clone(),
+                seed_builtin_policies: state.config.key_service.seed_builtin_policies,
+                thresholds: wist_gateway::app::key_service::lifecycle::Thresholds {
+                    suspect_after: state.config.key_service.suspect_after_rounds,
+                    pending_revoke_after: state.config.key_service.pending_revoke_after_rounds,
+                    auto_revoke_after: state.config.key_service.auto_revoke_after_rounds,
+                },
+                tenant_id: state.config.tenant_id.clone(),
+                environment_id: state.config.environment_id.clone(),
+                auto_collection: state.config.key_service.auto_collection,
+            },
+            Some(std::sync::Arc::new(
+                wist_gateway::api::KeyCollectionExecutor::new(state.clone()),
+            )),
+            Some(state.key_services.clone()),
+        );
+    } else {
+        log::info!("key-service dsnap subscriber unavailable (no dsnap file resolved)");
+    }
+
     if let Some(ingest_addr) = ingest_addr {
         // 数据面（warp-parse）订阅端的**内部**接入端点：明文 HTTP，默认只绑环回。
         // 为什么不能复用下面的 HTTPS 监听：数据面的 sink 连接器没有 TLS 参数（见 api/ingest.rs）。

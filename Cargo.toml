@@ -117,6 +117,7 @@ tower = { version = "0.5", features = ["util"] }
 # agentd/gateway，全部上 crates.io 后把下面几行注回 registry。
 # **全部已发布**（contracts 0.17.0 / api 0.16.0 / metrics 0.22.1 / validate 0.15.0），patch 已切回
 # registry 并保持注释（留着会让 CI 报 `patch location ... does not contain packages`）。
+# **0.17.1 已于 2026-12-04 发布**（关键服务判定 `key_service`），patch 已切回 registry。
 # wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }
 # wist-metrics = { path = "../wist-metrics" }

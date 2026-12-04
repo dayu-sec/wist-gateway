@@ -19,7 +19,7 @@ use wist_api::status::{AgentStatusAck, AgentStatusReport, AgentWorkState, AgentW
 use crate::app::knowledge::{KnowledgeSource, LoadedKnowledge};
 use crate::infra::{
     AdminConfig, AgentStatusUpdate, DEFAULT_AGENT_UPLINK_PORT, DEFAULT_AGENT_UPLINK_SETTING_ID,
-    KnowledgeActivation, LocalPeers, SqliteStore, Store, StoredAgentCommand,
+    KeyServiceConfig, KnowledgeActivation, LocalPeers, SqliteStore, Store, StoredAgentCommand,
     StoredAgentInstallPackage, StoredAgentInstallPackageAddress, StoredAgentRevocation,
     StoredAgentUplinkAddress, StoredCredentialStatus, StoredEnrollmentTokenStatus,
     StoredInvestigationGrant, StoredKnowledgePackage, StoredResponseGrant, VerifiedAgentIdentity,
@@ -11310,7 +11310,19 @@ impl TestEnv {
             // 内部接入端点默认关：测试走 `router()`，明文监听由 main.rs 单独起。
             ingest_listen_addr: None,
             data_plane_work_dir: None,
-            // 调查闸默认值（与线上一致）：上界全开、每小时 12 次、保留 7 天、报告目录跟数据面布局。
+            // 关键服务 DSNAP 订阅：测试默认关（要测的用例自己起订阅端）。
+            key_service: KeyServiceConfig {
+                enabled: false,
+                dsnap_file: None,
+                state_dir: root.join("state").join("key-services"),
+                poll_interval_seconds: 10,
+                policies_file: None,
+                seed_builtin_policies: true,
+                auto_collection: true,
+                suspect_after_rounds: 3,
+                pending_revoke_after_rounds: 12,
+                auto_revoke_after_rounds: 288,
+            },
             investigation_allowed_topics: None,
             investigation_max_per_agent_per_hour:
                 crate::infra::config::DEFAULT_INVESTIGATION_MAX_PER_AGENT_PER_HOUR,
@@ -11390,6 +11402,9 @@ async fn test_state() -> ApiState {
         link_request: Arc::new(Mutex::new(None)),
         local_peers: LocalPeers::resolve(&env.config),
         metrics_registry: Arc::new(crate::app::metrics_registry::RegistrySource::default()),
+        key_services: Arc::new(std::sync::RwLock::new(
+            crate::app::key_service::KeyServiceSnapshot::default(),
+        )),
     }
 }
 
@@ -18575,6 +18590,564 @@ impl TestEnv {
         env.config.content_templates_file = Some(templates);
         env
     }
+}
+
+// ── 阶段 4：关键服务 → 采集面（DatabaseMetrics）────────────────────────────
+
+const METRICS_CATALOG: &str = r#"
+catalog_version = 9
+
+[[units]]
+unit_id = "linux-db-metrics"
+family = "DatabaseMetrics"
+capability = "collect_metrics"
+platform = "linux"
+match = ""
+rule_ref = "agent_uplink"
+requires_privilege = "root"
+status = "active"
+
+[[units.sources]]
+kind = "PostgresInstance"
+target = "auto"
+
+[[units.sources]]
+kind = "MysqlInstance"
+target = "auto"
+
+[[units]]
+unit_id = "mac-metrics"
+family = "HostMetrics"
+capability = "collect_metrics"
+platform = "macos"
+match = ""
+rule_ref = "agent_uplink"
+requires_privilege = "none"
+status = "active"
+
+[[units.sources]]
+kind = "MetricInterval"
+target = "15s"
+"#;
+
+const METRICS_PACKS: &str = r#"
+[[pack]]
+pack_id = "linux-db-metrics"
+platform = "linux"
+kind = "Baseline"
+families = ["DatabaseMetrics"]
+unit_refs = ["linux-db-metrics"]
+catalog_version = 9
+status = "active"
+
+[[pack]]
+pack_id = "macos-base"
+platform = "macos"
+kind = "Baseline"
+families = ["HostMetrics"]
+unit_refs = ["mac-metrics"]
+catalog_version = 9
+status = "active"
+"#;
+
+const METRICS_TEMPLATES: &str = r#"
+[[template]]
+template_id = "linux-data"
+machine_class = "LinuxData"
+platform = "linux"
+pack_refs = ["linux-db-metrics"]
+catalog_version = 9
+template_version = 1
+status = "active"
+
+[[template]]
+template_id = "macos-daily"
+machine_class = "MacDaily"
+platform = "macos"
+pack_refs = ["macos-base"]
+catalog_version = 9
+template_version = 1
+status = "active"
+"#;
+
+async fn metrics_content_env() -> TestEnv {
+    let mut env = TestEnv::new().await;
+    let dir = env._root.join("metrics-content");
+    std::fs::create_dir_all(&dir).expect("create content dir");
+    let catalog = dir.join("catalog.toml");
+    std::fs::write(&catalog, METRICS_CATALOG).expect("write catalog");
+    let packs = dir.join("packs.toml");
+    std::fs::write(&packs, METRICS_PACKS).expect("write packs");
+    let templates = dir.join("templates.toml");
+    std::fs::write(&templates, METRICS_TEMPLATES).expect("write templates");
+    env.config.content_catalog_file = Some(catalog);
+    env.config.content_packs_file = Some(packs);
+    env.config.content_templates_file = Some(templates);
+    env
+}
+
+#[tokio::test]
+async fn key_collection_executor_ensures_pauses_and_revokes_standing_work() {
+    use crate::app::key_service::collection::{
+        CollectionAction, CollectionCommand, CollectionExecutor,
+    };
+
+    let env = metrics_content_env().await;
+    linux_agent_classified(&env, "LinuxData").await;
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    let executor = super::KeyCollectionExecutor::new(state);
+    let command = |action| CollectionCommand {
+        agent_id: "agent-node-a".to_string(),
+        family: "DatabaseMetrics".to_string(),
+        action,
+    };
+
+    // Ensure：走标准授权链，工作落地且审计主体是 key-service。
+    executor
+        .apply(&command(CollectionAction::Ensure))
+        .await
+        .unwrap();
+    let work = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|work| work.family == "DatabaseMetrics")
+        .expect("standing work granted");
+    assert_eq!(work.status, "active");
+    assert_eq!(work.updated_by, "key-service");
+    let spec = WorkSpec::parse(&work.spec).expect("spec");
+    assert_eq!(spec.units[0].unit_id, "linux-db-metrics");
+
+    // 幂等：已 active 时再 Ensure 不得抬 plan_version。
+    let plan_version = work.plan_version;
+    executor
+        .apply(&command(CollectionAction::Ensure))
+        .await
+        .unwrap();
+    let work = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .unwrap()
+        .expect("work still there");
+    assert_eq!(work.plan_version, plan_version);
+
+    // Pause → 保留授权、状态暂停；再 Ensure 恢复。
+    executor
+        .apply(&command(CollectionAction::Pause))
+        .await
+        .unwrap();
+    let work = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .unwrap()
+        .expect("work");
+    assert_eq!(work.status, "paused");
+    executor
+        .apply(&command(CollectionAction::Ensure))
+        .await
+        .unwrap();
+    let work = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .unwrap()
+        .expect("work");
+    assert_eq!(work.status, "active");
+
+    // Revoke → 终态；再 Pause 不得把它改回来。
+    executor
+        .apply(&command(CollectionAction::Revoke))
+        .await
+        .unwrap();
+    executor
+        .apply(&command(CollectionAction::Pause))
+        .await
+        .unwrap();
+    let work = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .unwrap()
+        .expect("work");
+    assert_eq!(work.status, "revoked");
+}
+
+// ── 阶段 3.5：关键服务管理面（实例 / 候选 / 策略）──────────────────
+
+fn key_instance(
+    host: &str,
+    service_type: &str,
+    port: u16,
+    grant: crate::app::key_service::lifecycle::Grant,
+    stage: crate::app::key_service::lifecycle::LifecycleStage,
+    intent: crate::app::key_service::lifecycle::CollectionIntent,
+) -> crate::app::key_service::lifecycle::InstanceRecord {
+    use crate::app::key_service::lifecycle::{Collection, InstanceRecord};
+    use wist_contracts::key_service::{KeyService, KeyServiceEndpoint, KeyServiceIdentity};
+
+    InstanceRecord {
+        service: KeyService {
+            key: format!("{host}::{service_type}::{port}"),
+            host_id: host.to_string(),
+            service_type: service_type.to_string(),
+            version: Some("16.16".to_string()),
+            identity: KeyServiceIdentity {
+                kind: "image".to_string(),
+                value: service_type.to_string(),
+            },
+            endpoints: vec![KeyServiceEndpoint {
+                protocol: "tcp".to_string(),
+                bind_ip: "0.0.0.0".to_string(),
+                port,
+            }],
+            container_id: None,
+            evidence: vec!["source=image_tag".to_string()],
+            last_seen: "2026-12-04T00:00:00Z".to_string(),
+        },
+        stage,
+        grant,
+        collection: Collection::Off,
+        intent,
+        policy_id: None,
+        missed_rounds: 0,
+        first_seen_at: "2026-12-04T00:00:00Z".to_string(),
+        updated_at: "2026-12-04T00:00:00Z".to_string(),
+    }
+}
+
+fn key_services_fixture() -> Vec<crate::app::key_service::lifecycle::InstanceRecord> {
+    use crate::app::key_service::lifecycle::{CollectionIntent, Grant, LifecycleStage};
+    vec![
+        key_instance(
+            "agent-node-a",
+            "postgres",
+            5432,
+            Grant::Granted,
+            LifecycleStage::Active,
+            CollectionIntent::On,
+        ),
+        key_instance(
+            "agent-node-a",
+            "nginx",
+            80,
+            Grant::None,
+            LifecycleStage::Candidate,
+            CollectionIntent::Off,
+        ),
+        key_instance(
+            "agent-node-b",
+            "redis",
+            6379,
+            Grant::Denied,
+            LifecycleStage::Ignored,
+            CollectionIntent::Off,
+        ),
+        key_instance(
+            "agent-node-b",
+            "mysql",
+            3306,
+            Grant::None,
+            LifecycleStage::Revoked,
+            CollectionIntent::Off,
+        ),
+    ]
+}
+
+async fn key_services_app(
+    records: Vec<crate::app::key_service::lifecycle::InstanceRecord>,
+) -> (TestEnv, axum::Router) {
+    let env = TestEnv::new().await;
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    {
+        let mut snapshot = state.key_services.write().expect("snapshot");
+        snapshot.generated_at = "2026-12-04T00:00:00Z".to_string();
+        snapshot.registry =
+            crate::app::key_service::lifecycle::KeyServiceRegistry::with_records(records);
+        snapshot.policies = crate::app::key_service::policy::PolicySet::builtin_defaults();
+    }
+    let app = super::router_with_state(state);
+    (env, app)
+}
+
+async fn call_key_services(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> Response {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(body) => builder.body(Body::from(body.to_string())).expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+    app.clone().oneshot(request).await.expect("route response")
+}
+
+#[tokio::test]
+async fn key_services_list_filters_and_counts_instances() {
+    let (_env, app) = key_services_app(key_services_fixture()).await;
+
+    let response = call_key_services(
+        &app,
+        "GET",
+        "/api/v1/admin/key-services",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["generated_at"], "2026-12-04T00:00:00Z");
+    assert_eq!(body["counts"]["total"], 4);
+    assert_eq!(body["counts"]["granted"], 1);
+    assert_eq!(body["counts"]["pending"], 2);
+    assert_eq!(body["counts"]["denied"], 1);
+    let services = body["services"].as_array().expect("services");
+    assert_eq!(services.len(), 4);
+    let postgres = services
+        .iter()
+        .find(|service| service["service_type"] == "postgres")
+        .expect("postgres listed");
+    assert_eq!(postgres["stage"], "active");
+    assert_eq!(postgres["grant"], "granted");
+    assert_eq!(postgres["intent"], "on");
+    assert_eq!(postgres["endpoints"][0]["port"], 5432);
+
+    // 过滤：按授权维度。
+    let response = call_key_services(
+        &app,
+        "GET",
+        "/api/v1/admin/key-services?grant=denied",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["counts"]["total"], 1);
+    assert_eq!(body["services"][0]["service_type"], "redis");
+}
+
+#[tokio::test]
+async fn key_service_candidates_exclude_granted_and_revoked() {
+    let (_env, app) = key_services_app(key_services_fixture()).await;
+    let response = call_key_services(
+        &app,
+        "GET",
+        "/api/v1/admin/key-services/candidates",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    let services = body["services"].as_array().expect("services");
+    assert_eq!(services.len(), 1, "只有仍在场的未表态实例是候选：{body}");
+    assert_eq!(services[0]["service_type"], "nginx");
+}
+
+#[tokio::test]
+async fn key_service_admin_requires_an_admin_token() {
+    let (_env, app) = key_services_app(key_services_fixture()).await;
+    for uri in [
+        "/api/v1/admin/key-services",
+        "/api/v1/admin/key-services/candidates",
+        "/api/v1/admin/key-collection-policies",
+    ] {
+        let response = call_key_services(&app, "GET", uri, None, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn key_collection_policies_are_listed_created_and_deleted() {
+    let (env, app) = key_services_app(key_services_fixture()).await;
+
+    let response = call_key_services(
+        &app,
+        "GET",
+        "/api/v1/admin/key-collection-policies",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["policies"].as_array().map(Vec::len), Some(4));
+    assert_eq!(body["builtin_defaults"].as_array().map(Vec::len), Some(4));
+    assert!(
+        body["covered_service_types"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|item| item == "postgres")),
+        "{body}"
+    );
+
+    // 新增一条：写入 policies.json，并立即出现在生效集里。
+    let response = call_key_services(
+        &app,
+        "POST",
+        "/api/v1/admin/key-collection-policies",
+        Some(TEST_ADMIN_API_TOKEN),
+        Some(serde_json::json!({
+            "policy_id": "manual-allow-redis",
+            "scope": { "host_ids": ["agent-node-b"] },
+            "service_types": ["redis"],
+            "action": "grant",
+            "max_instances": 5
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["policies"].as_array().map(Vec::len), Some(5));
+    let created = body["policies"]
+        .as_array()
+        .expect("policies")
+        .iter()
+        .find(|policy| policy["policy_id"] == "manual-allow-redis")
+        .expect("created policy");
+    assert!(
+        created["created_by"]
+            .as_str()
+            .is_some_and(|actor| actor.starts_with("admin:")),
+        "审计主体由网关写：{created}"
+    );
+    let persisted = crate::app::key_service::policy::PolicySet::load_or_empty(
+        &crate::app::key_service::policy::policies_path(&env.config.key_service.state_dir),
+    )
+    .expect("load policies");
+    assert_eq!(persisted.policies.len(), 5);
+
+    // 非法形状：max_instances = 0 → 400，且不写入。
+    let response = call_key_services(
+        &app,
+        "POST",
+        "/api/v1/admin/key-collection-policies",
+        Some(TEST_ADMIN_API_TOKEN),
+        Some(serde_json::json!({
+            "policy_id": "bad",
+            "service_types": ["*"],
+            "action": "grant",
+            "max_instances": 0
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let persisted = crate::app::key_service::policy::PolicySet::load_or_empty(
+        &crate::app::key_service::policy::policies_path(&env.config.key_service.state_dir),
+    )
+    .expect("load policies");
+    assert_eq!(persisted.policies.len(), 5, "非法请求不落盘");
+
+    // 删除 → 回到 4；再删同一条 → 404。
+    let response = call_key_services(
+        &app,
+        "DELETE",
+        "/api/v1/admin/key-collection-policies/manual-allow-redis",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["policies"].as_array().map(Vec::len), Some(4));
+
+    let response = call_key_services(
+        &app,
+        "DELETE",
+        "/api/v1/admin/key-collection-policies/manual-allow-redis",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn key_collection_policy_rejects_unknown_service_types_and_trims_scope() {
+    let (env, app) = key_services_app(key_services_fixture()).await;
+
+    // 拼错的类型名必须在写入时拒绝：它不会报错、只会永远不命中。
+    let response = call_key_services(
+        &app,
+        "POST",
+        "/api/v1/admin/key-collection-policies",
+        Some(TEST_ADMIN_API_TOKEN),
+        Some(serde_json::json!({
+            "policy_id": "typo",
+            "service_types": ["postgress"],
+            "action": "grant"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !crate::app::key_service::policy::policies_path(&env.config.key_service.state_dir).exists(),
+        "非法策略不能落盘"
+    );
+
+    // 作用域 ID 去空白：` agent-node-a ` 与 `agent-node-a` 必须等价。
+    let response = call_key_services(
+        &app,
+        "POST",
+        "/api/v1/admin/key-collection-policies",
+        Some(TEST_ADMIN_API_TOKEN),
+        Some(serde_json::json!({
+            "policy_id": "trimmed",
+            "scope": { "host_ids": [" agent-node-a ", "  "] },
+            "service_types": [" postgres "],
+            "action": "grant"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    let created = body["policies"]
+        .as_array()
+        .expect("policies")
+        .iter()
+        .find(|policy| policy["policy_id"] == "trimmed")
+        .expect("created policy");
+    assert_eq!(created["scope"]["host_ids"][0], "agent-node-a");
+    assert_eq!(
+        created["scope"]["host_ids"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(created["service_types"][0], "postgres");
+}
+
+#[tokio::test]
+async fn key_collection_executor_surfaces_the_gateway_reason() {
+    use crate::app::key_service::collection::{
+        CollectionAction, CollectionCommand, CollectionExecutor,
+    };
+
+    let env = metrics_content_env().await;
+    // 故意不归档分类：自动开面必须被网关拒绝，并把原因带出来（不能只报一个状态码）。
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    let executor = super::KeyCollectionExecutor::new(state);
+    let error = executor
+        .apply(&CollectionCommand {
+            agent_id: "agent-node-a".to_string(),
+            family: "DatabaseMetrics".to_string(),
+            action: CollectionAction::Ensure,
+        })
+        .await
+        .expect_err("unclassified agent must not be granted");
+    assert!(error.contains("HTTP 400"), "{error}");
+    assert!(
+        error.contains("AgentClassification") || error.contains("classification"),
+        "需要带出网关的具体原因：{error}"
+    );
 }
 
 #[tokio::test]

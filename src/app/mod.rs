@@ -53,6 +53,11 @@ pub mod log_source;
 // 但能回答“这台机器是不是旧到连该能力都没有”。重生成控制面代码时需回补本模块。
 pub mod agent_version;
 
+// NOTE(hand-added): 关键服务链路第一段 —— DSNAP 文件订阅（只读最新文件、按 agent 归并）。
+// 判定与授权在后续阶段，见 `docs/design/key-service-collection.md`。
+// 重新生成控制面代码时需回补本模块。
+pub mod key_service;
+
 // NOTE(hand-added): 灰度发布计划（模型 Control.Rollout）的校验与物化：
 // 推进闸门、target → OneShotWork 的物化、结果 → 条目的折算。与 Control.Agent.Work 分离，
 // 物化时才落到一次性工作。重新生成控制面代码时需回补本模块。
