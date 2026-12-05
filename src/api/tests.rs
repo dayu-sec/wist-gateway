@@ -23533,6 +23533,66 @@ async fn r2_under_a_grant_without_a_signer_is_refused() {
     assert_eq!(body["error"]["code"], "plan_signing_unavailable");
 }
 
+/// 开通数据库账号的计划不能靠授权单自签：必须走审批 + 外部签发。
+///
+/// 否则一个 admin token 只要先发一张 `opcodes = null` 的 R2 授权单，
+/// 就能让网关自己盖章，请求人与审批人的分离名存实亡。
+#[tokio::test]
+async fn a_provision_plan_is_not_dispatchable_under_a_grant() {
+    let mut env = TestEnv::new().await;
+    let credential = enroll_agent_credential(&env).await;
+    report_exec_capabilities(
+        &env,
+        &credential,
+        &["db.provision.apply"],
+        &["agent_exec_v1"],
+    )
+    .await;
+    let (signer, _public) = plan_signer_pair();
+    env.config.plan_signer = Some(signer);
+    let response = put_response_grant(&env, "agent-node-a", r2_grant_body()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut plan = sample_r2_plan("agent-node-a");
+    plan.constraints.required_capabilities = vec!["db.provision.apply".to_string()];
+    plan.program.steps[0].op = Some("db.provision.apply".to_string());
+    plan.program.steps[0].args = Some(serde_json::json!({
+        "engine": "postgres",
+        "service_key": "container-abc123",
+        "rotate_existing": false,
+    }));
+
+    let response = dispatch_plan(&env, "agent-node-a", &plan).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "approval_external_required");
+}
+
+/// 人工「禁止」优先于开通回执：重放一条旧的 `succeeded` 不能把 Denied 覆盖回 granted。
+#[tokio::test]
+async fn a_provision_callback_cannot_override_an_explicit_deny() {
+    use crate::app::key_service::lifecycle::Grant;
+    use crate::app::key_service::manual::{GrantAction, ManualGrants};
+
+    let env = TestEnv::new().await;
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    let state_dir = state.config.key_service.state_dir.clone();
+    let key = "agent-a::postgres::5432";
+
+    let mut grants = ManualGrants::default();
+    assert_eq!(grants.apply(&[key.to_string()], GrantAction::Deny), 1);
+    grants.save(&state_dir).expect("save deny");
+
+    let updated = super::key_services::grant_key_service(&state, key).expect("grant callback");
+    assert_eq!(
+        updated, 0,
+        "denied instance must not be granted by a replay"
+    );
+
+    let reloaded = ManualGrants::load(&state_dir);
+    assert_eq!(reloaded.get(key), Some(Grant::Denied));
+}
+
 /// 投票人来自 token 指纹：同一个人重复投是**覆盖**，不会变成两票。
 #[tokio::test]
 async fn repeated_votes_do_not_count_twice() {

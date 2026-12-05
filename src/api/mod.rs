@@ -751,6 +751,12 @@ pub fn router_with_state(state: ApiState) -> Router {
             "/api/v1/admin/key-services/grants",
             post(key_services::set_key_service_grants),
         )
+        // NOTE(hand-added): 采集审批。授权不再直接写 grants.json，而是编一份
+        // `db.provision.apply` 计划走审批；签发成功入队后才置 granted。
+        .route(
+            "/api/v1/admin/key-services/collection-requests",
+            post(key_services::create_collection_request),
+        )
         // NOTE(hand-added): 数据采集吞吐视图（见 api/pipeline.rs 顶部说明）
         .route(
             "/api/v1/admin/pipeline/topology",

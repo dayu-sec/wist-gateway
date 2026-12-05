@@ -302,41 +302,56 @@ pub async fn create_approval(
             .into_response();
         }
     };
-    let mut plan = request.plan;
+    match store_pending_approval(&state, &agent_id, request.plan, request.reason).await {
+        Ok(approval) => Json(approval_view(&approval, Vec::new(), true)).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// 铸审批单并落库：HTTP 入口与「采集审批」（`key_services`）共用同一条路径。
+///
+/// 校验顺序与写库细节都在这里：调用方只负责鉴权、解析入参与取得 `agent_id`。
+#[allow(clippy::result_large_err)]
+pub(crate) async fn store_pending_approval(
+    state: &ApiState,
+    agent_id: &str,
+    mut plan: ActionPlan,
+    reason: Option<String>,
+) -> Result<StoredActionApproval, Response> {
     if plan.target.agent_id != agent_id {
-        return ApiError::bad_request(
+        return Err(ApiError::bad_request(
             codes::ACTION_PLAN_TARGET_MISMATCH,
             format!(
                 "plan targets {}, path targets {agent_id}",
                 plan.target.agent_id
             ),
         )
-        .into_response();
+        .into_response());
     }
     if plan.attestation.is_some() {
-        return ApiError::bad_request(
+        return Err(ApiError::bad_request(
             codes::ACTION_PLAN_INVALID,
             "plan already carries an attestation; submit the unsigned plan for approval",
         )
-        .into_response();
+        .into_response());
     }
 
     let risk = plan.constraints.risk_level;
     let required = required_approvers_for(risk);
     if required == 0 {
-        return ApiError::bad_request(
+        return Err(ApiError::bad_request(
             codes::APPROVAL_NOT_REQUIRED,
             format!(
                 "risk level {} does not require approval; dispatch it directly",
                 risk_level_wire(risk)
             ),
         )
-        .into_response();
+        .into_response());
     }
     // 单票制下这个分支不可达（见 `required_approvers_for`）。仍然保留：将来若有人
     // 把 R3 改回 2 票，网关会明确拒绝而不是静默地「等第二个人永远等不到」。
     if required > 1 {
-        return ApiError::conflict(
+        return Err(ApiError::conflict(
             codes::APPROVAL_POLICY_UNSUPPORTED,
             format!(
                 "risk level {} requires {required} distinct approvers, but this gateway \
@@ -344,25 +359,24 @@ pub async fn create_approval(
                 risk_level_wire(risk)
             ),
         )
-        .into_response();
+        .into_response());
     }
 
     // 形状坏的计划不该进入审批队列：批完之后再签发，等于把错误固化成一份“已批准”的记录。
     // `approval_ref` 的具体值到铸 id 时才写回，但形状与它无关。
     if let Err(err) = wist_validate::action_plan::validate_action_plan(&plan) {
-        return ApiError::bad_request(
+        return Err(ApiError::bad_request(
             codes::ACTION_PLAN_INVALID,
             format!("invalid action plan: {}", err.code),
         )
-        .into_response();
+        .into_response());
     }
 
-    let reason = request.reason;
     let requested_by = admin_actor(&state.config);
     let mut stored: Option<StoredActionApproval> = None;
     for _ in 0..APPROVAL_ID_ATTEMPTS {
         let now = Utc::now();
-        let approval_id = new_approval_id(&agent_id, now);
+        let approval_id = new_approval_id(agent_id, now);
         // 审批单号是**网关铸的**，所以由网关写回计划：客户端提交时填的 `approval_ref`
         // 一律被覆盖 —— 否则它可以先写一个自己的引用，审批完再拿走。
         plan.constraints.approval_ref = Some(approval_id.clone());
@@ -370,17 +384,17 @@ pub async fn create_approval(
         let plan_json = match serde_json::to_string(&plan) {
             Ok(json) => json,
             Err(err) => {
-                return ApiError::internal(
+                return Err(ApiError::internal(
                     codes::APPROVAL_STORE_FAILED,
                     "failed to encode action plan",
                     err,
                 )
-                .into_response();
+                .into_response());
             }
         };
         let candidate = StoredActionApproval {
             approval_id,
-            agent_id: agent_id.clone(),
+            agent_id: agent_id.to_string(),
             // 摘要必须在写回 `approval_ref` **之后**算：它参与摘要。
             plan_digest: plan_digest(&plan),
             risk_level: risk_level_wire(risk).to_string(),
@@ -402,22 +416,22 @@ pub async fn create_approval(
             // 同一个 id 已经存在（极端并发 / 重试）：换一个 id 再来，不把冲突变成 500。
             Ok(false) => continue,
             Err(err) => {
-                return ApiError::internal(
+                return Err(ApiError::internal(
                     codes::APPROVAL_STORE_FAILED,
                     "failed to store approval",
                     err,
                 )
-                .into_response();
+                .into_response());
             }
         }
     }
     let Some(approval) = stored else {
-        return ApiError::internal(
+        return Err(ApiError::internal(
             codes::APPROVAL_STORE_FAILED,
             "failed to allocate a unique approval id",
             "exhausted retries",
         )
-        .into_response();
+        .into_response());
     };
     log::info!(
         "event=ActionApprovalRequested approval_id={} agent_id={} risk={} digest={}",
@@ -426,7 +440,7 @@ pub async fn create_approval(
         approval.risk_level,
         approval.plan_digest
     );
-    Json(approval_view(&approval, Vec::new(), true)).into_response()
+    Ok(approval)
 }
 
 // ── GET /api/v1/admin/approvals/{approval_id} ──
@@ -893,6 +907,15 @@ pub async fn issue_approval(
                 )
                 .into_response();
             };
+            // 开通数据库账号的计划必须外部签发：不允许「一个 admin token 走完全程」。
+            if crate::app::key_service::collection_request::plan_needs_external_attestation(&plan) {
+                return ApiError::conflict(
+                    codes::APPROVAL_EXTERNAL_REQUIRED,
+                    "this plan creates a database account and must be signed with the approver \
+                     key (wist-approve); the gateway will not self-sign it",
+                )
+                .into_response();
+            }
             // 签发时重算摘要：不一致说明审批之后计划被改过（重走审批，而不是重签一份新的）。
             if let Err(err) = signer.sign(
                 &mut plan,

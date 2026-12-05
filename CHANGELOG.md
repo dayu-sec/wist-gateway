@@ -3,6 +3,23 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.65.0-alpha] - 2026-12-05
+
+### 新增（数据库采集审批）
+
+- `POST /api/v1/admin/key-services/collection-requests`：把数据库实例编成一份 R2 的
+  `db.provision.apply` 计划，走既有审批 / 签发；计划成功下发并收到 `succeeded` 回执后
+  才把实例置为 `granted`。
+- `db.provision.apply` 只接受**外部签发**（审批人私钥，`wist-approve`），网关不自签；
+  直发端点与授权单路径同样拒绝（`approval_external_required`）。
+
+### 安全
+
+- 同一实例只允许一张未签发审批单（「查重 + 建单」串行化）。
+- 人工 `deny` 优先于开通回执：重放旧的 `succeeded` 不会复活授权。
+- 计划新增 `credential_key` selector，授予前与 `args.service_key` 交叉校验。
+- 计划带 `rotate_existing`：首次开通不允许静默接管同名账号。
+
 ## [0.64.0-alpha] - 2026-12-05
 
 **删除预授权策略机制：授权只剩「人对实例的决定」这一条路。**

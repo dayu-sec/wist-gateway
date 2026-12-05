@@ -362,6 +362,58 @@ collectable = family_for_service_type(type).is_some() && !endpoints.is_empty()
   自动重试。重启后重发一次 `Ensure` 也是幂等的（已 `active` 直接 no-op）。
 - **回滚开关**：`auto_collection = false` 只停下发，状态机照常记录（便于观察后再开）。
 
+### 6.7 采集审批与账号开通（2026-12-05，**【现状】**）
+
+采集授权不再只有「直接写 `grants.json`」一条路：
+
+1. `POST /api/v1/admin/key-services/collection-requests`（`{ key, reason }`）把实例编成
+   一份 **R2** 的 `ActionPlan`：
+   `program.steps = [{ op: "db.provision.apply", args: { engine, service_key } }]`，
+   `target.selectors.key_service` 绑定实例；
+2. 计划走既有审批 / 签发（`/api/v1/admin/approvals/{id}/...`，外部签名用 `wist-approve`）；
+3. 签发下发并收到 **`succeeded` 回执**后，网关才把该实例写入 `grants.json` 的 `granted`；
+   采集面下一拍 `Ensure`（失败或没回执则保持未授权，不会出现「已授权但采不到」）；
+4. agentd 执行 `db.provision.apply`：用本机 root / docker 入口创建 `wist-probe`、生成随机密码
+   并写到 `secrets/<engine>/<service_key>/password`（0400），回执只带 `sha256` 指纹。
+
+关键边界：
+
+- `service_key` 由记录里的 `container_id`（容器）或监听端口（宿主）**推出**，调用方不能指定
+  容器 / 地址 / SQL；容器场景不发布端口也能开通（host 侧走 bridge IP 自探）；
+- 同一实例已有一张 `pending` / 已批未签发的审批单时，再发起返回
+  `key_service_approval_pending`（不堆重复单）；
+- 发起时先做**能力闸**：机器没上报 `db.provision.apply` 就直接 409，
+  不要等审批完、签发时才撞 `capability_missing`；
+- k8s pod 形态暂不支持本机开通（agentd 回 `unsupported_target`，需先补运行时入口）；
+- **撤销采集只停工作（`Revoke`），不 `DROP ROLE`**；删账号需要单独审批；
+- 部署顺序：**agentd（含 `db.provision.apply`）先于网关**；
+  `wist-metrics` 的 P1 spec 则要先于 agentd 发布。
+
+#### 6.7.1 安全边界（2026-12-05 收紧）
+
+- **必须外部签发**：`db.provision.apply` 不允许网关自签。`issue_approval` 在请求体不带
+  attestation 时对该 op 回 `approval_external_required`；直发端点
+  （`POST /agents/{id}/plans`，含授权单路径）同样拒绝。否则一个 admin token 就能
+  「发起 → 投票 → 自签 → 下发」，请求人与审批人的分离名存实亡。
+- **agentd 侧 op 级兜底**：`db.provision.apply` 即使 `[attestation] enforced = false`
+  也必须有可信签发证明（`plan_review` 对该 op 硬编码）。风险等级开关只用于灰度低风险
+  动作，不用于放开建账号。
+- **审批人必须看得见实例**：`wist-approve` 把 `target.selectors.key_service` 渲染进摘要；
+  缺这个 selector 直接拒签；未知 selector / 未知参数默认拒签。
+- **不静默接管同名账号**：计划带 `rotate_existing`。首次开通为 `false`，agentd 发现
+  `wist-probe` 已存在就拒绝；只有「该实例此前签发过开通计划」时网关才置 `true`。
+  回执带 `role_existed` 供审计。
+- **撤销优先**：人工 `deny` 不会被开通回执覆盖（重放一条旧的 `succeeded` 也不行）。
+- **PG 明文密码不出进程**：agentd 计算 SCRAM-SHA-256 verifier 交给服务端，
+  `log_statement` / `pg_stat_statements` / `pg_stat_activity` 只看得到 verifier；
+  明文只写本机 `0400` 密码文件（客户端认证仍需）。
+- **Doris 最小权限**：自动开通只 `CREATE USER`（4.x 默认权限够用），不授任何特权；
+  2.x/3.x 需要 `SHOW BACKENDS` 时由运维手工补 `NODE_PRIV`。绝不再授 `ADMIN_PRIV`。
+- **单实例单待批单**：「查重 → 建单」在一个进程内临界区里，避免并发堆出两张待批单
+  （两张都签发会让两次 apply 抢改同一账号，密码文件与库里的密码可能对不上）。
+- **selector 交叉校验**：`selectors.credential_key` 必须与 `args.service_key` 一致，
+  否则拒绝授予（防「开在 A、授权 B」）。
+
 ---
 
 ## 7. 采集可运行度（与授权正交）

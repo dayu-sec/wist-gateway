@@ -1051,6 +1051,91 @@ async fn store_action_result(state: &ApiState, input: &ReportActionResult) -> Re
         )
         .into_response());
     }
+
+    // 开通计划成功 = 账号/密码已经真正落地。这时才把关键服务置为 `granted`；
+    // 失败（或没回执）则保持未授权，不会出现「已授权但采不到」。
+    if input.final_status == FinalStatus::Succeeded
+        && let Err(err) =
+            grant_provisioned_key_service(state, &input.agent_id, &input.plan_digest).await
+    {
+        // 结果已落库、命令也已结单；但授权没写下去。回 5xx 让 agent 重发，
+        // 重发会幂等地再试一次授权（结果与结单都不会重复生效）。
+        log::warn!(
+            "event=KeyServiceGrantAfterProvisionFailed agent_id={} action_id={} detail=\"{err}\"",
+            input.agent_id,
+            input.action_id
+        );
+        return Err(ApiError::internal(
+            codes::ACTION_RESULT_STORE_FAILED,
+            "result stored but the collection grant was not written",
+            err,
+        )
+        .into_response());
+    }
+    Ok(())
+}
+
+/// 开通计划的成功回执 → 把关键服务置为 `granted`。
+///
+/// 用 `plan_digest` 找回审批单（审批原文里带着 `target.selectors.key_service`）。
+/// 只处理**带这个 selector** 的计划：普通的处置计划不受影响。
+async fn grant_provisioned_key_service(
+    state: &ApiState,
+    agent_id: &str,
+    plan_digest: &str,
+) -> Result<(), String> {
+    let approvals = state
+        .store
+        .list_action_approvals(Some(agent_id))
+        .await
+        .map_err(|err| format!("load approvals: {err}"))?;
+    for approval in approvals {
+        if approval.plan_digest != plan_digest {
+            continue;
+        }
+        let Some(issued) = approval.issued_plan_json.as_deref() else {
+            continue;
+        };
+        let Ok(plan) = serde_json::from_str::<wist_contracts::action_plan::ActionPlan>(issued)
+        else {
+            continue;
+        };
+        let Some(key) = crate::app::key_service::collection_request::key_service_of_plan(&plan)
+        else {
+            continue;
+        };
+        // 交叉校验：selector 里的凭据 key 必须与下发的 `args.service_key` 一致。
+        // 两者由网关从同一条记录推出，且都参与签名；不一致说明计划被改过或编译错位，
+        // 这时授权会把「开在 A」记到「B」名下。
+        if let (Some(selector), Some(arg)) = (
+            plan.target
+                .selectors
+                .get(crate::app::key_service::collection_request::SELECTOR_CREDENTIAL_KEY)
+                .map(String::as_str),
+            crate::app::key_service::collection_request::credential_key_of_plan(&plan),
+        ) && selector != arg
+        {
+            // 不返回错误：agent 会无限重发同一条回执。记一条可检索的 error，且不授权。
+            log::error!(
+                "event=KeyServiceProvisionTargetMismatch approval_id={} key_service={key} \
+                 selector={selector} args={arg}",
+                approval.approval_id
+            );
+            return Ok(());
+        }
+        return match crate::api::key_services::grant_key_service(state, key) {
+            Ok(0) => Ok(()),
+            Ok(_) => {
+                log::info!(
+                    "event=KeyServiceGrantedByProvision approval_id={} key_service={}",
+                    approval.approval_id,
+                    key
+                );
+                Ok(())
+            }
+            Err(err) => Err(format!("grant {key}: {err}")),
+        };
+    }
     Ok(())
 }
 

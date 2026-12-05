@@ -96,6 +96,18 @@ pub async fn dispatch_agent_plan(
         .into_response();
     }
 
+    // 开通数据库账号这类不可撤销的写动作**不走**「直发 + 授权单自签」：
+    // 必须走审批 + 外部签发（见 `issue_approval`）。否则一个 admin token
+    // 只要先发一张 `opcodes = null` 的 R2 授权单，就能让网关自己盖章。
+    if crate::app::key_service::collection_request::plan_needs_external_attestation(&plan) {
+        return ApiError::forbidden(
+            codes::APPROVAL_EXTERNAL_REQUIRED,
+            "this plan creates a database account and must go through approval with an external \
+             attestation; it cannot be dispatched directly or under a response grant",
+        )
+        .into_response();
+    }
+
     // 能力闸：只在计划真的要求了东西时才查（空集 = 没有可拦的）。
     if let Err(response) = ensure_plan_capable(&state, &agent_id, &plan).await {
         return response;
@@ -276,33 +288,55 @@ pub async fn get_plan_target(
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    let agent = match state.store.get_agent(&agent_id).await {
+    match plan_target_for(&state, &agent_id).await {
+        Ok(target) => Json(PlanTargetView {
+            agent_id: target.agent_id,
+            instance_id: target.instance_id,
+            node_id: target.node_id,
+            host_name: target.host_name,
+            platform: target.platform,
+            arch: target.arch,
+        })
+        .into_response(),
+        Err(response) => response,
+    }
+}
+
+/// 取一份计划目标：`get_plan_target` 与「采集审批」共用。
+///
+/// 没有报过 os/arch 就拒绝 —— 编一个默认平台会让计划看起来能跑、到机器上才失败。
+#[allow(clippy::result_large_err)]
+pub(crate) async fn plan_target_for(
+    state: &ApiState,
+    agent_id: &str,
+) -> Result<wist_contracts::action_plan::ActionPlanTarget, Response> {
+    let agent = match state.store.get_agent(agent_id).await {
         Ok(Some(agent)) => agent,
         Ok(None) => {
-            return ApiError::not_found(
+            return Err(ApiError::not_found(
                 codes::AGENT_NOT_FOUND,
                 format!("unknown agent {agent_id}"),
             )
-            .into_response();
+            .into_response());
         }
         Err(err) => {
-            return ApiError::internal(
+            return Err(ApiError::internal(
                 codes::AGENT_STORE_UNAVAILABLE,
                 "failed to load agent store",
                 err,
             )
-            .into_response();
+            .into_response());
         }
     };
-    let facts = match state.store.get_agent_fact_summary(&agent_id).await {
+    let facts = match state.store.get_agent_fact_summary(agent_id).await {
         Ok(facts) => facts,
         Err(err) => {
-            return ApiError::internal(
+            return Err(ApiError::internal(
                 codes::AGENT_STORE_UNAVAILABLE,
                 "failed to load agent facts",
                 err,
             )
-            .into_response();
+            .into_response());
         }
     };
     let (platform, arch) = match facts.as_ref() {
@@ -311,24 +345,24 @@ pub async fn get_plan_target(
         }
         // 没报过事实（或报了空值）：不编默认值。发起页据此提示"先刷新事实"。
         _ => {
-            return ApiError::conflict(
+            return Err(ApiError::conflict(
                 codes::ACTION_PLAN_TARGET_UNKNOWN,
                 format!(
                     "agent {agent_id} has not reported os/arch yet; refresh facts first                      (the plan target needs a real platform and arch)"
                 ),
             )
-            .into_response();
+            .into_response());
         }
     };
-    Json(PlanTargetView {
+    Ok(wist_contracts::action_plan::ActionPlanTarget {
         agent_id: agent.agent_id,
         instance_id: Some(agent.instance_id).filter(|value| !value.trim().is_empty()),
         node_id: agent.node_id,
         host_name: Some(agent.hostname).filter(|value| !value.trim().is_empty()),
         platform,
         arch,
+        selectors: Default::default(),
     })
-    .into_response()
 }
 
 /// 这台 agent 自报的执行能力；`None` = 还没报过（E2 之前的 agentd）。

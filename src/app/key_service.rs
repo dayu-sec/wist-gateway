@@ -23,6 +23,8 @@ use wist_contracts::discovery::DiscoverySnapshot;
 use wist_contracts::key_service::{self, KeyService};
 
 pub mod collection;
+// 采集审批：把「开通某实例采集」编译成 `db.provision.apply` 计划（复用处置审批链路）。
+pub mod collection_request;
 pub mod lifecycle;
 pub mod manual;
 

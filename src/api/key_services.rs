@@ -37,6 +37,7 @@ use crate::api::codes;
 use crate::api::error::ApiError;
 use crate::api::rate_limit;
 use crate::app::key_service::collection::family_for_service_type;
+use crate::app::key_service::collection_request;
 use crate::app::key_service::lifecycle::{Grant, InstanceRecord};
 use crate::app::key_service::manual::{GrantAction, ManualGrants};
 
@@ -328,6 +329,257 @@ pub async fn set_key_service_grants(
         total_overrides: grants.len(),
     })
     .into_response()
+}
+
+/// 审批通过并成功下发后，把实例授权置为 `granted`（只写文件，不改快照）。
+///
+/// 只给「采集审批」链路用：授权值必须在**计划真的下发了**之后才成立，
+/// 否则会出现「页面已授权、队列里什么都没有」。
+pub(crate) fn grant_key_service(state: &ApiState, key: &str) -> std::io::Result<usize> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Ok(0);
+    }
+    // 与 `set_key_service_grants` 共用同一把串行化锁：两条写路径不能互相丢更新。
+    let _guard = grants_write_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state_dir = &state.config.key_service.state_dir;
+    let mut grants = ManualGrants::load(state_dir);
+    // 人工「禁止」优先于任何开通回执：agent 重发一条旧的 `succeeded` 不能把 Denied
+    // 覆盖回 granted（否则撤销采集会被一次重放绕过）。要重新允许，先把实例改回默认，
+    // 再发起新的采集申请。
+    if grants.get(key) == Some(Grant::Denied) {
+        log::warn!(
+            "event=KeyServiceGrantSkippedDenied key_service={key} \
+             detail=\"provision callback cannot override an explicit deny\""
+        );
+        return Ok(0);
+    }
+    let updated = grants.apply(&[key.to_string()], GrantAction::Grant);
+    if updated > 0 {
+        grants.save(state_dir)?;
+    }
+    Ok(updated)
+}
+
+/// `POST /api/v1/admin/key-services/collection-requests`
+///
+/// 采集授权不再直接写 `grants.json`：先编一份 `db.provision.apply` 计划，
+/// 走既有审批 / 签发；计划成功入队后由 `issue_approval` 把实例置为 `granted`。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionRequest {
+    pub key: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// 串行化「查重 + 建单」：两张待批单被同时签发时，两次 apply 会并发，
+/// 最终密码文件与数据库里的密码可能对不上（各自写各自的）。
+static COLLECTION_REQUEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, Serialize)]
+pub struct CollectionRequestResponse {
+    pub approval_id: String,
+    pub agent_id: String,
+    pub key: String,
+    pub engine: String,
+    pub service_key: String,
+    pub risk_level: String,
+}
+
+pub async fn create_collection_request(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Json(input): Json<CollectionRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let key = input.key.trim().to_string();
+    if key.is_empty() {
+        return ApiError::bad_request(
+            codes::KEY_SERVICE_GRANT_REQUEST_INVALID,
+            "key 不能为空".to_string(),
+        )
+        .into_response();
+    }
+    let record = {
+        let snapshot = match state.key_services.read() {
+            Ok(snapshot) => snapshot,
+            Err(err) => return internal_lock_error(err.to_string()),
+        };
+        snapshot.registry.records().get(&key).cloned()
+    };
+    let Some(record) = record else {
+        return ApiError::not_found(
+            codes::KEY_SERVICE_UNAVAILABLE,
+            format!("unknown key service {key}"),
+        )
+        .into_response();
+    };
+    if record.stage == crate::app::key_service::lifecycle::LifecycleStage::Revoked {
+        return ApiError::conflict(
+            codes::KEY_SERVICE_UNAVAILABLE,
+            format!("{key} is revoked; wait for it to reappear before requesting collection"),
+        )
+        .into_response();
+    }
+    if record.grant == Grant::Denied {
+        return ApiError::conflict(
+            codes::KEY_SERVICE_GRANT_REQUEST_INVALID,
+            format!("{key} is explicitly denied; change the grant before requesting collection"),
+        )
+        .into_response();
+    }
+    // 同一实例只允许一张未签发的审批单：重复点击不该堆出一串待批记录。
+    // 锁把「查重 → 建单」变成一个临界区；否则并发请求会各建一张，
+    // 两张都签发后两次 apply 会抢着改同一个账号。
+    let _create_guard = COLLECTION_REQUEST_LOCK.lock().await;
+    if let Some(pending) = pending_approval_for_key(&state, &record.service.host_id, &key).await {
+        return ApiError::conflict(
+            codes::KEY_SERVICE_APPROVAL_PENDING,
+            format!("{key} already has a pending approval {pending}"),
+        )
+        .into_response();
+    }
+    let Some(engine) = collection_request::engine_for(&record.service.service_type) else {
+        return ApiError::bad_request(
+            codes::KEY_SERVICE_GRANT_REQUEST_INVALID,
+            format!(
+                "service type {} has no database probe",
+                record.service.service_type
+            ),
+        )
+        .into_response();
+    };
+    let Some(service_key) = collection_request::service_key_for(&record) else {
+        return ApiError::conflict(
+            codes::KEY_SERVICE_GRANT_REQUEST_INVALID,
+            format!(
+                "{key} has neither a container id nor a TCP endpoint; cannot derive credential key"
+            ),
+        )
+        .into_response();
+    };
+    let target = match super::action_plans::plan_target_for(&state, &record.service.host_id).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let requested_by = crate::api::admin_auth::admin_actor(&state.config);
+    let reason = input.reason;
+    // 这个实例以前签发过开通计划吗？有则说明 `wist-probe` 很可能是本链路建的，允许轮换
+    // 密码；首次开通保持 false —— 库里若已有一个同名的（人类/其它工具的）账号，宁可让
+    // apply 拒掉，也不静默接管它。
+    let rotate_existing = has_issued_provisioning(&state, &record.service.host_id, &key).await;
+    let Some(plan) = collection_request::build_plan(
+        &record,
+        target,
+        &state.config.tenant_id,
+        &state.config.environment_id,
+        &requested_by,
+        reason.clone(),
+        rotate_existing,
+        chrono::Utc::now(),
+        // 计划比审批单多活 5 分钟：否则「最后一秒签发」会撞 plan_expired。
+        state.config.plan_approval_ttl_seconds.saturating_add(300),
+    ) else {
+        return ApiError::bad_request(
+            codes::KEY_SERVICE_GRANT_REQUEST_INVALID,
+            "failed to compile a collection plan".to_string(),
+        )
+        .into_response();
+    };
+    // 快速失败：机器还没上报 `db.provision.apply` 时，现在就说清楚，
+    // 不要让审批人批完、签发时才撞 `capability_missing`。
+    if let Err(response) =
+        super::action_plans::ensure_plan_capable(&state, &record.service.host_id, &plan).await
+    {
+        return response;
+    }
+    match super::action_approvals::store_pending_approval(
+        &state,
+        &record.service.host_id,
+        plan,
+        reason,
+    )
+    .await
+    {
+        Ok(approval) => Json(CollectionRequestResponse {
+            approval_id: approval.approval_id,
+            agent_id: record.service.host_id,
+            key,
+            engine: engine.as_str().to_string(),
+            service_key,
+            risk_level: "R2".to_string(),
+        })
+        .into_response(),
+        Err(response) => response,
+    }
+}
+
+/// 该实例以前有没有**签发过**开通计划（= `wist-probe` 很可能是本链路建的）。
+///
+/// 只看 `issued_plan_json`：未签发的申请不算（计划可能被驳回或过期）。
+async fn has_issued_provisioning(state: &ApiState, agent_id: &str, key: &str) -> bool {
+    use crate::app::key_service::collection_request::SELECTOR_KEY_SERVICE;
+
+    let Ok(approvals) = state.store.list_action_approvals(Some(agent_id)).await else {
+        // 读不到就当没有：退回最严的一侧（要求 apply 侧确认账号不是既有的）。
+        return false;
+    };
+    approvals.iter().any(|approval| {
+        approval
+            .issued_plan_json
+            .as_deref()
+            .and_then(|issued| {
+                serde_json::from_str::<wist_contracts::action_plan::ActionPlan>(issued).ok()
+            })
+            .is_some_and(|plan| {
+                plan.target
+                    .selectors
+                    .get(SELECTOR_KEY_SERVICE)
+                    .map(String::as_str)
+                    == Some(key)
+            })
+    })
+}
+
+/// 同一实例是否已有一张未签发的审批单（`pending` / 已批未签发）。
+async fn pending_approval_for_key(state: &ApiState, agent_id: &str, key: &str) -> Option<String> {
+    use crate::app::key_service::collection_request::SELECTOR_KEY_SERVICE;
+
+    let approvals = state
+        .store
+        .list_action_approvals(Some(agent_id))
+        .await
+        .ok()?;
+    for approval in approvals {
+        if approval.issued_plan_json.is_some() {
+            continue;
+        }
+        if approval.status != "pending" && approval.status != "approved" {
+            continue;
+        }
+        let Ok(plan) =
+            serde_json::from_str::<wist_contracts::action_plan::ActionPlan>(&approval.plan_json)
+        else {
+            continue;
+        };
+        if plan
+            .target
+            .selectors
+            .get(SELECTOR_KEY_SERVICE)
+            .map(String::as_str)
+            == Some(key)
+        {
+            return Some(approval.approval_id);
+        }
+    }
+    None
 }
 
 fn internal_lock_error(err: String) -> Response {

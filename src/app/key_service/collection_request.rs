@@ -1,0 +1,515 @@
+//! 把「开通某个数据库实例的采集」编译成一份可审批的执行计划。
+//!
+//! 这是**采集审批**与**处置审批**共用同一条链路的落点：计划本身只是
+//! `db.provision.apply` 一个步骤，审批 / 签发 / 下发 / 验签全部复用现有机制。
+//!
+//! ## 为什么 service_key 能从关键服务记录里推出来
+//!
+//! agentd 的凭据 key 由它自己的自探决定（`container-<id>` / `port-<port>`）；
+//! 关键服务记录里正好有这两样东西：
+//!
+//! - 容器锚点 → `container_id`；
+//! - 宿主实例 → `endpoints` 里的监听端口。
+//!
+//! 因此网关**不需要**再向 agent 要一遍 key，也不需要让调用方填容器 / 地址。
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use wist_contracts::action_plan::{
+    ActionPlan, ActionPlanConstraints, ActionPlanMeta, ActionPlanProgram, ActionPlanStep,
+    ActionPlanTarget, ApprovalMode, RiskLevel, STEP_KIND_INVOKE,
+};
+use wist_contracts::key_service::service_type;
+
+use super::lifecycle::InstanceRecord;
+
+/// `target.selectors` 里的这个键，把审批单与关键服务实例绑起来。
+///
+/// 签发并成功下发后，网关据此把该实例的授权置为 `granted`。
+pub const SELECTOR_KEY_SERVICE: &str = "key_service";
+/// `target.selectors` 里的这个键，记录**实际下发给 agentd 的凭据 key**。
+///
+/// 与 `args.service_key` 是同一份值的两种表示：签发后网关用它做一次交叉校验，
+/// 避免「批的是 A、下发到 B」的两处漂移。
+pub const SELECTOR_CREDENTIAL_KEY: &str = "credential_key";
+/// 自动开通账号的唯一 opcode。
+pub const OP_PROVISION_APPLY: &str = "db.provision.apply";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Postgres,
+    Mysql,
+    Doris,
+}
+
+impl Engine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+            Self::Doris => "doris",
+        }
+    }
+}
+
+pub fn engine_for(service_type: &str) -> Option<Engine> {
+    match service_type {
+        service_type::POSTGRES => Some(Engine::Postgres),
+        service_type::MYSQL => Some(Engine::Mysql),
+        service_type::DORIS => Some(Engine::Doris),
+        _ => None,
+    }
+}
+
+/// 关键服务记录 → agentd 的凭据 key。推不出来就 `None`（调用方回 409，不猜）。
+pub fn service_key_for(record: &InstanceRecord) -> Option<String> {
+    if let Some(container_id) = record
+        .service
+        .container_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(format!("container-{container_id}"));
+    }
+    // 先认 key 里的稳定定位符（就是提取时选中的监听端口），再退回 endpoints。
+    let port = record
+        .service
+        .key
+        .rsplit("::")
+        .next()
+        .and_then(|locator| locator.trim().parse::<u16>().ok())
+        .or_else(|| {
+            record
+                .service
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.protocol.eq_ignore_ascii_case("tcp"))
+                .map(|endpoint| endpoint.port)
+        })?;
+    Some(format!("port-{port}"))
+}
+
+/// 从一份计划里取回绑定的关键服务 key（只有采集开通计划才有）。
+pub fn key_service_of_plan(plan: &ActionPlan) -> Option<&str> {
+    plan.target
+        .selectors
+        .get(SELECTOR_KEY_SERVICE)
+        .map(String::as_str)
+}
+
+/// 计划里**下发给 agentd 的凭据 key**（`program.steps[].args.service_key`）。
+pub fn credential_key_of_plan(plan: &ActionPlan) -> Option<&str> {
+    plan.program
+        .steps
+        .iter()
+        .find(|step| step.op.as_deref() == Some(OP_PROVISION_APPLY))
+        .and_then(|step| step.args.as_ref())
+        .and_then(|args| args.get("service_key"))
+        .and_then(|value| value.as_str())
+}
+
+/// 这份计划是否**必须**由外部（审批人私钥）签发，不能用网关自签。
+///
+/// 开通计划会创建/轮换数据库里的特权账号，副作用不可撤销。如果允许网关自签，
+/// 一个 admin token 就能完成「发起 → 投票 → 自签 → 下发」，请求人与审批人的
+/// 分离名存实亡。因此这类计划只接受外部 attestation。
+pub fn plan_needs_external_attestation(plan: &ActionPlan) -> bool {
+    plan.program
+        .steps
+        .iter()
+        .any(|step| step.kind == STEP_KIND_INVOKE && step.op.as_deref() == Some(OP_PROVISION_APPLY))
+}
+
+/// 编一份「开通采集」计划；审批单号由调用方的 `store_pending_approval` 铸。
+#[allow(clippy::too_many_arguments)]
+pub fn build_plan(
+    record: &InstanceRecord,
+    mut target: ActionPlanTarget,
+    tenant_id: &str,
+    environment_id: &str,
+    requested_by: &str,
+    reason: Option<String>,
+    rotate_existing: bool,
+    now: DateTime<Utc>,
+    ttl_seconds: i64,
+) -> Option<ActionPlan> {
+    let engine = engine_for(&record.service.service_type)?;
+    let service_key = service_key_for(record)?;
+    let action_id = new_action_id(now);
+
+    target
+        .selectors
+        .insert(SELECTOR_KEY_SERVICE.to_string(), record.service.key.clone());
+    target
+        .selectors
+        .insert(SELECTOR_CREDENTIAL_KEY.to_string(), service_key.clone());
+
+    Some(ActionPlan::new(
+        ActionPlanMeta {
+            action_id: action_id.clone(),
+            request_id: action_id,
+            template_id: None,
+            tenant_id: tenant_id.to_string(),
+            environment_id: environment_id.to_string(),
+            plan_version: 1,
+            compiled_at: format_ts(now),
+            expires_at: format_ts(now + Duration::seconds(ttl_seconds.max(60))),
+        },
+        target,
+        ActionPlanConstraints {
+            risk_level: RiskLevel::R2,
+            approval_ref: None,
+            approval_mode: ApprovalMode::Required,
+            requested_by: requested_by.to_string(),
+            reason,
+            max_total_duration_ms: 120_000,
+            step_timeout_default_ms: 30_000,
+            execution_profile: "agent_exec_v1".to_string(),
+            required_capabilities: vec![OP_PROVISION_APPLY.to_string()],
+            allow: None,
+        },
+        ActionPlanProgram {
+            entry: "provision".to_string(),
+            steps: vec![ActionPlanStep {
+                id: "provision".to_string(),
+                kind: "invoke".to_string(),
+                op: Some(OP_PROVISION_APPLY.to_string()),
+                args: Some(serde_json::json!({
+                    "engine": engine.as_str(),
+                    "service_key": service_key,
+                    "rotate_existing": rotate_existing,
+                })),
+            }],
+        },
+    ))
+}
+
+fn format_ts(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// 与审批单号同一套做法：微秒 + 4 字节随机，撞主键的概率可忽略。
+fn new_action_id(now: DateTime<Utc>) -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut suffix = [0u8; 4];
+    if SystemRandom::new().fill(&mut suffix).is_ok() {
+        let hex: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("act_prov_{}_{hex}", now.timestamp_micros())
+    } else {
+        format!("act_prov_{}", now.timestamp_micros())
+    }
+}
+
+/// 方便测试构造一个最小 target。
+pub fn target_for(
+    agent_id: &str,
+    instance_id: Option<String>,
+    node_id: &str,
+    host_name: Option<String>,
+    platform: &str,
+    arch: &str,
+) -> ActionPlanTarget {
+    ActionPlanTarget {
+        agent_id: agent_id.to_string(),
+        instance_id,
+        node_id: node_id.to_string(),
+        host_name,
+        platform: platform.to_string(),
+        arch: arch.to_string(),
+        selectors: BTreeMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::key_service::lifecycle::{Collection, CollectionIntent, Grant, LifecycleStage};
+    use wist_contracts::key_service::{KeyService, KeyServiceEndpoint, KeyServiceIdentity};
+
+    fn record(service_type: &str, container_id: Option<&str>, port: u16) -> InstanceRecord {
+        let key = format!("agent-a::{service_type}::{port}");
+        InstanceRecord {
+            service: KeyService {
+                key,
+                host_id: "agent-a".to_string(),
+                service_type: service_type.to_string(),
+                version: None,
+                identity: KeyServiceIdentity {
+                    kind: "container".to_string(),
+                    value: service_type.to_string(),
+                },
+                endpoints: vec![KeyServiceEndpoint {
+                    protocol: "tcp".to_string(),
+                    bind_ip: "127.0.0.1".to_string(),
+                    port,
+                }],
+                container_id: container_id.map(str::to_string),
+                evidence: Vec::new(),
+                last_seen: "2026-12-05T00:00:00Z".to_string(),
+            },
+            stage: LifecycleStage::Active,
+            grant: Grant::None,
+            collection: Collection::Off,
+            intent: CollectionIntent::Off,
+            policy_id: None,
+            missed_rounds: 0,
+            first_seen_at: "2026-12-05T00:00:00Z".to_string(),
+            updated_at: "2026-12-05T00:00:00Z".to_string(),
+        }
+    }
+
+    fn target() -> ActionPlanTarget {
+        target_for(
+            "agent-a",
+            Some("instance-a".to_string()),
+            "node-a",
+            Some("host-a".to_string()),
+            "linux",
+            "x86_64",
+        )
+    }
+
+    #[test]
+    fn container_instances_use_the_container_credential_key() {
+        let record = record("postgres", Some("abc123"), 5432);
+        assert_eq!(
+            service_key_for(&record).as_deref(),
+            Some("container-abc123")
+        );
+    }
+
+    #[test]
+    fn host_instances_use_the_port_credential_key() {
+        let record = record("postgres", None, 5432);
+        assert_eq!(service_key_for(&record).as_deref(), Some("port-5432"));
+    }
+
+    #[test]
+    fn a_non_numeric_locator_falls_back_to_the_listening_endpoint() {
+        let mut record = record("postgres", None, 5432);
+        record.service.key = "agent-a::postgres::systemd-unit".to_string();
+        assert_eq!(service_key_for(&record).as_deref(), Some("port-5432"));
+    }
+
+    #[test]
+    fn a_record_without_container_or_endpoint_has_no_credential_key() {
+        let mut record = record("postgres", None, 5432);
+        record.service.key = "agent-a::postgres::systemd-unit".to_string();
+        record.service.endpoints.clear();
+        assert_eq!(service_key_for(&record), None);
+    }
+
+    #[test]
+    fn unsupported_service_types_do_not_build_a_plan() {
+        let record = record("redis", None, 6379);
+        assert!(engine_for("redis").is_none());
+        assert!(
+            build_plan(
+                &record,
+                target(),
+                "tenant-a",
+                "env-a",
+                "admin",
+                None,
+                false,
+                Utc::now(),
+                600,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn the_plan_is_a_single_approved_provision_step() {
+        let record = record("postgres", Some("abc123"), 5432);
+        let plan = build_plan(
+            &record,
+            target(),
+            "tenant-a",
+            "env-a",
+            "admin:test",
+            Some("开通采集".to_string()),
+            false,
+            Utc::now(),
+            600,
+        )
+        .expect("plan");
+
+        assert_eq!(plan.constraints.risk_level, RiskLevel::R2);
+        assert_eq!(plan.constraints.approval_mode, ApprovalMode::Required);
+        assert_eq!(
+            plan.constraints.required_capabilities,
+            vec![OP_PROVISION_APPLY.to_string()]
+        );
+        assert_eq!(plan.program.steps.len(), 1);
+        let step = &plan.program.steps[0];
+        assert_eq!(step.op.as_deref(), Some(OP_PROVISION_APPLY));
+        let args = step.args.as_ref().expect("args");
+        assert_eq!(args["engine"], "postgres");
+        assert_eq!(args["service_key"], "container-abc123");
+        assert_eq!(args["rotate_existing"], false);
+        // 审批人看到的 selector 与实际下发的凭据 key 必须是同一份值。
+        assert_eq!(
+            plan.target
+                .selectors
+                .get(SELECTOR_CREDENTIAL_KEY)
+                .map(String::as_str),
+            Some("container-abc123")
+        );
+        assert_eq!(key_service_of_plan(&plan), Some("agent-a::postgres::5432"));
+        assert!(
+            plan.meta.expires_at > plan.meta.compiled_at,
+            "审批单必须在计划到期之前处理"
+        );
+        let compiled = DateTime::parse_from_rfc3339(&plan.meta.compiled_at).expect("compiled_at");
+        let expires = DateTime::parse_from_rfc3339(&plan.meta.expires_at).expect("expires_at");
+        assert!(
+            (expires - compiled).num_seconds() >= 600,
+            "计划不能比扫描到的 TTL 更短"
+        );
+    }
+
+    #[test]
+    fn rotation_is_visible_in_the_signed_args() {
+        let record = record("postgres", Some("abc123"), 5432);
+        let plan = build_plan(
+            &record,
+            target(),
+            "tenant-a",
+            "env-a",
+            "admin",
+            None,
+            true,
+            Utc::now(),
+            600,
+        )
+        .expect("plan");
+        assert_eq!(
+            plan.program.steps[0].args.as_ref().expect("args")["rotate_existing"],
+            true
+        );
+    }
+
+    #[test]
+    fn the_selector_and_args_survive_plan_serialization() {
+        let record = record("postgres", Some("abc123"), 5432);
+        let plan = build_plan(
+            &record,
+            target(),
+            "tenant-a",
+            "env-a",
+            "admin",
+            None,
+            false,
+            Utc::now(),
+            600,
+        )
+        .expect("plan");
+
+        // `grant_provisioned_key_service` 解析的是**签发后落库的 JSON**，不是内存对象。
+        let json = serde_json::to_string(&plan).expect("serialize");
+        let parsed: ActionPlan = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(
+            key_service_of_plan(&parsed),
+            Some("agent-a::postgres::5432")
+        );
+        assert_eq!(
+            parsed.program.steps[0].args.as_ref().expect("args")["service_key"],
+            "container-abc123"
+        );
+        assert_eq!(
+            parsed
+                .target
+                .selectors
+                .get(SELECTOR_CREDENTIAL_KEY)
+                .map(String::as_str),
+            Some("container-abc123")
+        );
+    }
+
+    #[test]
+    fn a_plan_without_the_selector_has_no_key_service() {
+        let record = record("postgres", None, 5432);
+        let mut plan = build_plan(
+            &record,
+            target(),
+            "tenant-a",
+            "env-a",
+            "admin",
+            None,
+            false,
+            Utc::now(),
+            600,
+        )
+        .expect("plan");
+        plan.target.selectors.clear();
+        assert_eq!(key_service_of_plan(&plan), None);
+    }
+
+    #[test]
+    fn every_request_gets_its_own_action_id() {
+        let record = record("postgres", None, 5432);
+        let now = Utc::now();
+        let first = build_plan(
+            &record,
+            target(),
+            "tenant-a",
+            "env-a",
+            "admin",
+            None,
+            false,
+            now,
+            600,
+        )
+        .expect("first");
+        let second = build_plan(
+            &record,
+            target(),
+            "tenant-a",
+            "env-a",
+            "admin",
+            None,
+            false,
+            now,
+            600,
+        )
+        .expect("second");
+        assert_ne!(first.meta.action_id, second.meta.action_id);
+    }
+
+    #[test]
+    fn provision_plans_require_external_attestation_but_other_plans_do_not() {
+        let record = record("postgres", Some("abc123"), 5432);
+        let plan = build_plan(
+            &record,
+            target(),
+            "tenant-a",
+            "env-a",
+            "admin",
+            None,
+            false,
+            Utc::now(),
+            600,
+        )
+        .expect("plan");
+        assert!(plan_needs_external_attestation(&plan));
+
+        let mut disposal = plan;
+        disposal.program.steps[0].op = Some("disk.cleanup.apply".to_string());
+        assert!(!plan_needs_external_attestation(&disposal));
+    }
+
+    #[test]
+    fn every_database_engine_maps_to_its_wire_name() {
+        for (service, engine) in [
+            ("postgres", "postgres"),
+            ("mysql", "mysql"),
+            ("doris", "doris"),
+        ] {
+            assert_eq!(engine_for(service).map(Engine::as_str), Some(engine));
+        }
+    }
+}
