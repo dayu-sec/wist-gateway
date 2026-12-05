@@ -3,6 +3,18 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.66.0-alpha] - 2026-12-06
+
+### 新增（关键服务实例的采集列显示真实状态）
+
+- `GET /api/v1/admin/key-services` 的实例视图新增只读字段 `observed_collection`：
+  按 `target_ref` 把 agentd 上报的**逐目标**采集结果 join 回实例，带出
+  `status`（`succeeded` / `failed` / `pending`）、`error`、`observed_at`。
+- 匹配口径与 agentd 同源：宿主 `<类型>:<回环|绑定 IP>:<端口>`，容器 `<类型>:container-<容器名>`
+  （容器名取自记录的 `evidence`，与前端同口径）。
+- 原有 `collection` 字段保留不变；没上报过 / 匹配不上时为 `null`，旧前端不受影响。
+- 存储读失败时返回 500，**不**静默当作「没报过」（否则一次存储故障会把「采集中」伪造成「未采」）。
+
 ## [0.65.0-alpha] - 2026-12-05
 
 ### 新增（数据库采集审批）

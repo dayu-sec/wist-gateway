@@ -21,6 +21,8 @@
 //! 0.64 删掉了按类型/作用域的预授权策略：产品口径是**默认不采**，要采就必须有人对
 //! **这个实例**表过态。`/key-collection-policies` 与 `policies.json` 都已移除。
 
+use std::collections::BTreeMap;
+
 use axum::{
     Json,
     extract::{Query, State},
@@ -30,6 +32,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use wist_contracts::key_service::{KeyServiceEndpoint, KeyServiceIdentity};
+use wist_contracts::local_work::AgentLocalWork;
 
 use crate::api::ApiState;
 use crate::api::admin_auth::require_admin_bearer;
@@ -52,6 +55,21 @@ pub struct KeyServiceFilter {
     pub service_type: Option<String>,
     #[serde(default)]
     pub host_id: Option<String>,
+}
+
+/// agentd 实测的**逐实例**采集结果（来自 `local_work.standing[].collection.targets`）。
+///
+/// 与 [`KeyServiceView::collection`] 分工：那是状态机口径（`InstanceRecord.collection`），
+/// 只回答「该不该采」；这个回答「这台机器上这个库到底采没采上」。
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ObservedCollection<'a> {
+    /// 采集器原样给的 `succeeded` / `failed` / `pending`。
+    pub status: &'a str,
+    /// 失败原因；成功时通常为空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'a str>,
+    /// 采集器最近一次观测的时刻（面级时间戳，同一次上报里所有目标共用）。
+    pub observed_at: &'a str,
 }
 
 /// 一个实例的管理面视图（服务信息平铺 + 状态机字段）。
@@ -78,6 +96,8 @@ pub struct KeyServiceView<'a> {
     pub stage: &'static str,
     pub grant: &'static str,
     pub collection: &'static str,
+    /// agentd 实测的逐实例采集结果；`null` = 没报过 / 这一轮没匹配上。
+    pub observed_collection: Option<ObservedCollection<'a>>,
     pub intent: &'static str,
     pub missed_rounds: u32,
     pub first_seen_at: &'a str,
@@ -94,7 +114,7 @@ pub mod exposure {
 
 /// 服务实例的宿主可达性。
 impl<'a> KeyServiceView<'a> {
-    fn of(record: &'a InstanceRecord) -> Self {
+    fn of(record: &'a InstanceRecord, observed: Option<ObservedCollection<'a>>) -> Self {
         Self {
             key: &record.service.key,
             host_id: &record.service.host_id,
@@ -115,6 +135,7 @@ impl<'a> KeyServiceView<'a> {
             stage: record.stage.as_str(),
             grant: record.grant.as_str(),
             collection: record.collection.as_str(),
+            observed_collection: observed,
             intent: record.intent.as_str(),
             missed_rounds: record.missed_rounds,
             first_seen_at: &record.first_seen_at,
@@ -141,7 +162,11 @@ pub struct KeyServiceList<'a> {
 }
 
 impl<'a> KeyServiceList<'a> {
-    fn build(generated_at: &'a str, records: impl Iterator<Item = &'a InstanceRecord>) -> Self {
+    fn build(
+        generated_at: &'a str,
+        records: impl Iterator<Item = &'a InstanceRecord>,
+        observed: impl Fn(&InstanceRecord) -> Option<ObservedCollection<'a>>,
+    ) -> Self {
         let mut counts = KeyServiceCounts::default();
         let services: Vec<KeyServiceView<'a>> = records
             .map(|record| {
@@ -151,7 +176,7 @@ impl<'a> KeyServiceList<'a> {
                     Grant::Denied => counts.denied += 1,
                     Grant::None => counts.pending += 1,
                 }
-                KeyServiceView::of(record)
+                KeyServiceView::of(record, observed(record))
             })
             .collect();
         Self {
@@ -160,6 +185,90 @@ impl<'a> KeyServiceList<'a> {
             services,
         }
     }
+}
+
+/// 容器名：`KeyService::evidence` 里的 `container=<name>`（提取时由
+/// `wist_contracts::key_service` 写入；前端 `keyServiceContainerName` 用的是同一个口径）。
+fn container_name_of(record: &InstanceRecord) -> Option<&str> {
+    record.service.evidence.iter().find_map(|entry| {
+        entry
+            .strip_prefix("container=")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    })
+}
+
+/// 这个实例在 agentd 侧可能的采集目标身份（`target_ref`）。
+///
+/// 口径与 agentd 的 `PgInstanceEntry::instance()` / `MysqlInstanceEntry::instance()` 一致：
+/// 宿主 `<type>:<host>:<port>`，容器 `<type>:container-<容器名>`。它俩都不是本模块
+/// 另起的命名 —— 改那边就要同步这里。
+fn target_refs_of(record: &InstanceRecord) -> Vec<String> {
+    let service_type = record.service.service_type.as_str();
+    let mut refs: Vec<String> = Vec::new();
+    let mut push = |reference: String| {
+        if !refs.contains(&reference) {
+            refs.push(reference);
+        }
+    };
+    // 容器：agentd 用容器名做身份；容器没有名字时 discovery 退回容器 ID，两种都试。
+    if let Some(name) = container_name_of(record) {
+        push(format!("{service_type}:container-{name}"));
+    }
+    if let Some(id) = record
+        .service
+        .container_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        push(format!("{service_type}:container-{id}"));
+    }
+    // 宿主：agentd 握手先试回环，再试实例自己绑定的地址（只绑了某张网卡时）。
+    for endpoint in &record.service.endpoints {
+        if !endpoint.protocol.eq_ignore_ascii_case("tcp") {
+            continue;
+        }
+        let bind_ip = endpoint.bind_ip.trim();
+        let mut hosts = vec!["127.0.0.1"];
+        if !bind_ip.is_empty() && bind_ip != "0.0.0.0" && bind_ip != "::" && bind_ip != "127.0.0.1"
+        {
+            hosts.push(bind_ip);
+        }
+        for host in hosts {
+            push(format!("{service_type}:{host}:{}", endpoint.port));
+        }
+    }
+    refs
+}
+
+/// 在 agent 上报的本机工作视图里找到这个实例的逐目标结果。
+///
+/// 一台机上只有一个数据库指标面，它会带上所有库实例的结果；用 `target_ref` 精确对齐。
+fn observed_collection_of<'a>(
+    record: &InstanceRecord,
+    agent: Option<&'a AgentLocalWork>,
+) -> Option<ObservedCollection<'a>> {
+    let work = agent?;
+    let refs = target_refs_of(record);
+    if refs.is_empty() {
+        return None;
+    }
+    for standing in &work.standing {
+        let Some(collection) = standing.collection.as_ref() else {
+            continue;
+        };
+        for target in &collection.targets {
+            if refs.iter().any(|want| want == &target.target_ref) {
+                return Some(ObservedCollection {
+                    status: target.status.as_str(),
+                    error: target.last_error.as_deref(),
+                    observed_at: collection.observed_at.as_str(),
+                });
+            }
+        }
+    }
+    None
 }
 
 fn matches_filter(record: &InstanceRecord, filter: &KeyServiceFilter) -> bool {
@@ -186,18 +295,50 @@ pub async fn list_key_services(
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    let snapshot = match state.key_services.read() {
-        Ok(snapshot) => snapshot,
-        Err(err) => return internal_lock_error(err.to_string()),
-    };
-    let list = KeyServiceList::build(
-        &snapshot.generated_at,
-        snapshot
+    // 快照只在锁内取一份**副本**：下面要按主机 awaited 存储读 agent，不能把读锁跨 await 拿着。
+    let (generated_at, records) = {
+        let snapshot = match state.key_services.read() {
+            Ok(snapshot) => snapshot,
+            Err(err) => return internal_lock_error(err.to_string()),
+        };
+        let records: Vec<InstanceRecord> = snapshot
             .registry
             .records()
             .values()
-            .filter(|record| matches_filter(record, &filter)),
-    );
+            .filter(|record| matches_filter(record, &filter))
+            .cloned()
+            .collect();
+        (snapshot.generated_at.clone(), records)
+    };
+    // 逐主机取一次 `local_work`（同一台机上的多个实例共用一份上报）。读失败不静默降级成
+    // 「没报过」—— 那样页面会把「采集中」退回「未采」，等于用一次存储故障伪造采集状态。
+    let mut agents: BTreeMap<String, Option<AgentLocalWork>> = BTreeMap::new();
+    for record in &records {
+        let host_id = record.service.host_id.clone();
+        if agents.contains_key(&host_id) {
+            continue;
+        }
+        let agent = match state.store.get_agent(&host_id).await {
+            Ok(agent) => agent.and_then(|agent| agent.local_work),
+            Err(err) => {
+                return ApiError::internal(
+                    codes::AGENT_STORE_UNAVAILABLE,
+                    "failed to load agent store",
+                    err,
+                )
+                .into_response();
+            }
+        };
+        agents.insert(host_id, agent);
+    }
+    let list = KeyServiceList::build(&generated_at, records.iter(), |record| {
+        observed_collection_of(
+            record,
+            agents
+                .get(&record.service.host_id)
+                .and_then(|agent| agent.as_ref()),
+        )
+    });
     Json(list).into_response()
 }
 
@@ -229,6 +370,8 @@ pub async fn list_key_service_candidates(
                 record.stage != crate::app::key_service::lifecycle::LifecycleStage::Revoked
             })
             .filter(|record| matches_filter(record, &filter)),
+        // 候选还没被授权：它不可能有采集结果，不去读 agent 上报。
+        |_| None,
     );
     Json(list).into_response()
 }

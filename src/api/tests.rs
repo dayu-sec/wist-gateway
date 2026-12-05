@@ -5394,6 +5394,7 @@ async fn the_work_view_exposes_the_agents_local_work_report() {
                 observed_at: "2026-09-26T08:00:02Z".to_string(),
                 status: wist_contracts::local_work::collection_status::FAILED.to_string(),
                 detail: "/var/log/system.log: source path does not exist".to_string(),
+                targets: Vec::new(),
             }),
         }],
         one_shot: Vec::new(),
@@ -19091,6 +19092,171 @@ async fn key_service_grant_batch_writes_manual_overrides() {
 }
 
 #[tokio::test]
+async fn key_services_join_the_agents_per_target_collection_results() {
+    use crate::app::key_service::lifecycle::{
+        CollectionIntent, Grant, KeyServiceRegistry, LifecycleStage,
+    };
+    use wist_contracts::local_work::{
+        AgentLocalCollection, AgentLocalCollectionTarget, AgentLocalStandingWork, AgentLocalWork,
+        collection_prerequisites, collection_result, collection_status,
+    };
+
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    // agentd 上报的逐目标结果：一个宿主实例采上了，一个容器实例失败。
+    let local_work = AgentLocalWork {
+        recorded_at: "2026-12-04T00:00:05Z".to_string(),
+        gateway_sequence: 1,
+        standing: vec![AgentLocalStandingWork {
+            work_id: "work-db".to_string(),
+            family: "DatabaseMetrics".to_string(),
+            status: "active".to_string(),
+            plan_version: 1,
+            acknowledged_version: Some(1),
+            effective_from: "2026-12-04T00:00:00Z".to_string(),
+            tasks: Vec::new(),
+            collection: Some(AgentLocalCollection {
+                prerequisites: collection_prerequisites::READY.to_string(),
+                result: collection_result::PARTIAL.to_string(),
+                reasons: Vec::new(),
+                observed_at: "2026-12-04T00:00:04Z".to_string(),
+                status: collection_status::DEGRADED.to_string(),
+                detail: "1/2 个采集目标失败".to_string(),
+                targets: vec![
+                    AgentLocalCollectionTarget {
+                        target_ref: "postgres:127.0.0.1:5432".to_string(),
+                        resource_ref: "postgres:127.0.0.1:5432".to_string(),
+                        status: "succeeded".to_string(),
+                        last_error: None,
+                    },
+                    AgentLocalCollectionTarget {
+                        target_ref: "postgres:container-pg-1".to_string(),
+                        resource_ref: "postgres:container-pg-1".to_string(),
+                        status: "failed".to_string(),
+                        last_error: Some("connection refused".to_string()),
+                    },
+                ],
+            }),
+        }],
+        one_shot: Vec::new(),
+        local_inputs: Vec::new(),
+        metrics_interval_seconds: Some(15),
+    };
+    let status = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/status",
+        Some(&agent_id),
+        &AgentStatusReport {
+            exec_capabilities: None,
+            logs_capabilities: None,
+            investigation_capabilities: None,
+            machine_profile: None,
+            agent_id: agent_id.clone(),
+            instance_id: "node-a".to_string(),
+            version: "v0.2.0".to_string(),
+            memory_bytes: None,
+            cpu_percent: None,
+            cpu_cores: None,
+            admin_latency_ms: None,
+            discovery_policy_version: None,
+            work_state_changes: None,
+            local_work: Some(local_work),
+            uplink_state: None,
+            certificate_status: None,
+            command_acks: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(status.status(), StatusCode::ACCEPTED);
+
+    // 同机三个实例：5432 有结果，3306 没报，容器 pg-1 失败。
+    let matched = key_instance(
+        &agent_id,
+        "postgres",
+        5432,
+        Grant::Granted,
+        LifecycleStage::Active,
+        CollectionIntent::On,
+    );
+    let unmatched = key_instance(
+        &agent_id,
+        "mysql",
+        3306,
+        Grant::Granted,
+        LifecycleStage::Active,
+        CollectionIntent::On,
+    );
+    let mut container = key_instance(
+        &agent_id,
+        "postgres",
+        55432,
+        Grant::Granted,
+        LifecycleStage::Active,
+        CollectionIntent::On,
+    );
+    container.service.key = format!("{agent_id}::postgres::pg-1");
+    container.service.container_id = Some("9f1c2d".to_string());
+    container
+        .service
+        .evidence
+        .push("container=pg-1".to_string());
+
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    {
+        let mut snapshot = state.key_services.write().expect("snapshot");
+        snapshot.generated_at = "2026-12-04T00:00:06Z".to_string();
+        snapshot.registry = KeyServiceRegistry::with_records(vec![matched, unmatched, container]);
+    }
+    let app = super::router_with_state(state);
+    let response = call_key_services(
+        &app,
+        "GET",
+        "/api/v1/admin/key-services",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    let services = body["services"].as_array().expect("services");
+
+    // 宿主实例：按回环端口对上（端点 bind 是 0.0.0.0，agentd 探的是 127.0.0.1）。
+    let host = services
+        .iter()
+        .find(|service| {
+            service["service_type"] == "postgres" && service["endpoints"][0]["port"] == 5432
+        })
+        .expect("host postgres");
+    assert_eq!(host["observed_collection"]["status"], "succeeded");
+    assert_eq!(
+        host["observed_collection"]["observed_at"],
+        "2026-12-04T00:00:04Z"
+    );
+    assert!(host["observed_collection"].get("error").is_none());
+
+    // 没上报过结果的实例：`null`，不能拿别的目标冒充。
+    let mysql = services
+        .iter()
+        .find(|service| service["service_type"] == "mysql")
+        .expect("mysql");
+    assert!(mysql["observed_collection"].is_null(), "{mysql}");
+
+    // 容器实例：按 `evidence` 里的容器名（不是容器 ID）对上。
+    let container = services
+        .iter()
+        .find(|service| {
+            service["service_type"] == "postgres" && service["endpoints"][0]["port"] == 55432
+        })
+        .expect("container postgres");
+    assert_eq!(container["observed_collection"]["status"], "failed");
+    assert_eq!(
+        container["observed_collection"]["error"],
+        "connection refused"
+    );
+}
+
+#[tokio::test]
 async fn key_service_candidates_exclude_granted_and_revoked() {
     let (_env, app) = key_services_app(key_services_fixture()).await;
     let response = call_key_services(
@@ -19500,6 +19666,7 @@ async fn gateway_agents_report_the_data_manifest_end_to_end() {
                 observed_at: "2026-01-01T00:00:03Z".to_string(),
                 status: "degraded".to_string(),
                 detail: "1/2 sources failed".to_string(),
+                targets: Vec::new(),
             }),
         }],
         one_shot: Vec::new(),
