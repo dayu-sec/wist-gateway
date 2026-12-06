@@ -57,6 +57,7 @@ mod tests {
             "/credentials:renew",
             "/control-commands:poll",
             "/action-results",
+            "/attestation-keys:poll",
             "/discovery-policies:poll",
             "/discovery-snapshot:poll",
             "/collection-preflight",

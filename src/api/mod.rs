@@ -112,6 +112,10 @@ mod source_search_policy;
 // 旧网关 404 → agentd 回落内置表。见 api/exporter_policy.rs 与
 // `wist-agentd/docs/design/log-source-exporters.md`。
 mod exporter_policy;
+// NOTE(hand-added): 审批人签发公钥（计划验签的信任锚）的自动下发。
+// `POST /api/v1/agent/attestation-keys:poll`；只下发未吊销的公开锚，agentd 落本地目录，
+// 验签仍只读本地文件。旧网关 404 → agentd 继续用本地已有锚。见 api/attestation_keys.rs。
+mod attestation_keys;
 // NOTE(hand-added): 网关自述面（环回；CR-003）。对应 jumo 模型 Control.GatewayApp.SelfInterface
 // 的 QuerySelfState（模型 bind 未定、环回鉴权未决），故路由手加。供 host 侧 wist-gwlinkd 消费。
 mod self_state;

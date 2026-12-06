@@ -41,7 +41,7 @@ use crate::api::error::ApiError;
 use crate::api::rate_limit;
 use crate::app::key_service::collection::family_for_service_type;
 use crate::app::key_service::collection_request;
-use crate::app::key_service::lifecycle::{Grant, InstanceRecord};
+use crate::app::key_service::lifecycle::{CollectionIntent, Grant, InstanceRecord};
 use crate::app::key_service::manual::{GrantAction, ManualGrants};
 
 /// 列表过滤（全部可选，AND 语义）。
@@ -187,17 +187,6 @@ impl<'a> KeyServiceList<'a> {
     }
 }
 
-/// 容器名：`KeyService::evidence` 里的 `container=<name>`（提取时由
-/// `wist_contracts::key_service` 写入；前端 `keyServiceContainerName` 用的是同一个口径）。
-fn container_name_of(record: &InstanceRecord) -> Option<&str> {
-    record.service.evidence.iter().find_map(|entry| {
-        entry
-            .strip_prefix("container=")
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-    })
-}
-
 /// 这个实例在 agentd 侧可能的采集目标身份（`target_ref`）。
 ///
 /// 口径与 agentd 的 `PgInstanceEntry::instance()` / `MysqlInstanceEntry::instance()` 一致：
@@ -211,18 +200,9 @@ fn target_refs_of(record: &InstanceRecord) -> Vec<String> {
             refs.push(reference);
         }
     };
-    // 容器：agentd 用容器名做身份；容器没有名字时 discovery 退回容器 ID，两种都试。
-    if let Some(name) = container_name_of(record) {
-        push(format!("{service_type}:container-{name}"));
-    }
-    if let Some(id) = record
-        .service
-        .container_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
-        push(format!("{service_type}:container-{id}"));
+    // 容器：agentd 用容器名（sanitize 后）做身份；无名字时退回容器 ID。
+    if let Some(key) = collection_request::container_credential_key(record) {
+        push(format!("{service_type}:{key}"));
     }
     // 宿主：agentd 握手先试回环，再试实例自己绑定的地址（只绑了某张网卡时）。
     for endpoint in &record.service.endpoints {
@@ -249,6 +229,12 @@ fn observed_collection_of<'a>(
     record: &InstanceRecord,
     agent: Option<&'a AgentLocalWork>,
 ) -> Option<ObservedCollection<'a>> {
+    // 只有「本该在采」的实例才展示实测结果：agentd 的采集面是**按主机**开的，它会自探
+    // 本机所有同类实例 —— 没授权 / 没开通凭据的实例必然采失败。把那种失败画到页面上，
+    // 等于让用户去修一个从没批准过的采集。
+    if !matches!(record.intent, CollectionIntent::On) {
+        return None;
+    }
     let work = agent?;
     let refs = target_refs_of(record);
     if refs.is_empty() {

@@ -161,6 +161,7 @@ codes! {
     INVALID_AGENT_CREDENTIAL => "invalid_agent_credential",
     INVALID_CERTIFICATE_SIGNING_REQUEST => "invalid_certificate_signing_request",
     INVALID_CREDENTIAL_RENEWAL_REQUEST => "invalid_credential_renewal_request",
+    INVALID_ATTESTATION_KEYS_POLL => "invalid_attestation_keys_poll",
     INVALID_DISCOVERY_POLICIES_POLL => "invalid_discovery_policies_poll",
     INVALID_DISCOVERY_SNAPSHOT_POLL => "invalid_discovery_snapshot_poll",
     INVALID_FACT_SUMMARY => "invalid_fact_summary",

@@ -3,6 +3,29 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.67.0-alpha] - 2026-12-06
+
+### 新增（审批公钥自动下发到 agent）
+
+- `POST /api/v1/agent/attestation-keys:poll`：agentd 拉取**审批人签发公钥**（计划验签的信任锚）。
+  只下发**未吐销**的公开钥（`key_id` / `public_key` / `fingerprint`），按 `key_id` 稳定排序。
+- 运维只需在网关登记一次（`/api/v1/admin/approver-keys`），不用再逐台机器
+  `scp + vim + 重启 agentd.toml`。吐销一把锚后，agent 下一次拉取会删掉本地对应文件。
+- 与其它 `:poll` 同姿态：旧 agentd 从不调它；新 agentd 遇旧网关得 404 后继续用本地已有锚。
+
+### 修复（容器实例开通采集写错凭据目录）
+
+- 「申请采集」给容器实例推导 `service_key` 时用的是**容器 ID**，而 agentd 的凭据目录与
+  采集器读取的是 `container-<容器名>`。两边不一致时，计划要么在 agentd 上找不到目标，要么把
+  密码写到另一个目录，采集器随即报「读不到密码文件 …（该实例未投放凭据）」。
+- 现在按**容器名**推导（与 agentd 同一套 sanitize 规则：小写、非字母数字变 `-`）；
+  没有 `container=` 证据的旧记录退回容器 ID（agentd 拿不到名字时也用 ID 当名字）。
+- 实例视图的 `observed_collection` 只对 **intent = on**（已授权、在用）的实例展示：
+  采集面是按主机开的，没批准 / 没开通的实例必然报「未投放凭据」—— 那种失败不该显示成
+  用户需要处理的问题。
+- 升级后注意：如果之前对容器实例提交过「申请采集」但开通失败，需要**重新提交一次**
+  （旧计划里的凭据 key 是错的，重发也不会成功）。
+
 ## [0.66.0-alpha] - 2026-12-06
 
 ### 新增（关键服务实例的采集列显示真实状态）

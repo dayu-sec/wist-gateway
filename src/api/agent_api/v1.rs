@@ -11,6 +11,7 @@ use super::super::agent_ops::{
     poll_discovery_snapshot, poll_work, renew_agent_credential, report_action_result,
     submit_agent_status, submit_work_result,
 };
+use super::super::attestation_keys::poll_attestation_keys;
 use super::super::enrollment::enroll_agent;
 use super::super::exporter_policy::poll_exporter_policy;
 use super::super::metrics_labels::poll_agent_metrics_labels;
@@ -58,6 +59,10 @@ pub fn routes() -> Vec<(&'static str, MethodRouter<ApiState>)> {
         // 选择类 label（`env` / `cluster` / `app` / …）的拉取。与其它 `:poll` 同形：身份在请求体，
         // `:poll` 表明它是幂等拉取。旧网关 404 → 新 agentd 按「没有选择类 label」继续跑。
         ("/metrics-labels:poll", post(poll_agent_metrics_labels)),
+        // 审批人签发公钥（信任锚）的自动下发：网关只下发**未吊销**的公开锚，agentd 落到本地
+        // 目录并按文件名加载（验签仍只读本地文件）。旧网关于 404 → agentd 继续用本地已有锚；
+        // 旧 agentd 从不调它。见 api/attestation_keys.rs。
+        ("/attestation-keys:poll", post(poll_attestation_keys)),
         // 确认收到某份工作（常驻工作带生效版本）。
         ("/work:ack", post(ack_work)),
         // 一次性工作的执行结果（进度/终态）。与 ack 分开：确认回答「我收到了」，结果回答

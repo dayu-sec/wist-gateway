@@ -3,15 +3,17 @@
 //! 这是**采集审批**与**处置审批**共用同一条链路的落点：计划本身只是
 //! `db.provision.apply` 一个步骤，审批 / 签发 / 下发 / 验签全部复用现有机制。
 //!
-//! ## 为什么 service_key 能从关键服务记录里推出来
+//! ## 为什么 `service_key` 能从关键服务记录里推出来
 //!
-//! agentd 的凭据 key 由它自己的自探决定（`container-<id>` / `port-<port>`）；
+//! agentd 的凭据 key 由它自己的自探决定（容器是 `container-<容器名>`、宿主是 `port-<port>`）；
 //! 关键服务记录里正好有这两样东西：
 //!
-//! - 容器锚点 → `container_id`；
+//! - 容器锚点 → 容器名（`evidence` 里的 `container=<name>`）；
 //! - 宿主实例 → `endpoints` 里的监听端口。
 //!
 //! 因此网关**不需要**再向 agent 要一遍 key，也不需要让调用方填容器 / 地址。
+//! 注意是**容器名**不是容器 ID：名字重建不变，且与采集器读 `secrets/<engine>/<key>/password`
+//! 的目录名必须逐字一致（不一致的现场表现是「已开通但读不到密码文件」）。
 
 use std::collections::BTreeMap;
 
@@ -64,14 +66,8 @@ pub fn engine_for(service_type: &str) -> Option<Engine> {
 
 /// 关键服务记录 → agentd 的凭据 key。推不出来就 `None`（调用方回 409，不猜）。
 pub fn service_key_for(record: &InstanceRecord) -> Option<String> {
-    if let Some(container_id) = record
-        .service
-        .container_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Some(format!("container-{container_id}"));
+    if let Some(key) = container_credential_key(record) {
+        return Some(key);
     }
     // 先认 key 里的稳定定位符（就是提取时选中的监听端口），再退回 endpoints。
     let port = record
@@ -89,6 +85,55 @@ pub fn service_key_for(record: &InstanceRecord) -> Option<String> {
                 .map(|endpoint| endpoint.port)
         })?;
     Some(format!("port-{port}"))
+}
+
+/// 容器实例在 agentd 侧的凭据身份：`container-<容器名>`（容器没有名字时退回容器 ID，
+/// 与 agentd 的 `discover_container_name` 一致）。`None` = 不是容器实例。
+pub(crate) fn container_credential_key(record: &InstanceRecord) -> Option<String> {
+    let container_id = record
+        .service
+        .container_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    // agentd 的容器身份是 **容器名**，不是容器 ID：容器重建后 ID 会变，名字是部署者固定下来的。
+    let identity = container_name_of(record).unwrap_or(container_id);
+    Some(sanitize_credential_key(&format!("container-{identity}")))
+}
+
+/// 容器名：`KeyService::evidence` 里的 `container=<name>`（提取时由
+/// `wist_contracts::key_service` 写入；前端 `keyServiceContainerName` 用的是同一个口径）。
+pub(crate) fn container_name_of(record: &InstanceRecord) -> Option<&str> {
+    record.service.evidence.iter().find_map(|entry| {
+        entry
+            .strip_prefix("container=")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    })
+}
+
+/// agentd 的凭据目录名规则：小写、只留 `[a-z0-9-]`、连续分隔合并成一个 `-`、去掉尾部 `-`。
+///
+/// **必须**与 agentd 的 `discovery::db_source::sanitize_key` 同规则：名字对不上会写成
+/// `container-My_PG`，而采集器读的是 `container-my-pg` —— 现场表现就是「已开通但读不到密码文件」。
+fn sanitize_credential_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() {
+        "unknown".to_string()
+    } else {
+        out
+    }
 }
 
 /// 从一份计划里取回绑定的关键服务 key（只有采集开通计划才有）。
@@ -272,7 +317,36 @@ mod tests {
     }
 
     #[test]
-    fn container_instances_use_the_container_credential_key() {
+    fn container_instances_use_the_container_name_not_the_id() {
+        let mut record = record("postgres", Some("abc123"), 5432);
+        record
+            .service
+            .evidence
+            .push("container=warp-hub-dev-pg".to_string());
+        assert_eq!(
+            service_key_for(&record).as_deref(),
+            Some("container-warp-hub-dev-pg"),
+            "agentd 的凭据目录是容器名；用容器 ID 会写成另一个目录，采集器读不到"
+        );
+    }
+
+    #[test]
+    fn container_names_are_sanitised_like_the_collector() {
+        let mut record = record("postgres", Some("abc123"), 5432);
+        record
+            .service
+            .evidence
+            .push("container=Warp_Hub.PG".to_string());
+        assert_eq!(
+            service_key_for(&record).as_deref(),
+            Some("container-warp-hub-pg"),
+            "必须与 agentd 的 sanitize_key 同规则（小写 / 非字母数字变 -）"
+        );
+    }
+
+    #[test]
+    fn an_old_container_record_without_evidence_falls_back_to_the_container_id() {
+        // 0.17.2 之前的记录没有 `container=` 行；agentd 拿不到名字时也用容器 ID 当名字。
         let record = record("postgres", Some("abc123"), 5432);
         assert_eq!(
             service_key_for(&record).as_deref(),

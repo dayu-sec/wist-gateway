@@ -19135,6 +19135,12 @@ async fn key_services_join_the_agents_per_target_collection_results() {
                         status: "failed".to_string(),
                         last_error: Some("connection refused".to_string()),
                     },
+                    AgentLocalCollectionTarget {
+                        target_ref: "postgres:container-pg-unapproved".to_string(),
+                        resource_ref: "postgres:container-pg-unapproved".to_string(),
+                        status: "failed".to_string(),
+                        last_error: Some("读不到密码文件（该实例未投放凭据）".to_string()),
+                    },
                 ],
             }),
         }],
@@ -19201,12 +19207,28 @@ async fn key_services_join_the_agents_per_target_collection_results() {
         .service
         .evidence
         .push("container=pg-1".to_string());
+    // 未表态的容器实例：agentd 也会探测它（面是按主机开的），但它的失败不应该显示。
+    let mut unapproved = key_instance(
+        &agent_id,
+        "postgres",
+        55433,
+        Grant::None,
+        LifecycleStage::Candidate,
+        CollectionIntent::Off,
+    );
+    unapproved.service.key = format!("{agent_id}::postgres::pg-unapproved");
+    unapproved.service.container_id = Some("b7e0f1".to_string());
+    unapproved
+        .service
+        .evidence
+        .push("container=pg-unapproved".to_string());
 
     let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
     {
         let mut snapshot = state.key_services.write().expect("snapshot");
         snapshot.generated_at = "2026-12-04T00:00:06Z".to_string();
-        snapshot.registry = KeyServiceRegistry::with_records(vec![matched, unmatched, container]);
+        snapshot.registry =
+            KeyServiceRegistry::with_records(vec![matched, unmatched, container, unapproved]);
     }
     let app = super::router_with_state(state);
     let response = call_key_services(
@@ -19254,6 +19276,13 @@ async fn key_services_join_the_agents_per_target_collection_results() {
         container["observed_collection"]["error"],
         "connection refused"
     );
+
+    // 没授权（intent=off）的实例：即使 agentd 报了失败，也不展示 —— 那是从未批准过的采集。
+    let unapproved = services
+        .iter()
+        .find(|service| service["key"] == format!("{agent_id}::postgres::pg-unapproved"))
+        .expect("unapproved postgres");
+    assert!(unapproved["observed_collection"].is_null(), "{unapproved}");
 }
 
 #[tokio::test]
@@ -22849,6 +22878,85 @@ async fn approver_key_registration_validates_its_input() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body: serde_json::Value = decode_json_response(response).await;
     assert_eq!(body["error"]["code"], "approver_key_invalid");
+}
+
+/// agentd 自动拉取信任锚：只下发**未吐销**的公开钥。
+#[tokio::test]
+async fn agents_poll_the_active_approver_keys() {
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    let active = approver_key_fixture("site-k1", "role:approver");
+    assert_eq!(
+        register_approver_key_fixture(&env, &active).await.status(),
+        StatusCode::OK
+    );
+    let revoked = approver_key_fixture("site-k2", "role:approver");
+    assert_eq!(
+        register_approver_key_fixture(&env, &revoked).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        admin_request(&env, "DELETE", "/api/v1/admin/approver-keys/site-k2")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/attestation-keys:poll",
+        Some(&agent_id),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "attestation_keys",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+            "requested_at": "2026-12-06T00:00:00Z",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["api_version"], "v1");
+    assert_eq!(body["kind"], "attestation_keys");
+    let keys = body["keys"].as_array().expect("keys");
+    assert_eq!(keys.len(), 1, "已吐销的锚不能下发：{body}");
+    assert_eq!(keys[0]["key_id"], "site-k1");
+    assert!(
+        keys[0]["public_key"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("BEGIN PUBLIC KEY"),
+        "{body}"
+    );
+    assert!(
+        !keys[0]["fingerprint"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
+}
+
+/// 锚的下发同样只给已入网的 agent：拿不到身份就不给。
+#[tokio::test]
+async fn attestation_keys_poll_requires_the_agent_identity() {
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/attestation-keys:poll",
+        Some("some-other-agent"),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "attestation_keys",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// 签发之后再要待签包 → 409（不允许重复签）。
