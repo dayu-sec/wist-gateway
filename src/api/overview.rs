@@ -13,7 +13,9 @@ use crate::infra::{AgentQuery, AgentStatusMetricSample, StoredAgentRegistration}
 use wist_control::types::{AgentRuntimeStatus, DateTime};
 // 规范指标名 / label 键 / 单位换算的**唯一来源**：与 agentd（写入）和 center 共用。
 // 曾经这两侧各写字符串，0.21 改名后读侧失联，页面曲线全空而两侧单测都能过。
-use wist_metrics::names::{agent as agent_metric, ratio_to_percent, seconds_to_millis};
+use wist_metrics::names::{
+    agent as agent_metric, label as metric_label, ratio_to_percent, seconds_to_millis,
+};
 
 use super::admin_auth::require_admin_bearer;
 use super::admin_ops::cpu_percent_of_machine;
@@ -55,6 +57,50 @@ pub struct RecentOnlineRegisteredAgent {
     pub cpu_cores: Option<u32>,
     pub admin_latency_ms: Option<u64>,
     pub metrics_history: Vec<AgentStatusMetricSample>,
+    /// agentd 自观测里**不进趋势图**的三项补充读数（见 [`AgentSelfObservation`]）。
+    #[serde(default)]
+    pub self_observation: AgentSelfObservation,
+}
+
+/// agentd 自观测补充读数：与四个趋势指标（内存 / CPU / 核数 / Admin 延时）同源，
+/// 但它们只需要「现在是多少」，所以**不**塞进 `metrics_history`。
+///
+/// 三个字段的来源各不相同，缺省含义也不同，页面不能一律当成 0：
+/// - `uplink_metrics_failed_*` / `collect_targets` 来自 VictoriaMetrics（唯一写入者是
+///   agentd 的指标帧），`None` / 空 = VM 里没有这条序列（老版本 agentd，或没配 VM）；
+/// - `discovery_policy_version` 来自注册表上报（与「发现」页的 `applied_policy_version`
+///   **同一个字段**），`None` = 这台 agent 还没拿到策略表（在用内建默认周期）。
+#[derive(Debug, Clone, Default, Serialize, ::jumo_derive::Jumo)]
+#[serde(rename_all = "camelCase")]
+#[jumo(kind = "struct", domain = "Control", module = "Control.Agent.Status")]
+pub struct AgentSelfObservation {
+    /// 进程生命周期内「指标帧上送失败」累计次数（counter，agentd 重启归零）。
+    pub uplink_metrics_failed_total: Option<u64>,
+    /// 上面那个计数器在最近 1 小时内的增量。
+    ///
+    /// 为什么要有它：累计值单独看分不清「很久以前失败过 3 次」和「刚刚又失败了 3 次」，
+    /// 而只有后者该进「需要关注」。计数器回退（agentd 重启）时，重启后的全部计数都算增量。
+    pub uplink_metrics_failed_increase: Option<u64>,
+    /// 最近一批采集记账：按 `target_kind × outcome` 的目标数。
+    ///
+    /// 空 = VM 里没有（老版本 agentd / 没配 VM）；某一项为 0 是 agentd **不发**该序列
+    /// （见 `wist-agentd` 的 `build_collect_target_samples`：0 不上送），所以「没有 dropped
+    /// 这一项」就是「最近没有丢弃」，不是丢数。
+    #[serde(default)]
+    pub collect_targets: Vec<AgentCollectTargetCount>,
+    /// 本机**实际生效**的发现方向策略版本。
+    pub discovery_policy_version: Option<i64>,
+}
+
+/// 采集记账的一项：`target_kind`（host / process / container）× `outcome`
+/// （succeeded / failed / dropped）× 目标数。
+#[derive(Debug, Clone, Serialize, ::jumo_derive::Jumo)]
+#[serde(rename_all = "camelCase")]
+#[jumo(kind = "struct", domain = "Control", module = "Control.Agent.Status")]
+pub struct AgentCollectTargetCount {
+    pub target_kind: String,
+    pub outcome: String,
+    pub count: u64,
 }
 
 /// 这条「最近上线 Agent」是真实注册的，还是没有真 Agent 时的空态演示数据。
@@ -150,9 +196,20 @@ pub async fn agent_overview(state: &ApiState) -> AgentOverview {
         .map(|agent| agent.agent_id.clone())
         .collect();
     let histories = agent_metrics_histories(&state.config.victoria_metrics_url, &agent_ids).await;
+    // 采集记账只取最新一点：每台最多 3 kind × 3 outcome = 9 条序列，塞进 1h × 30s 的
+    // range 查询会把 100 台机队的响应放大到十万级样本点，而它只需要「现在是多少」。
+    let collect_targets =
+        agent_collect_targets(&state.config.victoria_metrics_url, &agent_ids).await;
     for agent in &mut recent_online_agents {
-        if let Some(history) = histories.get(&agent.agent_id) {
+        if let Some(history) = histories.samples.get(&agent.agent_id) {
             agent.metrics_history = history.clone();
+        }
+        if let Some(failure) = histories.uplink_failures.get(&agent.agent_id) {
+            agent.self_observation.uplink_metrics_failed_total = Some(failure.total);
+            agent.self_observation.uplink_metrics_failed_increase = Some(failure.increase);
+        }
+        if let Some(targets) = collect_targets.get(&agent.agent_id) {
+            agent.self_observation.collect_targets = targets.clone();
         }
     }
 
@@ -180,7 +237,7 @@ fn recent_online_agents_from_store(
             let online_since =
                 DateTime::from_rfc3339(&agent.last_seen_at).unwrap_or_else(DateTime::now);
             let online_duration_seconds = registered_at.seconds_until(&online_since);
-            recent_online_registered_agent_at(
+            let mut view = recent_online_registered_agent_at(
                 &agent.agent_id,
                 &agent.instance_id,
                 &agent.hostname,
@@ -194,7 +251,12 @@ fn recent_online_agents_from_store(
                 agent.last_cpu_percent,
                 agent.last_cpu_cores,
                 agent.last_admin_latency_ms,
-            )
+            );
+            // 策略版本走注册表而不是 VM：agentd 的指标帧与状态上报写的是**同一个**本机值
+            // （`self_obs::discovery_policy_version` ↔ 状态上报的 `discovery_policy_version`），
+            // 走注册表能与「发现」页的 `applied_policy_version` 保持同一来源，不会出现两页不一致。
+            view.self_observation.discovery_policy_version = agent.last_discovery_policy_version;
+            view
         })
         .collect()
 }
@@ -266,6 +328,7 @@ fn recent_online_registered_agent_at(
         cpu_cores,
         admin_latency_ms,
         metrics_history: Vec::new(),
+        self_observation: AgentSelfObservation::default(),
     }
 }
 
@@ -279,18 +342,30 @@ pub(super) fn agent_is_online(last_seen_at: &str, now: &DateTime) -> bool {
     (0..=ONLINE_WINDOW_SECONDS).contains(&last_seen.seconds_until(now))
 }
 
-async fn agent_metrics_histories(
-    vm_url: &str,
-    agent_ids: &[String],
-) -> HashMap<String, Vec<AgentStatusMetricSample>> {
-    let histories: HashMap<String, Vec<AgentStatusMetricSample>> = HashMap::new();
+/// 一次 range 查询的产物：四个趋势指标的样本 + 上送失败计数器的两个读数。
+///
+/// 两者共用同一次 HTTP 往返 —— 失败计数器每台只有 1 条序列，搭车比另起一次查询省一个
+/// 往返；它**不**进 `AgentStatusMetricSample`（页面不画它的曲线，进样本只会让响应胖一圈）。
+#[derive(Debug, Default)]
+struct AgentMetricHistories {
+    samples: HashMap<String, Vec<AgentStatusMetricSample>>,
+    uplink_failures: HashMap<String, UplinkMetricsFailure>,
+}
+
+async fn agent_metrics_histories(vm_url: &str, agent_ids: &[String]) -> AgentMetricHistories {
+    let empty = AgentMetricHistories::default();
     if agent_ids.is_empty() {
-        return histories;
+        return empty;
     }
 
-    // 一次拉取四个 agent 自身上报指标，再按 (agent, 时间戳) 对齐合并成历史样本。
-    // 名字跟写入侧共用同一份常量（`agent_ops`），不在这里手写字符串。
-    let query = format!("{{__name__=~\"{}\"}}", agent_metric::HISTORY.join("|"));
+    // 一次拉取四个 agent 自身上报指标 + 上送失败计数器，再按 (agent, 时间戳) 对齐合并成历史样本。
+    // 名字跟写入侧共用同一份常量（`wist-metrics`），不在这里手写字符串。
+    //
+    // `HISTORY` 是 wist-metrics 里被断言「恰好四项」的清单，不能往里加；额外要拉的名字在
+    // 这里拼，漏了就是又一次「写侧有、读侧没有」的静默空白。
+    let mut names: Vec<&str> = agent_metric::HISTORY.to_vec();
+    names.push(agent_metric::UPLINK_METRICS_FAILED_TOTAL);
+    let query = format!("{{__name__=~\"{}\"}}", names.join("|"));
     let now = chrono::Utc::now().timestamp();
     let start = (now - HISTORY_WINDOW_SECONDS).to_string();
     let end = now.to_string();
@@ -308,11 +383,171 @@ async fn agent_metrics_histories(
     .await
     {
         Ok(range) => range,
-        Err(_) => return histories,
+        Err(_) => return empty,
     };
 
     let wanted: HashSet<&str> = agent_ids.iter().map(String::as_str).collect();
-    merge_agent_metric_range(&range, &wanted)
+    AgentMetricHistories {
+        samples: merge_agent_metric_range(&range, &wanted),
+        uplink_failures: merge_uplink_failure_range(&range, &wanted),
+    }
+}
+
+/// 「指标帧上送失败」计数器的两个读数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct UplinkMetricsFailure {
+    /// 窗口内最后一个采样点的累计值。
+    pub total: u64,
+    /// 窗口内的增量（计数器回退 = agentd 重启，重启后的全部计数都算增量）。
+    pub increase: u64,
+}
+
+/// 从同一份 range 响应里抽出上送失败计数器，派生「累计 + 窗口内增量」。
+///
+/// 增量才是能进「需要关注」的信号：累计值在 agentd 重启后归零，单独看分不清
+/// 「很久以前失败过 3 次」和「刚刚又失败了 3 次」。
+pub(super) fn merge_uplink_failure_range(
+    range: &serde_json::Value,
+    wanted: &HashSet<&str>,
+) -> HashMap<String, UplinkMetricsFailure> {
+    let mut per_agent: HashMap<String, BTreeMap<i64, u64>> = HashMap::new();
+
+    for item in range["data"]["result"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        if item["metric"]["__name__"].as_str().unwrap_or("")
+            != agent_metric::UPLINK_METRICS_FAILED_TOTAL
+        {
+            continue;
+        }
+        let agent = item["metric"][metric_label::AGENT].as_str().unwrap_or("");
+        if agent.is_empty() || !wanted.contains(agent) {
+            continue;
+        }
+        let series = per_agent.entry(agent.to_string()).or_default();
+        for pair in item["values"].as_array().cloned().unwrap_or_default() {
+            let Some(pair) = pair.as_array() else {
+                continue;
+            };
+            let Some(timestamp_ms) = pair
+                .first()
+                .and_then(|value| value.as_f64())
+                .map(|value| (value * 1000.0) as i64)
+            else {
+                continue;
+            };
+            let Some(value) = pair.get(1).and_then(|value| value.as_str()) else {
+                continue;
+            };
+            // 计数器是整数，VM 可能给 "3" 也可能给 "3.0"；负数不是合法计数，按 0 收。
+            let Ok(parsed) = value.parse::<f64>() else {
+                continue;
+            };
+            series.insert(timestamp_ms, parsed.max(0.0).round() as u64);
+        }
+    }
+
+    per_agent
+        .into_iter()
+        .map(|(agent, series)| {
+            let mut increase = 0u64;
+            let mut previous: Option<u64> = None;
+            let mut total = 0u64;
+            for value in series.values() {
+                if let Some(prev) = previous {
+                    increase += if *value >= prev {
+                        value - prev
+                    } else {
+                        // 回退 = 进程重启过：重启后的全部计数都是窗口内新增。
+                        *value
+                    };
+                }
+                previous = Some(*value);
+                total = *value;
+            }
+            (agent, UplinkMetricsFailure { total, increase })
+        })
+        .collect()
+}
+
+/// 采集记账（`agent_collect_targets`）的最新一批读数，按 agent 分组。
+///
+/// 走 instant query 而不是 range：每台最多 3 kind × 3 outcome = 9 条序列，
+/// 搭 range 会把 100 台机队的响应放大到十万级样本点，而这里只要「现在是多少」。
+///
+/// 关于「最近」：instant query 只返回 VM 默认回溯窗（5 分钟）内的样本，所以某一项
+/// 停写超过 5 分钟就不会出现 —— 这正好与页面的在线判据（300 秒）同口径。
+async fn agent_collect_targets(
+    vm_url: &str,
+    agent_ids: &[String],
+) -> HashMap<String, Vec<AgentCollectTargetCount>> {
+    let targets: HashMap<String, Vec<AgentCollectTargetCount>> = HashMap::new();
+    if agent_ids.is_empty() {
+        return targets;
+    }
+
+    let query = format!("{{__name__=\"{}\"}}", agent_metric::COLLECT_TARGETS);
+    let Ok(response) = query_json(vm_url, "/api/v1/query", &[("query", query.as_str())]).await
+    else {
+        return targets;
+    };
+
+    let wanted: HashSet<&str> = agent_ids.iter().map(String::as_str).collect();
+    merge_collect_targets(&response, &wanted)
+}
+
+/// 把 VM instant 响应合并成「每 agent 一组 `target_kind × outcome` 计数」。
+pub(super) fn merge_collect_targets(
+    response: &serde_json::Value,
+    wanted: &HashSet<&str>,
+) -> HashMap<String, Vec<AgentCollectTargetCount>> {
+    let mut per_agent: HashMap<String, Vec<AgentCollectTargetCount>> = HashMap::new();
+
+    for item in response["data"]["result"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let agent = item["metric"][metric_label::AGENT].as_str().unwrap_or("");
+        if agent.is_empty() || !wanted.contains(agent) {
+            continue;
+        }
+        let target_kind = item["metric"][metric_label::TARGET_KIND]
+            .as_str()
+            .unwrap_or("");
+        let outcome = item["metric"][metric_label::OUTCOME].as_str().unwrap_or("");
+        if target_kind.is_empty() || outcome.is_empty() {
+            continue;
+        }
+        let Some(value) = item["value"]
+            .as_array()
+            .and_then(|pair| pair.get(1))
+            .and_then(|value| value.as_str())
+        else {
+            continue;
+        };
+        let Ok(parsed) = value.parse::<f64>() else {
+            continue;
+        };
+        per_agent
+            .entry(agent.to_string())
+            .or_default()
+            .push(AgentCollectTargetCount {
+                target_kind: target_kind.to_string(),
+                outcome: outcome.to_string(),
+                count: parsed.max(0.0).round() as u64,
+            });
+    }
+
+    // 顺序固定，页面才不会因为 VM 返回顺序抖动而重排。
+    for targets in per_agent.values_mut() {
+        targets.sort_by(|left, right| {
+            (&left.target_kind, &left.outcome).cmp(&(&right.target_kind, &right.outcome))
+        });
+    }
+    per_agent
 }
 
 /// 把 VM `query_range` 的响应合并成「每 agent 一串按时间排序的样本」。

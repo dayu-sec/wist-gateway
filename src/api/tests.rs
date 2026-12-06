@@ -5124,6 +5124,103 @@ fn agent_self_metric_history_merges_spec_names_and_restores_page_units() {
     assert_eq!(sample.cpu_percent_of_machine, Some(12.5), "50% / 4 核");
 }
 
+/// 上送失败计数器要派生「累计 + 窗口内增量」，且增量要能扛住 agentd 重启造成的回退。
+///
+/// 为什么要增量：累计值在进程重启后归零，单独看分不清「很久以前失败过 3 次」和
+/// 「刚刚又失败了 3 次」—— 而只有后者该进「需要关注」。
+#[test]
+fn uplink_failure_range_derives_total_and_restart_aware_increase() {
+    let range = serde_json::json!({
+        "data": {"result": [
+            // 单调增长：3 → 5 → 9，增量 6。
+            {"metric": {"__name__": "agent_uplink_metrics_failed_total", "agent": "agent-node-a"},
+             "values": [[1_700_000_000.0, "3"], [1_700_000_030.0, "5"], [1_700_000_060.0, "9"]]},
+            // 中途重启：2 → 7 → 1 → 4。重启前 7-2=5；回退后的 1 全算新增；再 4-1=3 → 9。
+            {"metric": {"__name__": "agent_uplink_metrics_failed_total", "agent": "agent-node-b"},
+             "values": [[1_700_000_000.0, "2"], [1_700_000_030.0, "7"],
+                        [1_700_000_060.0, "1"], [1_700_000_090.0, "4"]]},
+            // VM 给整数计数也可能写成 "4.0"；负数不是合法计数，按 0 收。
+            {"metric": {"__name__": "agent_uplink_metrics_failed_total", "agent": "agent-node-c"},
+             "values": [[1_700_000_000.0, "4.0"], [1_700_000_030.0, "-1"]]},
+            // 别的指标名不参与（同一个 range 查询里还搭着四个趋势指标）。
+            {"metric": {"__name__": "agent_memory_bytes", "agent": "agent-node-a"},
+             "values": [[1_700_000_000.0, "999"]]},
+            // 没被问到的 agent 不进结果。
+            {"metric": {"__name__": "agent_uplink_metrics_failed_total", "agent": "agent-node-z"},
+             "values": [[1_700_000_000.0, "1"]]},
+        ]}
+    });
+    let wanted: std::collections::HashSet<&str> = ["agent-node-a", "agent-node-b", "agent-node-c"]
+        .into_iter()
+        .collect();
+
+    let failures = super::overview::merge_uplink_failure_range(&range, &wanted);
+    assert_eq!(
+        failures.len(),
+        3,
+        "只收被问到的 agent，且只收计数器那一条线"
+    );
+
+    let a = failures.get("agent-node-a").expect("agent-node-a");
+    assert_eq!(a.total, 9);
+    assert_eq!(a.increase, 6);
+
+    let b = failures.get("agent-node-b").expect("agent-node-b");
+    assert_eq!(b.total, 4, "累计取窗口内最后一个采样点");
+    assert_eq!(b.increase, 9, "回退后的全部计数都算窗口内新增");
+
+    let c = failures.get("agent-node-c").expect("agent-node-c");
+    assert_eq!(c.total, 0, "负数按 0 收，不把非法值当计数");
+    assert_eq!(c.increase, 0);
+}
+
+/// 采集记账按 `target_kind × outcome` 落到每台机器上，顺序固定。
+///
+/// 「最近一批」靠 instant query 的回溯窗保证（停写超过 5 分钟的项不出现），所以这里
+/// 只验证分组、过滤与排序。
+#[test]
+fn collect_targets_group_by_agent_and_sort_deterministically() {
+    let response = serde_json::json!({
+        "data": {"result": [
+            {"metric": {"__name__": "agent_collect_targets", "agent": "agent-node-a",
+                        "target_kind": "process", "outcome": "succeeded"},
+             "value": [1_700_000_000.0, "340"]},
+            {"metric": {"__name__": "agent_collect_targets", "agent": "agent-node-a",
+                        "target_kind": "host", "outcome": "succeeded"},
+             "value": [1_700_000_000.0, "1"]},
+            {"metric": {"__name__": "agent_collect_targets", "agent": "agent-node-a",
+                        "target_kind": "process", "outcome": "failed"},
+             "value": [1_700_000_000.0, "2"]},
+            // 缺 target_kind / outcome 的序列没法归类，丢掉而不是编一个空维度。
+            {"metric": {"__name__": "agent_collect_targets", "agent": "agent-node-a",
+                        "outcome": "dropped"},
+             "value": [1_700_000_000.0, "9"]},
+            // 没被问到的 agent 不进结果。
+            {"metric": {"__name__": "agent_collect_targets", "agent": "agent-node-z",
+                        "target_kind": "host", "outcome": "succeeded"},
+             "value": [1_700_000_000.0, "1"]},
+        ]}
+    });
+    let wanted: std::collections::HashSet<&str> = ["agent-node-a"].into_iter().collect();
+
+    let targets = super::overview::merge_collect_targets(&response, &wanted);
+    assert_eq!(targets.len(), 1);
+    let rows = targets.get("agent-node-a").expect("agent-node-a");
+    let shape: Vec<(&str, &str, u64)> = rows
+        .iter()
+        .map(|row| (row.target_kind.as_str(), row.outcome.as_str(), row.count))
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            ("host", "succeeded", 1),
+            ("process", "failed", 2),
+            ("process", "succeeded", 340),
+        ],
+        "按 (target_kind, outcome) 排序，缺维度的序列被丢掉"
+    );
+}
+
 /// 用**真实策展策略表**跑通下发：装载校验通过，且下发的是七个方向那一版。
 ///
 /// 这是“用夹具数据验证契约”的那份证据；数据来自知识库仓 `wist-knowledge`（缺则失败）。
@@ -6745,6 +6842,64 @@ async fn agent_overview_reflects_successful_enrollment() {
         overview.recent_online_agents[0].source,
         RecentOnlineRegisteredAgentSource::Real
     );
+}
+
+/// 总览要给出 agentd 自观测的补充读数，且「没有」不能被伪装成 0。
+///
+/// - 策略版本走注册表（与「发现」页的 `applied_policy_version` 同一个字段）；
+/// - 上送失败累计 / 增量、采集记账只在 VM 里有，测试环境没有 VM —— 必须是 `None` / 空，
+///   页面才会显示「—」而不是「失败 0 次」。
+#[tokio::test]
+async fn agent_overview_exposes_self_observation_without_faking_absent_metrics() {
+    let state = test_state().await;
+    let token = issue_token_for_state(&state).await;
+    let mut request = enrollment_request(&token);
+    request.capability_summary = "wist-agentd:test,version=v0.9.1".to_string();
+    let _ = enroll_agent(
+        State(state.clone()),
+        super::rate_limit::OptionalConnectInfo(None),
+        Json(request),
+    )
+    .await;
+
+    let response = post_agent_json_to_router(
+        &state.config,
+        &state.store,
+        "/api/v1/agent/status",
+        Some("agent-node-a"),
+        &AgentStatusReport {
+            exec_capabilities: None,
+            logs_capabilities: None,
+            investigation_capabilities: None,
+            machine_profile: None,
+            agent_id: "agent-node-a".to_string(),
+            instance_id: "node-a".to_string(),
+            version: "v0.9.1".to_string(),
+            memory_bytes: None,
+            cpu_percent: None,
+            cpu_cores: None,
+            admin_latency_ms: None,
+            discovery_policy_version: Some(7),
+            work_state_changes: None,
+            local_work: None,
+            uplink_state: None,
+            certificate_status: None,
+            command_acks: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let overview = agent_overview(&state).await;
+    let observation = &overview.recent_online_agents[0].self_observation;
+    assert_eq!(
+        observation.discovery_policy_version,
+        Some(7),
+        "策略版本来自注册表上报"
+    );
+    assert_eq!(observation.uplink_metrics_failed_total, None);
+    assert_eq!(observation.uplink_metrics_failed_increase, None);
+    assert!(observation.collect_targets.is_empty());
 }
 
 /// 注册一个 Agent 后的 TestEnv：admin Agent 列表相关测试的公共前置。
