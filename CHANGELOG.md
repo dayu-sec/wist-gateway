@@ -3,6 +3,33 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.68.0-alpha] - 2026-12-06
+
+### 新增（采集开通闭环：重投 / 陈旧单 / 实例级进度）
+
+- **`POST /api/v1/admin/approvals/{id}/redispatch`**：已签发的计划可以**重新投递**，
+  不需要重新签名（执行的就是 `issued_plan_json` 里那份冻结的计划 + 证明）。
+  此前「签发成功、下单也发了，但 agentd 拒收 / 离线 / 执行失败」之后，`issue` 只会回
+  `approval_already_issued`，人只能「驳回 → 重新申请 → 重新签」，审计上也看不出为什么又签了一次。
+  计划自身或证明过期会明确拒绝（`approval_expired` / `attestation_invalid`）。
+- **`GET /key-services` 新增 `provisioning`**：按审批单事实派生
+  `pending / approved / issued / rejected / expired`（附 `approval_id` 与到期时刻）。
+  页面据此把「待审批 / 未开通」与「采集失败」分开——凭据还没投放时 agentd 必然报
+  「读不到密码文件」，那是流程的预期结果，不是故障。字段**缺失**（旧网关）与 `null`
+  （明确没有单）语义不同，前端据此区分。
+
+### 修复
+
+- **陈旧占位单不再把实例永久卡在 409**：同一实例只允许一张未签发审批单，但计划摘要冻在
+  申请那一刻，口径升级前（容器凭据 key 还写容器 ID 的那一版）建的单会一直占位，导致该实例
+  再也发不出新申请。现在签发不出去的旧单（冻结的 `credential_key` 与当前口径不一致）
+  不再占位，并置为 `expired`，同时记一条 `event=StaleCollectionApprovalExpired` 说明原因。
+
+### 其它
+
+- 总览接口返回 agentd 自观测读数：指标帧上送失败次数与 1h 增量、采集记账
+  （`target_kind × outcome`）、本机实际生效的发现策略版本。
+
 ## [0.67.1-alpha] - 2026-12-06
 
 ### 新增（响应契约版本 + 形状锁定）
