@@ -31,6 +31,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use wist_contracts::action_plan::ActionPlan;
 use wist_contracts::key_service::{KeyServiceEndpoint, KeyServiceIdentity};
 use wist_contracts::local_work::AgentLocalWork;
 
@@ -43,6 +44,7 @@ use crate::app::key_service::collection::family_for_service_type;
 use crate::app::key_service::collection_request;
 use crate::app::key_service::lifecycle::{CollectionIntent, Grant, InstanceRecord};
 use crate::app::key_service::manual::{GrantAction, ManualGrants};
+use crate::infra::StoredActionApproval;
 
 /// 列表过滤（全部可选，AND 语义）。
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +74,21 @@ pub struct ObservedCollection<'a> {
     pub observed_at: &'a str,
 }
 
+/// 「开通采集」的审批 / 签发进度（只对需要自动开通的服务类型有意义，如数据库）。
+///
+/// 为什么要暴露它：页面上「读不到密码文件（该实例未投放凭据）」与「库真的坏了」
+/// 长得一模一样，而前者要做的是「去申请 / 去审批」，后者要做的是「去修库」。
+/// 这一层只依据**审批单事实**判定，不去解析 agentd 的错误文本。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProvisioningStatus {
+    /// `pending` | `approved` | `issued` | `rejected` | `expired` | `unknown`。
+    pub state: &'static str,
+    /// 这张（最靠前的）单的 id（页面可直接用它跳到审批详情）。
+    pub approval_id: String,
+    /// 单的到期时刻（提醒「别拖到过期」）。
+    pub expires_at: String,
+}
+
 /// 一个实例的管理面视图（服务信息平铺 + 状态机字段）。
 #[derive(Debug, Serialize)]
 pub struct KeyServiceView<'a> {
@@ -98,6 +115,8 @@ pub struct KeyServiceView<'a> {
     pub collection: &'static str,
     /// agentd 实测的逐实例采集结果；`null` = 没报过 / 这一轮没匹配上。
     pub observed_collection: Option<ObservedCollection<'a>>,
+    /// 这个实例的开通审批走到哪一步；`null` = 没有绑在它身上的单。
+    pub provisioning: Option<ProvisioningStatus>,
     pub intent: &'static str,
     pub missed_rounds: u32,
     pub first_seen_at: &'a str,
@@ -114,7 +133,11 @@ pub mod exposure {
 
 /// 服务实例的宿主可达性。
 impl<'a> KeyServiceView<'a> {
-    fn of(record: &'a InstanceRecord, observed: Option<ObservedCollection<'a>>) -> Self {
+    fn of(
+        record: &'a InstanceRecord,
+        observed: Option<ObservedCollection<'a>>,
+        provisioning: Option<ProvisioningStatus>,
+    ) -> Self {
         Self {
             key: &record.service.key,
             host_id: &record.service.host_id,
@@ -136,6 +159,7 @@ impl<'a> KeyServiceView<'a> {
             grant: record.grant.as_str(),
             collection: record.collection.as_str(),
             observed_collection: observed,
+            provisioning,
             intent: record.intent.as_str(),
             missed_rounds: record.missed_rounds,
             first_seen_at: &record.first_seen_at,
@@ -166,6 +190,7 @@ impl<'a> KeyServiceList<'a> {
         generated_at: &'a str,
         records: impl Iterator<Item = &'a InstanceRecord>,
         observed: impl Fn(&InstanceRecord) -> Option<ObservedCollection<'a>>,
+        provisioning: impl Fn(&InstanceRecord) -> Option<ProvisioningStatus>,
     ) -> Self {
         let mut counts = KeyServiceCounts::default();
         let services: Vec<KeyServiceView<'a>> = records
@@ -176,7 +201,7 @@ impl<'a> KeyServiceList<'a> {
                     Grant::Denied => counts.denied += 1,
                     Grant::None => counts.pending += 1,
                 }
-                KeyServiceView::of(record, observed(record))
+                KeyServiceView::of(record, observed(record), provisioning(record))
             })
             .collect();
         Self {
@@ -299,6 +324,9 @@ pub async fn list_key_services(
     // 逐主机取一次 `local_work`（同一台机上的多个实例共用一份上报）。读失败不静默降级成
     // 「没报过」—— 那样页面会把「采集中」退回「未采」，等于用一次存储故障伪造采集状态。
     let mut agents: BTreeMap<String, Option<AgentLocalWork>> = BTreeMap::new();
+    // 逐主机取一次审批单（同一台机上的多个实例共用一份）。开通进度只看审批单事实，
+    // 不去解析 agentd 的错误文本。
+    let mut approvals: BTreeMap<String, Vec<StoredActionApproval>> = BTreeMap::new();
     for record in &records {
         let host_id = record.service.host_id.clone();
         if agents.contains_key(&host_id) {
@@ -315,16 +343,38 @@ pub async fn list_key_services(
                 .into_response();
             }
         };
-        agents.insert(host_id, agent);
+        agents.insert(host_id.clone(), agent);
+        // 同理：读不到审批单不当成「没有单」—— 宁可不显示进度，也不能谎称「未开通」。
+        let host_approvals = match state.store.list_action_approvals(Some(&host_id)).await {
+            Ok(approvals) => approvals,
+            Err(err) => {
+                return ApiError::internal(
+                    codes::APPROVAL_LOAD_FAILED,
+                    "failed to load action approvals",
+                    err,
+                )
+                .into_response();
+            }
+        };
+        approvals.insert(host_id, host_approvals);
     }
-    let list = KeyServiceList::build(&generated_at, records.iter(), |record| {
-        observed_collection_of(
-            record,
-            agents
+    let list = KeyServiceList::build(
+        &generated_at,
+        records.iter(),
+        |record| {
+            observed_collection_of(
+                record,
+                agents
+                    .get(&record.service.host_id)
+                    .and_then(|agent| agent.as_ref()),
+            )
+        },
+        |record| {
+            approvals
                 .get(&record.service.host_id)
-                .and_then(|agent| agent.as_ref()),
-        )
-    });
+                .and_then(|approvals| provisioning_status(approvals, &record.service.key))
+        },
+    );
     Json(list).into_response()
 }
 
@@ -356,7 +406,8 @@ pub async fn list_key_service_candidates(
                 record.stage != crate::app::key_service::lifecycle::LifecycleStage::Revoked
             })
             .filter(|record| matches_filter(record, &filter)),
-        // 候选还没被授权：它不可能有采集结果，不去读 agent 上报。
+        // 候选还没被授权：它不可能有采集结果，也没必要去读它的审批单。
+        |_| None,
         |_| None,
     );
     Json(list).into_response()
@@ -564,17 +615,7 @@ pub async fn create_collection_request(
         )
         .into_response();
     }
-    // 同一实例只允许一张未签发的审批单：重复点击不该堆出一串待批记录。
-    // 锁把「查重 → 建单」变成一个临界区；否则并发请求会各建一张，
-    // 两张都签发后两次 apply 会抢着改同一个账号。
-    let _create_guard = COLLECTION_REQUEST_LOCK.lock().await;
-    if let Some(pending) = pending_approval_for_key(&state, &record.service.host_id, &key).await {
-        return ApiError::conflict(
-            codes::KEY_SERVICE_APPROVAL_PENDING,
-            format!("{key} already has a pending approval {pending}"),
-        )
-        .into_response();
-    }
+    // 先算凭据 key：下面的查重要用它判断「已有的那张单是不是陈旧占位」。
     let Some(engine) = collection_request::engine_for(&record.service.service_type) else {
         return ApiError::bad_request(
             codes::KEY_SERVICE_GRANT_REQUEST_INVALID,
@@ -594,6 +635,19 @@ pub async fn create_collection_request(
         )
         .into_response();
     };
+    // 同一实例只允许一张未签发的审批单：重复点击不该堆出一串待批记录。
+    // 锁把「查重 → 建单」变成一个临界区；否则并发请求会各建一张，
+    // 两张都签发后两次 apply 会抢着改同一个账号。
+    let _create_guard = COLLECTION_REQUEST_LOCK.lock().await;
+    if let Some(pending) =
+        pending_approval_for_key(&state, &record.service.host_id, &key, &service_key).await
+    {
+        return ApiError::conflict(
+            codes::KEY_SERVICE_APPROVAL_PENDING,
+            format!("{key} already has a pending approval {pending}"),
+        )
+        .into_response();
+    }
     let target = match super::action_plans::plan_target_for(&state, &record.service.host_id).await {
         Ok(target) => target,
         Err(response) => return response,
@@ -677,10 +731,18 @@ async fn has_issued_provisioning(state: &ApiState, agent_id: &str, key: &str) ->
     })
 }
 
-/// 同一实例是否已有一张未签发的审批单（`pending` / 已批未签发）。
-async fn pending_approval_for_key(state: &ApiState, agent_id: &str, key: &str) -> Option<String> {
-    use crate::app::key_service::collection_request::SELECTOR_KEY_SERVICE;
-
+/// 同一实例是否已有一张**有效的**未签发审批单（`pending` / 已批未签发）。
+///
+/// 「有效」= 计划里冻结的 `credential_key` 与**现在**推导出来的一致。计划摘要在申请那一刻
+/// 就冻住了，所以口径变过的旧单仍会挂在库里（0.67.0 之前容器用的是容器 ID）；它签下去只会
+/// 写到一个采集器读不到的目录 —— 既不该占位（会把该实例永久卡在 409），也不该让人签。
+/// 遇到就作废（`expired`）并记一条 warn 说明原因。
+async fn pending_approval_for_key(
+    state: &ApiState,
+    agent_id: &str,
+    key: &str,
+    expected_credential_key: &str,
+) -> Option<String> {
     let approvals = state
         .store
         .list_action_approvals(Some(agent_id))
@@ -693,22 +755,100 @@ async fn pending_approval_for_key(state: &ApiState, agent_id: &str, key: &str) -
         if approval.status != "pending" && approval.status != "approved" {
             continue;
         }
-        let Ok(plan) =
-            serde_json::from_str::<wist_contracts::action_plan::ActionPlan>(&approval.plan_json)
-        else {
+        let Ok(plan) = serde_json::from_str::<ActionPlan>(&approval.plan_json) else {
             continue;
         };
-        if plan
-            .target
-            .selectors
-            .get(SELECTOR_KEY_SERVICE)
-            .map(String::as_str)
-            == Some(key)
-        {
+        if !reserves_key_service(&plan, key) {
+            continue;
+        }
+        if is_current_reservation(&plan, expected_credential_key) {
             return Some(approval.approval_id);
         }
+        log::warn!(
+            "event=StaleCollectionApprovalExpired approval_id={} key={} expected_credential_key={} detail=\"计划里冻结的 credential_key 与当前口径不一致（口径升级前建的单），作废后重新申请\"",
+            approval.approval_id,
+            key,
+            expected_credential_key
+        );
+        let _ = state
+            .store
+            .set_action_approval_status(&approval.approval_id, "expired", None)
+            .await;
     }
     None
+}
+
+/// 这张计划是不是绑在这条关键服务实例上。
+fn reserves_key_service(plan: &ActionPlan, key: &str) -> bool {
+    plan.target
+        .selectors
+        .get(collection_request::SELECTOR_KEY_SERVICE)
+        .map(String::as_str)
+        == Some(key)
+}
+
+/// 这张占位单**现在**还能不能代表该实例的凭据口径。
+///
+/// 推不出凭据 key 的计划（非开通类）保持原来的占位语义，不在这里放宽。
+fn is_current_reservation(plan: &ActionPlan, expected_credential_key: &str) -> bool {
+    match collection_request::credential_key_of_plan(plan) {
+        Some(frozen) => frozen == expected_credential_key,
+        None => true,
+    }
+}
+
+/// 这个实例的开通走到哪一步。只看**绑在它身上**的单（`selectors.key_service`）。
+///
+/// 用优先级而不是「取最新一张」：轮换期可能同时存在「上一张已签发」与「新一张待审批」，
+/// 前者回答「开通过没有」，后者回答「现在是不是有人在等」—— 两者都不能被对方盖掉。
+fn provisioning_status(
+    approvals: &[StoredActionApproval],
+    key_service: &str,
+) -> Option<ProvisioningStatus> {
+    let mut best: Option<(&StoredActionApproval, u8)> = None;
+    for approval in approvals {
+        let Ok(plan) = serde_json::from_str::<ActionPlan>(&approval.plan_json) else {
+            continue;
+        };
+        if !reserves_key_service(&plan, key_service) {
+            continue;
+        }
+        let rank = provisioning_rank(approval);
+        if best.is_none_or(|(_, known)| rank < known) {
+            best = Some((approval, rank));
+        }
+    }
+    best.map(|(approval, _)| ProvisioningStatus {
+        state: provisioning_state(approval),
+        approval_id: approval.approval_id.clone(),
+        expires_at: approval.expires_at.clone(),
+    })
+}
+
+/// 越小越靠前：已签发 > 已批未签发 > 待批 > 已驳回 > 已过期 > 未知。
+fn provisioning_rank(approval: &StoredActionApproval) -> u8 {
+    match provisioning_state(approval) {
+        "issued" => 0,
+        "approved" => 1,
+        "pending" => 2,
+        "rejected" => 3,
+        "expired" => 4,
+        _ => 5,
+    }
+}
+
+fn provisioning_state(approval: &StoredActionApproval) -> &'static str {
+    if approval.issued_plan_json.is_some() {
+        return "issued";
+    }
+    match approval.status.as_str() {
+        "pending" => "pending",
+        "approved" => "approved",
+        "rejected" => "rejected",
+        "expired" => "expired",
+        // 库被改坏 / 将来新增的状态：不谎称「待审批」，也不当成「没开通过」。
+        _ => "unknown",
+    }
 }
 
 fn internal_lock_error(err: String) -> Response {
@@ -718,4 +858,323 @@ fn internal_lock_error(err: String) -> Response {
         err,
     )
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::key_service::lifecycle::{Collection, Grant, LifecycleStage};
+    use wist_contracts::action_plan::{
+        ActionPlanConstraints, ActionPlanMeta, ActionPlanProgram, ActionPlanStep, ActionPlanTarget,
+        ApprovalMode, RiskLevel, STEP_KIND_INVOKE,
+    };
+    use wist_contracts::key_service::KeyService;
+    use wist_contracts::local_work::{
+        AgentLocalCollection, AgentLocalCollectionTarget, AgentLocalStandingWork,
+    };
+
+    fn record(container: Option<&str>, bind_ip: &str, port: u16) -> InstanceRecord {
+        InstanceRecord {
+            service: KeyService {
+                key: format!("host-a::postgres::{port}"),
+                host_id: "host-a".to_string(),
+                service_type: "postgres".to_string(),
+                version: Some("16".to_string()),
+                identity: KeyServiceIdentity {
+                    kind: "image".to_string(),
+                    value: "postgres".to_string(),
+                },
+                endpoints: vec![KeyServiceEndpoint {
+                    protocol: "tcp".to_string(),
+                    bind_ip: bind_ip.to_string(),
+                    port,
+                }],
+                container_id: container.map(|_| "deadbeef".to_string()),
+                evidence: container
+                    .map(|name| vec![format!("container={name}")])
+                    .unwrap_or_default(),
+                last_seen: "2026-12-06T00:00:00Z".to_string(),
+            },
+            stage: LifecycleStage::Active,
+            grant: Grant::Granted,
+            collection: Collection::Off,
+            intent: CollectionIntent::On,
+            policy_id: None,
+            missed_rounds: 0,
+            first_seen_at: "2026-12-06T00:00:00Z".to_string(),
+            updated_at: "2026-12-06T00:00:00Z".to_string(),
+        }
+    }
+
+    fn target(target_ref: &str, status: &str, error: Option<&str>) -> AgentLocalCollectionTarget {
+        AgentLocalCollectionTarget {
+            target_ref: target_ref.to_string(),
+            resource_ref: target_ref.to_string(),
+            status: status.to_string(),
+            last_error: error.map(str::to_string),
+        }
+    }
+
+    fn agent_with(targets: Vec<AgentLocalCollectionTarget>) -> AgentLocalWork {
+        AgentLocalWork {
+            recorded_at: "2026-12-06T00:00:00Z".to_string(),
+            gateway_sequence: 1,
+            standing: vec![AgentLocalStandingWork {
+                work_id: "work-host-a-DatabaseMetrics".to_string(),
+                family: "DatabaseMetrics".to_string(),
+                status: "active".to_string(),
+                plan_version: 1,
+                acknowledged_version: Some(1),
+                effective_from: "2026-12-06T00:00:00Z".to_string(),
+                tasks: Vec::new(),
+                collection: Some(AgentLocalCollection {
+                    prerequisites: "ready".to_string(),
+                    result: "failure".to_string(),
+                    reasons: Vec::new(),
+                    observed_at: "2026-12-06T03:22:17Z".to_string(),
+                    status: "failed".to_string(),
+                    detail: String::new(),
+                    targets,
+                }),
+            }],
+            one_shot: Vec::new(),
+            local_inputs: Vec::new(),
+            metrics_interval_seconds: Some(15),
+        }
+    }
+
+    /// 现场症状：agentd 报了「哪个实例失败、为什么」，列表就不能只显示一句聚合错误。
+    #[test]
+    fn a_failed_target_is_reported_as_not_collecting() {
+        let record = record(Some("warp-hub-dev-pg"), "127.0.0.1", 55439);
+        let agent = agent_with(vec![target(
+            "postgres:container-warp-hub-dev-pg",
+            "failed",
+            Some(
+                "读不到密码文件 /etc/wist-agentd/secrets/postgres/container-warp-hub-dev-pg/password",
+            ),
+        )]);
+
+        let observed = observed_collection_of(&record, Some(&agent)).expect("应当匹配到逐目标结果");
+
+        assert_eq!(observed.status, "failed");
+        assert!(
+            observed.error.unwrap_or_default().contains("密码文件"),
+            "失败原因要原样带到页面上"
+        );
+        assert_eq!(observed.observed_at, "2026-12-06T03:22:17Z");
+    }
+
+    /// 宿主实例（无容器）的回退口径：`postgres:127.0.0.1:<port>`。
+    #[test]
+    fn a_host_instance_matches_the_loopback_ref() {
+        let record = record(None, "0.0.0.0", 5432);
+        let agent = agent_with(vec![target("postgres:127.0.0.1:5432", "succeeded", None)]);
+
+        let observed = observed_collection_of(&record, Some(&agent)).expect("应当匹配到逐目标结果");
+        assert_eq!(observed.status, "succeeded");
+        assert!(observed.error.is_none());
+    }
+
+    /// 别把**别的实例**的结果贴到这个实例上：按 `target_ref` 精确 join，不做模糊匹配。
+    #[test]
+    fn a_target_for_another_instance_is_not_borrowed() {
+        let record = record(Some("warp-hub-dev-pg"), "127.0.0.1", 55439);
+        let agent = agent_with(vec![target(
+            "postgres:container-wist-atlas-postgres",
+            "succeeded",
+            None,
+        )]);
+
+        assert!(observed_collection_of(&record, Some(&agent)).is_none());
+    }
+
+    /// 没开采集的实例不展示实测结果：agentd 的采集面是按主机开的，
+    /// 把没批准过的实例的失败画到页面上，等于让人去修一个从没批准过的采集。
+    #[test]
+    fn an_instance_that_should_not_be_collecting_is_not_annotated() {
+        let mut record = record(Some("warp-hub-dev-pg"), "127.0.0.1", 55439);
+        record.intent = CollectionIntent::Off;
+        let agent = agent_with(vec![target(
+            "postgres:container-warp-hub-dev-pg",
+            "failed",
+            Some("读不到密码文件"),
+        )]);
+
+        assert!(observed_collection_of(&record, Some(&agent)).is_none());
+    }
+
+    #[test]
+    fn no_uploaded_work_means_no_annotation() {
+        let record = record(Some("warp-hub-dev-pg"), "127.0.0.1", 55439);
+        assert!(observed_collection_of(&record, None).is_none());
+    }
+
+    // ── 陈旧占位单 ─────────────────────────────────────────────
+
+    fn provision_plan(key_service: &str, credential_key: &str) -> ActionPlan {
+        let mut selectors = std::collections::BTreeMap::new();
+        selectors.insert(
+            collection_request::SELECTOR_KEY_SERVICE.to_string(),
+            key_service.to_string(),
+        );
+        selectors.insert(
+            collection_request::SELECTOR_CREDENTIAL_KEY.to_string(),
+            credential_key.to_string(),
+        );
+        ActionPlan::new(
+            ActionPlanMeta {
+                action_id: "act-1".to_string(),
+                request_id: "act-1".to_string(),
+                template_id: None,
+                tenant_id: "tenant-a".to_string(),
+                environment_id: "env-a".to_string(),
+                plan_version: 1,
+                compiled_at: "2026-12-06T00:00:00Z".to_string(),
+                expires_at: "2026-12-07T00:00:00Z".to_string(),
+            },
+            ActionPlanTarget {
+                agent_id: "host-a".to_string(),
+                instance_id: None,
+                node_id: "host-a".to_string(),
+                host_name: None,
+                platform: "macos".to_string(),
+                arch: "aarch64".to_string(),
+                selectors,
+            },
+            ActionPlanConstraints {
+                risk_level: RiskLevel::R2,
+                approval_ref: None,
+                approval_mode: ApprovalMode::Required,
+                requested_by: "admin:test".to_string(),
+                reason: None,
+                max_total_duration_ms: 60_000,
+                step_timeout_default_ms: 30_000,
+                execution_profile: "agent_exec_v1".to_string(),
+                required_capabilities: Vec::new(),
+                allow: None,
+            },
+            ActionPlanProgram {
+                entry: "provision".to_string(),
+                steps: vec![ActionPlanStep {
+                    id: "provision".to_string(),
+                    kind: STEP_KIND_INVOKE.to_string(),
+                    op: Some("db.provision.apply".to_string()),
+                    args: Some(serde_json::json!({ "service_key": credential_key })),
+                }],
+            },
+        )
+    }
+
+    /// 同一实例 + 同一凭据口径 = 仍然有效占位（防重复建单）。
+    #[test]
+    fn a_matching_reservation_still_blocks_a_second_request() {
+        let plan = provision_plan("host-a::postgres::55439", "container-warp-hub-dev-pg");
+        assert!(is_current_reservation(&plan, "container-warp-hub-dev-pg"));
+    }
+
+    /// 现场踩到的坑：0.67.0 之前建的单把 `credential_key` 冻成了容器 ID。
+    /// 它签下去只会写到一个采集器读不到的目录，所以不能再占住这个实例。
+    #[test]
+    fn a_stale_credential_key_does_not_block_a_new_request() {
+        let plan = provision_plan(
+            "host-a::postgres::55432",
+            "container-e91400a2aaed22cea31bed253c75bd0c0b3b084366efc99343d247625a2200b1",
+        );
+        assert!(!is_current_reservation(
+            &plan,
+            "container-wist-center-stack-postgres"
+        ));
+    }
+
+    #[test]
+    fn a_reservation_for_another_key_service_is_not_matched() {
+        let plan = provision_plan("host-a::postgres::55439", "container-warp-hub-dev-pg");
+        assert!(!reserves_key_service(&plan, "host-a::postgres::55432"));
+        assert!(reserves_key_service(&plan, "host-a::postgres::55439"));
+    }
+
+    // ── 开通审批进度 ──────────────────────────────────────
+
+    fn approval(id: &str, key_service: &str, status: &str, issued: bool) -> StoredActionApproval {
+        let plan = provision_plan(key_service, "container-warp-hub-dev-pg");
+        let plan_json = serde_json::to_string(&plan).expect("encode plan");
+        StoredActionApproval {
+            approval_id: id.to_string(),
+            agent_id: "host-a".to_string(),
+            plan_digest: "plan-v1:sha256:test".to_string(),
+            risk_level: "R2".to_string(),
+            requested_by: "admin:test".to_string(),
+            reason: None,
+            requested_at: "2026-12-06T00:00:00Z".to_string(),
+            plan_json: plan_json.clone(),
+            required_approvers: 1,
+            status: status.to_string(),
+            approved_at: None,
+            expires_at: "2026-12-07T00:00:00Z".to_string(),
+            issued_plan_json: issued.then_some(plan_json),
+        }
+    }
+
+    const KEY: &str = "host-a::postgres::55439";
+
+    #[test]
+    fn no_ticket_means_no_provisioning_status() {
+        assert!(provisioning_status(&[], KEY).is_none());
+        // 别的实例的单不能串过来。
+        assert!(
+            provisioning_status(
+                &[approval(
+                    "apv-1",
+                    "host-a::postgres::55432",
+                    "pending",
+                    false
+                )],
+                KEY
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_pending_ticket_is_reported_as_pending() {
+        let status =
+            provisioning_status(&[approval("apv-1", KEY, "pending", false)], KEY).expect("有单");
+        assert_eq!(status.state, "pending");
+        assert_eq!(status.approval_id, "apv-1");
+        assert_eq!(status.expires_at, "2026-12-07T00:00:00Z");
+    }
+
+    #[test]
+    fn an_approved_but_unsigned_ticket_is_reported_as_approved() {
+        let status =
+            provisioning_status(&[approval("apv-1", KEY, "approved", false)], KEY).expect("有单");
+        assert_eq!(status.state, "approved", "审批过了但还没签发：等审批人签名");
+    }
+
+    /// 轮换期：上一张已签发 + 新一张待审批。「开通过没有」与「现在是不是有人在等」
+    /// 都要回答，用优先级而不是时间：已签发排在前（页面据此知道不用再说「未开通」）。
+    #[test]
+    fn an_issued_ticket_wins_over_a_newer_pending_one() {
+        let status = provisioning_status(
+            &[
+                approval("apv-2", KEY, "pending", false),
+                approval("apv-1", KEY, "approved", true),
+            ],
+            KEY,
+        )
+        .expect("有单");
+        assert_eq!(status.state, "issued");
+        assert_eq!(status.approval_id, "apv-1");
+    }
+
+    #[test]
+    fn a_rejected_or_expired_ticket_is_reported_as_is() {
+        let rejected =
+            provisioning_status(&[approval("apv-1", KEY, "rejected", false)], KEY).expect("有单");
+        assert_eq!(rejected.state, "rejected");
+        let expired =
+            provisioning_status(&[approval("apv-1", KEY, "expired", false)], KEY).expect("有单");
+        assert_eq!(expired.state, "expired");
+    }
 }

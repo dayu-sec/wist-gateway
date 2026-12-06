@@ -1017,6 +1017,130 @@ pub async fn issue_approval(
     .into_response()
 }
 
+// ── POST /api/v1/admin/approvals/{approval_id}/redispatch ──
+
+#[derive(Debug, Serialize)]
+struct RedispatchResponse {
+    approval_id: String,
+    dispatched_command_id: String,
+}
+
+/// 重投递为什么不行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedispatchRejection {
+    /// 还没签发：该走 `/issue`（需要签名）。
+    NotIssued,
+    /// 计划自身过期了。
+    PlanExpired,
+    /// 计划还活着，但挂着的那份证明过期了 —— 重投只会被 agentd 回
+    /// `attestation_expired`，必须重新签发。
+    AttestationExpired,
+    /// 库里存的不是一份合法计划（只可能是被人改坏）。
+    Corrupt,
+}
+
+/// 重投递的判定（纯函数，便于单测）。
+///
+/// 为什么可以「不重新签名」：执行的就是 `issued_plan_json` 里那份**冻住的**
+/// 计划 + 证明（签名覆盖面没变），重投只是把它重新入队一次。
+fn plan_for_redispatch(
+    issued_plan_json: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ActionPlan, RedispatchRejection> {
+    let Some(json) = issued_plan_json else {
+        return Err(RedispatchRejection::NotIssued);
+    };
+    let plan: ActionPlan = serde_json::from_str(json).map_err(|_| RedispatchRejection::Corrupt)?;
+    if let Some(expires) = parse_ts(&plan.meta.expires_at)
+        && now >= expires
+    {
+        return Err(RedispatchRejection::PlanExpired);
+    }
+    // 证明比计划先过期是常态（默认 1 小时 vs 计划 1 天）：过期后 agentd 会拒，
+    // 与其让它白跑一趟，不如在这里就说清楚「重新签发」。
+    if let Some(attestation) = plan.attestation.as_ref()
+        && let Some(expires) = parse_ts(&attestation.expires_at)
+        && now >= expires
+    {
+        return Err(RedispatchRejection::AttestationExpired);
+    }
+    Ok(plan)
+}
+
+fn redispatch_rejection_response(rejection: RedispatchRejection) -> Response {
+    match rejection {
+        RedispatchRejection::NotIssued => ApiError::conflict(
+            codes::APPROVAL_NOT_ISSUED,
+            "approval has not been issued yet; sign and issue it first",
+        )
+        .into_response(),
+        RedispatchRejection::PlanExpired => ApiError::conflict(
+            codes::APPROVAL_EXPIRED,
+            "the issued plan has expired; create a new collection request",
+        )
+        .into_response(),
+        RedispatchRejection::AttestationExpired => ApiError::conflict(
+            codes::ATTESTATION_INVALID,
+            "the attestation attached to this plan has expired; the approval must be re-issued",
+        )
+        .into_response(),
+        RedispatchRejection::Corrupt => ApiError::internal(
+            codes::APPROVAL_STORE_FAILED,
+            "the stored issued plan is not a valid action plan",
+            "decode failed",
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/v1/admin/approvals/{approval_id}/redispatch`：把**已签发**的计划重新入队。
+///
+/// 典型现场：签发成功、命令也下发了，但 agentd 拒收（信任锚没就位 / 能力缺失 / 离线）。
+/// 那时 `issue` 只会回 `approval_already_issued`，人被迫「驳回 → 重新申请 → 重新签」，
+/// 而审计上看不出为什么又签了一次。重投只动队列，不动签名。
+pub async fn redispatch_approval(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Path(approval_id): Path<String>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let approval = match load_approval(&state, &approval_id).await {
+        Ok(approval) => approval,
+        Err(response) => return response,
+    };
+    let plan = match plan_for_redispatch(approval.issued_plan_json.as_deref(), Utc::now()) {
+        Ok(plan) => plan,
+        Err(rejection) => {
+            log::warn!(
+                "event=ActionApprovalRedispatchRejected approval_id={} reason={:?}",
+                log_field(&approval_id),
+                rejection
+            );
+            return redispatch_rejection_response(rejection);
+        }
+    };
+    match action_plans::enqueue_plan(&state, &approval.agent_id, &plan).await {
+        Ok(command) => {
+            log::info!(
+                "event=ActionApprovalRedispatched approval_id={} agent_id={} command_id={}",
+                log_field(&approval.approval_id),
+                log_field(&approval.agent_id),
+                command.command_id
+            );
+            Json(RedispatchResponse {
+                approval_id: approval.approval_id,
+                dispatched_command_id: command.command_id,
+            })
+            .into_response()
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
 /// 校验一份**外部签发**的 attestation，通过后写回 `plan.attestation`。
 ///
 /// 这是外部签发模式的安全核心：**七条校验一条都不能省**。它只回答
@@ -1294,6 +1418,129 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
             .expect("parse")
             .with_timezone(&Utc)
+    }
+
+    /// 一份可序列化的最小计划；`expires_at` 决定它自身何时过期。
+    fn plan(expires_at: &str, attestation_expires_at: Option<&str>) -> ActionPlan {
+        use wist_contracts::action_plan::{
+            ActionPlanConstraints, ActionPlanMeta, ActionPlanProgram, ActionPlanStep,
+            ActionPlanTarget, ApprovalMode, STEP_KIND_INVOKE,
+        };
+
+        let mut plan = ActionPlan::new(
+            ActionPlanMeta {
+                action_id: "act-1".to_string(),
+                request_id: "act-1".to_string(),
+                template_id: None,
+                tenant_id: "tenant-a".to_string(),
+                environment_id: "env-a".to_string(),
+                plan_version: 1,
+                compiled_at: "2026-06-01T00:00:00Z".to_string(),
+                expires_at: expires_at.to_string(),
+            },
+            ActionPlanTarget {
+                agent_id: "agent-1".to_string(),
+                instance_id: None,
+                node_id: "node-1".to_string(),
+                host_name: None,
+                platform: "macos".to_string(),
+                arch: "aarch64".to_string(),
+                selectors: Default::default(),
+            },
+            ActionPlanConstraints {
+                risk_level: RiskLevel::R2,
+                approval_ref: Some("apv-1".to_string()),
+                approval_mode: ApprovalMode::Required,
+                requested_by: "admin:test".to_string(),
+                reason: None,
+                max_total_duration_ms: 60_000,
+                step_timeout_default_ms: 30_000,
+                execution_profile: "agent_exec_v1".to_string(),
+                required_capabilities: Vec::new(),
+                allow: None,
+            },
+            ActionPlanProgram {
+                entry: "provision".to_string(),
+                steps: vec![ActionPlanStep {
+                    id: "provision".to_string(),
+                    kind: STEP_KIND_INVOKE.to_string(),
+                    op: Some("db.provision.apply".to_string()),
+                    args: None,
+                }],
+            },
+        );
+        let digest = plan_digest(&plan);
+        plan.attestation = attestation_expires_at.map(|expires_at| {
+            wist_contracts::action_plan::ActionPlanAttestation {
+                api_version: "v1".to_string(),
+                plan_digest: digest.clone(),
+                approval: wist_contracts::action_plan::ActionPlanApproval {
+                    approval_id: "apv-1".to_string(),
+                    approvers: vec!["role:approver".to_string()],
+                    required_approvers: 1,
+                    approved_at: "2026-06-01T00:00:00Z".to_string(),
+                },
+                risk_level: RiskLevel::R2,
+                issued_by: "role:approver".to_string(),
+                key_id: "ed25519-test".to_string(),
+                algorithm: "ed25519".to_string(),
+                signed_at: "2026-06-01T00:00:00Z".to_string(),
+                expires_at: expires_at.to_string(),
+                signature: "00".repeat(64),
+            }
+        });
+        plan
+    }
+
+    #[test]
+    fn an_unissued_approval_cannot_be_redispatched() {
+        assert_eq!(
+            plan_for_redispatch(None, now_ts()),
+            Err(RedispatchRejection::NotIssued),
+            "重投只能用在已签发的单上；没签发该走 /issue（需要签名）"
+        );
+    }
+
+    #[test]
+    fn an_expired_plan_cannot_be_redispatched() {
+        let json = serde_json::to_string(&plan("2026-05-31T23:59:59Z", None)).expect("encode");
+        assert_eq!(
+            plan_for_redispatch(Some(&json), now_ts()),
+            Err(RedispatchRejection::PlanExpired)
+        );
+    }
+
+    /// 证明比计划先过期是常态（默认 1 小时 vs 计划 1 天）。重投只会让 agentd 回
+    /// `attestation_expired`，所以必须在网关就挡住，并明确告知“需要重新签发”。
+    #[test]
+    fn an_expired_attestation_cannot_be_redispatched() {
+        let json =
+            serde_json::to_string(&plan("2026-06-02T00:00:00Z", Some("2026-05-31T23:00:00Z")))
+                .expect("encode");
+        assert_eq!(
+            plan_for_redispatch(Some(&json), now_ts()),
+            Err(RedispatchRejection::AttestationExpired)
+        );
+    }
+
+    /// 主路径：计划与证明都还活着 → 原样返回**冻结的那份**计划（不重新签名）。
+    #[test]
+    fn a_live_issued_plan_is_redispatched_verbatim() {
+        let original = plan("2026-06-02T00:00:00Z", Some("2026-06-01T12:00:00Z"));
+        let json = serde_json::to_string(&original).expect("encode");
+
+        let redispatch = plan_for_redispatch(Some(&json), now_ts()).expect("redispatchable");
+
+        assert_eq!(redispatch, original, "重投必须是同一份计划/证明");
+        assert!(redispatch.attestation.is_some());
+    }
+
+    #[test]
+    fn a_corrupt_issued_plan_is_an_internal_error_not_a_redispatch() {
+        assert_eq!(
+            plan_for_redispatch(Some("{\"not\":\"a plan\"}"), now_ts()),
+            Err(RedispatchRejection::Corrupt)
+        );
     }
 
     #[test]

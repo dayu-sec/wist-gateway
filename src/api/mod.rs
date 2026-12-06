@@ -620,6 +620,13 @@ pub fn router_with_state(state: ApiState) -> Router {
             "/api/v1/admin/approvals/{approval_id}/issue",
             post(action_approvals::issue_approval),
         )
+        // 重投一份**已签发**的计划（签名不变，只重新入队）：
+        // 签发成功但 agentd 拒收/离线/执行失败时，`issue` 会返回
+        // `approval_already_issued`，以前只能重开单 + 重签一次。
+        .route(
+            "/api/v1/admin/approvals/{approval_id}/redispatch",
+            post(action_approvals::redispatch_approval),
+        )
         // NOTE(hand-added): 外部签发：给审批机（`wist-approve`）取待签包。
         .route(
             "/api/v1/admin/approvals/{approval_id}/signing-payload",

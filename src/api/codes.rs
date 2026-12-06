@@ -36,6 +36,7 @@ codes! {
     APPROVAL_LOAD_FAILED => "approval_load_failed",
     APPROVAL_MISMATCH => "approval_mismatch",
     APPROVAL_NOT_FOUND => "approval_not_found",
+    APPROVAL_NOT_ISSUED => "approval_not_issued",
     APPROVAL_NOT_REQUIRED => "approval_not_required",
     APPROVAL_POLICY_UNSUPPORTED => "approval_policy_unsupported",
     APPROVAL_RISK_MISMATCH => "approval_risk_mismatch",
