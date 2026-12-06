@@ -3,6 +3,18 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.67.1-alpha] - 2026-12-06
+
+### 新增（响应契约版本 + 形状锁定）
+
+- `attestation-keys:poll` 响应新增 `schema`：`wist.attestation_keys/v1`。
+  规则：**同版本内只允许追加可忽略字段**（如诊断信息）；改变信任判定语义
+  （有效期 / 吐销列表 / 算法）必须升 v2，让旧 agent fail-closed。
+- 新增 golden 夹具 `tests/fixtures/attestation_keys_response_v1.json`：网关侧断言序列化形状，
+  agentd 侧用同一份夹具解码 —— 两侧各写 wire 结构时，靠它挡住「发出去的」与「能解开的」漂移。
+- 兼容：旧 agentd（不认识本端点）不受影响；0.54 起 agentd 对**缺失** `schema`
+  视为 v1，所以本版与 0.67.0 都能被同一版 agent 正常消费。
+
 ## [0.67.0-alpha] - 2026-12-06
 
 ### 新增（审批公钥自动下发到 agent）

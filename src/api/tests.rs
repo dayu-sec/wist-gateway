@@ -22920,6 +22920,7 @@ async fn agents_poll_the_active_approver_keys() {
     let body: serde_json::Value = decode_json_response(response).await;
     assert_eq!(body["api_version"], "v1");
     assert_eq!(body["kind"], "attestation_keys");
+    assert_eq!(body["schema"], "wist.attestation_keys/v1");
     let keys = body["keys"].as_array().expect("keys");
     assert_eq!(keys.len(), 1, "已吐销的锚不能下发：{body}");
     assert_eq!(keys[0]["key_id"], "site-k1");

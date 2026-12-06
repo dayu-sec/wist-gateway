@@ -1,0 +1,13 @@
+{
+  "schema": "wist.attestation_keys/v1",
+  "api_version": "v1",
+  "kind": "attestation_keys",
+  "keys": [
+    {
+      "key_id": "ed25519-fe01f5b22313d6c5",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAvd0ozTmORsx/qtpuSk4tAuh9XEyL1U5weUAAgeXj/f0=\n-----END PUBLIC KEY-----\n",
+      "fingerprint": "fe01f5b22313d6c5"
+    }
+  ],
+  "returned_at": "2026-12-06T00:00:00Z"
+}

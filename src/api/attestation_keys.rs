@@ -36,6 +36,13 @@ use crate::infra::VerifiedAgentIdentity;
 /// 与 agentd 约定的 `kind`（agentd 侧同名常量在 `control/attestation_keys.rs`）。
 const POLL_KIND: &str = "attestation_keys";
 
+/// 响应契约版本。
+///
+/// 规则：**同版本内只允许追加「可忽略」字段**（诊断信息）；改变信任判定语义的字段
+/// （有效期 / 吐销列表 / 算法）必须升 v2，让旧 agent 自然 fail-closed。
+/// 对应的 golden 夹具：`tests/fixtures/attestation_keys_response_v1.json`（agentd 侧同名）。
+const SCHEMA_V1: &str = "wist.attestation_keys/v1";
+
 /// 一次最多下发几把锚。轮换期并存两把是常态；32 已经宽得离谱，超出只会让报文无谓变大。
 const MAX_KEYS: usize = 32;
 
@@ -64,9 +71,11 @@ pub struct AttestationKeyView {
 
 #[derive(Debug, Serialize)]
 pub struct AttestationKeysReturned {
+    /// 响应契约版本（见 [`SCHEMA_V1`]）。
+    pub schema: String,
     pub api_version: String,
     pub kind: String,
-    /// **生效中**的锚（已吊销的不下发 —— agent 会把本地对应文件删掉）。
+    /// **生效中**的锚（已吐销的不下发 —— agent 会把本地对应文件删掉）。
     pub keys: Vec<AttestationKeyView>,
     pub returned_at: String,
 }
@@ -111,6 +120,7 @@ pub async fn poll_attestation_keys(
     keys.truncate(MAX_KEYS);
 
     Json(AttestationKeysReturned {
+        schema: SCHEMA_V1.to_string(),
         api_version: API_VERSION_V1.to_string(),
         kind: POLL_KIND.to_string(),
         keys: keys
@@ -124,4 +134,36 @@ pub async fn poll_attestation_keys(
         returned_at: chrono::Utc::now().to_rfc3339(),
     })
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **形状钉死**：agentd 侧用同一份夹具解码（`wist-agentd/tests/fixtures/`）。
+    ///
+    /// 两侧各自定义 wire 结构（不共享 contracts）是刻意的；代价就是只能靠一份共享夹具
+    /// 保证「网关发出去的」与「agent 能解开的」是同一个形状。改这里必须同步改 agentd 侧。
+    #[test]
+    fn the_response_shape_is_pinned_by_the_golden_fixture() {
+        let golden = include_str!("../../tests/fixtures/attestation_keys_response_v1.json");
+        let expected: serde_json::Value = serde_json::from_str(golden).expect("golden fixture");
+
+        let returned = AttestationKeysReturned {
+            schema: SCHEMA_V1.to_string(),
+            api_version: API_VERSION_V1.to_string(),
+            kind: POLL_KIND.to_string(),
+            keys: vec![AttestationKeyView {
+                key_id: "ed25519-fe01f5b22313d6c5".to_string(),
+                public_key: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAvd0ozTmORsx/qtpuSk4tAuh9XEyL1U5weUAAgeXj/f0=\n-----END PUBLIC KEY-----\n".to_string(),
+                fingerprint: "fe01f5b22313d6c5".to_string(),
+            }],
+            returned_at: "2026-12-06T00:00:00Z".to_string(),
+        };
+        let actual = serde_json::to_value(&returned).expect("serialize");
+        assert_eq!(
+            actual, expected,
+            "响应形状变了：同步更新 agentd 侧的同一份夹具"
+        );
+    }
 }
