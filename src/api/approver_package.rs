@@ -6,7 +6,13 @@
 //!
 //! 分发端点（[`super::approver_install`]）只读这里落盘的缓存，因此
 //! 「install.sh 里内嵌的 sha256」与「真正发出去的字节」永远同源。
+//!
+//! 两条写入路径共用 [`record_approver_install_package`]：
+//! - 管理面人工录入（admin bearer）；
+//! - 中心「审批终端包下发」由 gwlinkd 环回交付（loopback-only，
+//!   `POST /api/v1/gateway/approver-package`）。
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,7 +24,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::api::admin_auth::require_admin_bearer;
-use crate::api::admin_ops::{normalize_sha256, validate_package_url};
+use crate::api::admin_ops::{
+    SetAgentInstallPackageRequest, normalize_sha256, validate_package_url,
+};
 use crate::api::codes;
 use crate::api::error::ApiError;
 use crate::api::install::supported_agent_platform;
@@ -28,6 +36,9 @@ use crate::infra::{AdminConfig, Store, StoredApproverInstallPackage};
 
 /// 录入人缺省值（与 agent 安装包的 `requested_by` 缺省一致）。
 const DEFAULT_RECORDED_BY: &str = "platform-maintenance-engineer";
+
+/// `origin`（中心镜像地址，仅留痕）的长度上限：与 agent 包的 `MAX_PACKAGE_URL_LEN` 同口径。
+const MAX_ORIGIN_LEN: usize = 2048;
 
 /// 缓存落点：`<state>/approver-package/<platform>/package.tar.gz`。
 pub(crate) fn cached_package_path(config: &AdminConfig, platform: &str) -> PathBuf {
@@ -78,6 +89,127 @@ impl ApproverPackageView {
             available: Path::new(&record.cached_path).is_file(),
         }
     }
+}
+
+/// 录入 / 交付**一个平台**的审批终端包：校验 → 拉取 → 缓存 → 落库。
+///
+/// `source` 是网关**能取**的地址（`https://…` 或本机绝对路径）；`origin` 是可选的
+/// provenance（中心镜像地址，仅留痕，网关不据此取包）。两条写入路径（admin / 环回）共用。
+async fn record_approver_install_package(
+    state: &ApiState,
+    platform_input: &str,
+    source_input: &str,
+    package_sha256: Option<&str>,
+    origin: Option<&str>,
+    requested_by: Option<&str>,
+) -> Result<ApproverPackageView, ApiError> {
+    let platform = supported_agent_platform(platform_input.trim()).map_err(|()| {
+        ApiError::bad_request(
+            codes::INSTALL_PACKAGE_PLATFORM_REQUIRED,
+            "platform must be a known target triple",
+        )
+    })?;
+    // 来源地址与（可选的）摘要：地址规则与 agent 包共用一份实现，不另写一份。
+    let source = validate_package_url(source_input.trim())
+        .map_err(|message| ApiError::bad_request(codes::INSTALL_PACKAGE_ADDRESS_INVALID, message))?
+        .to_string();
+    let expected_sha256 = match package_sha256
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(sha) => Some(normalize_sha256(sha).map_err(|message| {
+            ApiError::bad_request(codes::INSTALL_PACKAGE_ADDRESS_INVALID, message)
+        })?),
+        None => None,
+    };
+    // provenance 只留痕，但仍限制长度 / 控制字符 —— 不应无界膨胀或把控制字符落进记录。
+    let origin = match origin.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => {
+            if value.len() > MAX_ORIGIN_LEN || value.chars().any(char::is_control) {
+                return Err(ApiError::bad_request(
+                    codes::INSTALL_PACKAGE_ORIGIN_INVALID,
+                    "origin must be at most 2048 bytes and free of control characters",
+                ));
+            }
+            Some(value.to_string())
+        }
+        None => None,
+    };
+
+    let verified = fetch_verified_package(&source, expected_sha256.as_deref())
+        .await
+        .map_err(|err| {
+            let (status, code) = match &err {
+                PackageFetchError::DigestMismatch(_) => (
+                    StatusCode::BAD_REQUEST,
+                    codes::INSTALL_PACKAGE_DIGEST_MISMATCH,
+                ),
+                PackageFetchError::SourceUnavailable(_) | PackageFetchError::TooLarge(_) => (
+                    StatusCode::BAD_GATEWAY,
+                    codes::INSTALL_PACKAGE_SOURCE_UNAVAILABLE,
+                ),
+            };
+            ApiError::internal_with(
+                status,
+                code,
+                format!("approver install package for {platform} ({source}): {err}"),
+                err,
+            )
+        })?;
+
+    // 包内目录名读出的架构必须与录入的平台一致（读不出来就不拦：现场常手搓包）。
+    if !verified.arch.is_empty() && verified.arch != platform {
+        return Err(ApiError::bad_request(
+            codes::INSTALL_PACKAGE_PLATFORM_MISMATCH,
+            format!(
+                "package looks like {} but was recorded as {platform}",
+                verified.arch
+            ),
+        ));
+    }
+
+    let cached_path = cached_package_path(&state.config, platform);
+    write_cache_to(&cached_path, &verified.bytes).map_err(|err| {
+        ApiError::internal(
+            codes::INSTALL_PACKAGE_ADDRESS_STORE_FAILED,
+            "failed to cache approver install package",
+            err,
+        )
+    })?;
+
+    let record = StoredApproverInstallPackage {
+        platform: platform.to_string(),
+        // 人填来源直接记来源；中心下发时记中心镜像地址（provenance），不记临时投放路径。
+        source: origin.unwrap_or(source),
+        // 摘要由网关对**自己缓存的字节**计算：与分发内容永远一致。
+        package_sha256: format!("sha256:{}", verified.sha256),
+        cached_path: cached_path.display().to_string(),
+        version: verified.version,
+        updated_by: requested_by
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_RECORDED_BY)
+            .to_string(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    state
+        .store
+        .upsert_approver_install_package(&record)
+        .await
+        .map_err(|err| {
+            ApiError::internal(
+                codes::INSTALL_PACKAGE_ADDRESS_STORE_FAILED,
+                "failed to store approver install package",
+                err,
+            )
+        })?;
+
+    log::info!(
+        "approver install package for {platform} recorded: version={} sha256={}",
+        record.version,
+        record.package_sha256
+    );
+    Ok(ApproverPackageView::from_stored(&record))
 }
 
 /// `GET /api/v1/admin/approver/install-package` —— 三个平台各录了什么。
@@ -133,114 +265,83 @@ pub async fn set_approver_install_package(
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    let platform = match supported_agent_platform(input.platform.trim()) {
-        Ok(platform) => platform,
-        Err(()) => {
+    match record_approver_install_package(
+        &state,
+        &input.platform,
+        &input.source,
+        input.package_sha256.as_deref(),
+        None,
+        input.requested_by.as_deref(),
+    )
+    .await
+    {
+        Ok(view) => axum::Json(view).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// 中心「审批终端包下发」：`POST /api/v1/gateway/approver-package`（loopback-only）。
+///
+/// 载荷与 agent 包下发环回端点同形：`{artifacts:[{platform, package_url, origin?, package_sha256}],
+/// requested_by?}`。gwlinkd 持 CA-S 取到包、落到本机投放目录后交付本端点；网关从本机路径取包、
+/// 校验摘要、缓存并写入「审批终端安装包」记录（与 admin 录入同内核）。
+/// 非环回请求一律拒绝（该端点只给同机的 gwlinkd 用，不对外暴露写通路）。
+pub async fn receive_approver_package(
+    State(state): State<ApiState>,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    axum::Json(input): axum::Json<SetAgentInstallPackageRequest>,
+) -> Response {
+    if !state.is_local_host_peer(client) {
+        return ApiError::forbidden(
+            codes::APPROVER_PACKAGE_LOOPBACK_ONLY,
+            "approver-package is loopback-only",
+        )
+        .into_response();
+    }
+    if input.artifacts.is_empty() {
+        return ApiError::bad_request(
+            codes::INSTALL_PACKAGE_ARTIFACTS_EMPTY,
+            "artifacts must not be empty",
+        )
+        .into_response();
+    }
+    // 先做平台去重，避免同一批里重复写同一行（后面的 fetch 仍逐项做）。
+    let mut seen = BTreeSet::new();
+    for artifact in &input.artifacts {
+        let platform = artifact.platform.trim();
+        if platform.is_empty() {
             return ApiError::bad_request(
                 codes::INSTALL_PACKAGE_PLATFORM_REQUIRED,
-                "platform must be a known target triple",
+                "artifact.platform must not be empty",
             )
             .into_response();
         }
-    };
-    // 来源地址与（可选的）摘要：地址规则与 agent 包共用一份实现，不另写一份。
-    let source = match validate_package_url(input.source.trim()) {
-        Ok(source) => source.to_string(),
-        Err(message) => {
-            return ApiError::bad_request(codes::INSTALL_PACKAGE_ADDRESS_INVALID, message)
-                .into_response();
-        }
-    };
-    let expected_sha256 = match input
-        .package_sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(sha) => match normalize_sha256(sha) {
-            Ok(sha) => Some(sha),
-            Err(message) => {
-                return ApiError::bad_request(codes::INSTALL_PACKAGE_ADDRESS_INVALID, message)
-                    .into_response();
-            }
-        },
-        None => None,
-    };
-
-    let verified = match fetch_verified_package(&source, expected_sha256.as_deref()).await {
-        Ok(verified) => verified,
-        Err(err) => {
-            let (status, code) = match &err {
-                PackageFetchError::DigestMismatch(_) => (
-                    StatusCode::BAD_REQUEST,
-                    codes::INSTALL_PACKAGE_DIGEST_MISMATCH,
-                ),
-                PackageFetchError::SourceUnavailable(_) | PackageFetchError::TooLarge(_) => (
-                    StatusCode::BAD_GATEWAY,
-                    codes::INSTALL_PACKAGE_SOURCE_UNAVAILABLE,
-                ),
-            };
-            return ApiError::internal_with(
-                status,
-                code,
-                format!("approver install package for {platform} ({source}): {err}"),
-                err,
+        if !seen.insert(platform.to_string()) {
+            return ApiError::bad_request(
+                codes::INSTALL_PACKAGE_PLATFORM_DUPLICATE,
+                format!("duplicate platform `{platform}`"),
             )
             .into_response();
         }
-    };
-
-    // 包内目录名读出的架构必须与录入的平台一致（读不出来就不拦：现场常手搓包）。
-    if !verified.arch.is_empty() && verified.arch != platform {
-        return ApiError::bad_request(
-            codes::INSTALL_PACKAGE_PLATFORM_MISMATCH,
-            format!(
-                "package looks like {} but was recorded as {platform}",
-                verified.arch
-            ),
-        )
-        .into_response();
     }
 
-    let cached_path = cached_package_path(&state.config, platform);
-    if let Err(err) = write_cache_to(&cached_path, &verified.bytes) {
-        return ApiError::internal(
-            codes::INSTALL_PACKAGE_ADDRESS_STORE_FAILED,
-            "failed to cache approver install package",
-            err,
+    let mut views = Vec::with_capacity(input.artifacts.len());
+    for artifact in &input.artifacts {
+        match record_approver_install_package(
+            &state,
+            &artifact.platform,
+            &artifact.package_url,
+            Some(artifact.package_sha256.as_str()),
+            artifact.origin.as_deref(),
+            input.requested_by.as_deref(),
         )
-        .into_response();
+        .await
+        {
+            Ok(view) => views.push(view),
+            Err(error) => return error.into_response(),
+        }
     }
-
-    let record = StoredApproverInstallPackage {
-        platform: platform.to_string(),
-        source,
-        // 摘要由网关对**自己缓存的字节**计算：与分发内容永远一致。
-        package_sha256: format!("sha256:{}", verified.sha256),
-        cached_path: cached_path.display().to_string(),
-        version: verified.version,
-        updated_by: input
-            .requested_by
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| DEFAULT_RECORDED_BY.to_string()),
-        updated_at: chrono::Utc::now().to_rfc3339(),
-    };
-    if let Err(err) = state.store.upsert_approver_install_package(&record).await {
-        return ApiError::internal(
-            codes::INSTALL_PACKAGE_ADDRESS_STORE_FAILED,
-            "failed to store approver install package",
-            err,
-        )
-        .into_response();
-    }
-
-    log::info!(
-        "approver install package for {platform} recorded: version={} sha256={}",
-        record.version,
-        record.package_sha256
-    );
-    axum::Json(ApproverPackageView::from_stored(&record)).into_response()
+    axum::Json(serde_json::json!({ "packages": views })).into_response()
 }
 
 /// `DELETE /api/v1/admin/approver/install-package/{platform}` —— 撤销某个平台的来源。

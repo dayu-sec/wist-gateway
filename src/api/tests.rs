@@ -24741,6 +24741,102 @@ async fn approver_package_recording_validates_its_input() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// 真 socket 端到端：中心「审批终端包下发」环回端点。
+///
+/// 与 agent 包同形：gwlinkd 把已取到的本机路径 + 中心地址（留痕）+ 摘要 POST 过来，
+/// 网关从本机取包、校验、缓存并写入审批终端包管理；`source` 记的是**中心地址**，
+/// 不是临时投放路径（与 admin 人工录入的区别）。
+#[tokio::test]
+async fn approver_package_push_works_over_a_real_loopback_socket() {
+    let env = TestEnv::new().await;
+    let (addr, server) = spawn_gateway_on_loopback(&env).await;
+
+    let pkg = tar_gz_with_entry(
+        "wist-approve-v0.59.2-alpha-aarch64-apple-darwin/wist-approve",
+        b"real-approver-bytes",
+    );
+    let source = write_source_package(&env, "approver-real.tar.gz", &pkg);
+    let digest = bytes_sha256_hex(&pkg);
+    let origin = "https://center.example/api/v1/releases/artifact/wist-approve/v0.59.2-alpha/wist-approve-v0.59.2-alpha-aarch64-apple-darwin.tar.gz";
+    let body = || {
+        serde_json::json!({
+            "artifacts": [{
+                "platform": "aarch64-apple-darwin",
+                "package_url": source,
+                "origin": origin,
+                "package_sha256": format!("sha256:{digest}"),
+            }],
+            "requested_by": "wist-gwlinkd",
+        })
+    };
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/gateway/approver-package"))
+        .json(&body())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = response.json().await.expect("json");
+    let packages = payload["packages"].as_array().expect("packages");
+    assert_eq!(packages.len(), 1);
+    assert_eq!(packages[0]["platform"], "aarch64-apple-darwin");
+    assert_eq!(packages[0]["source"], origin);
+    assert_eq!(packages[0]["updated_by"], "wist-gwlinkd");
+    assert_eq!(packages[0]["available"], true);
+
+    let record = env
+        .store
+        .get_approver_install_package("aarch64-apple-darwin")
+        .await
+        .expect("read record")
+        .expect("approver package recorded over a real loopback socket");
+    assert_eq!(record.source, origin);
+    assert_eq!(record.package_sha256, format!("sha256:{digest}"));
+    assert_eq!(record.updated_by, "wist-gwlinkd");
+    let cached = std::fs::read(&record.cached_path).expect("cached approver package");
+    assert_eq!(
+        bytes_sha256_hex(&cached),
+        digest,
+        "the bytes fetched into the gateway's cache hash to the pushed digest"
+    );
+
+    server.abort();
+}
+
+/// 环回护栏：取不到 peer / 非本机地址一律 403（fail-closed）。
+#[tokio::test]
+async fn approver_package_push_is_loopback_only() {
+    let env = TestEnv::new().await;
+    for peer in [None, Some("203.0.113.9:1234".parse().expect("addr"))] {
+        let response = post_loopback_to_router(
+            &env.config,
+            &env.store_handle,
+            "/api/v1/gateway/approver-package",
+            peer,
+            &serde_json::json!({
+                "artifacts": [{
+                    "platform": "aarch64-apple-darwin",
+                    "package_url": "/tmp/nope.tar.gz",
+                    "package_sha256": format!("sha256:{}", "0".repeat(64)),
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "peer={peer:?}");
+        let body: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(body["error"]["code"], "approver_package_loopback_only");
+    }
+    assert!(
+        env.store
+            .list_approver_install_packages()
+            .await
+            .unwrap()
+            .is_empty(),
+        "a rejected push must not write an approver package"
+    );
+}
+
 /// 三个端点（脚本 / 摘要 / 二进制）要互相自洽，且都**不需要**鉴权。
 #[tokio::test]
 async fn approver_install_script_and_digests_are_consistent() {

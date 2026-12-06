@@ -43,6 +43,7 @@ codes! {
     APPROVAL_STORE_FAILED => "approval_store_failed",
     APPROVER_KEY_INVALID => "approver_key_invalid",
     APPROVER_PACKAGE_UNAVAILABLE => "approver_package_unavailable",
+    APPROVER_PACKAGE_LOOPBACK_ONLY => "approver_package_loopback_only",
     APPROVER_KEY_NOT_FOUND => "approver_key_not_found",
     APPROVER_KEY_REVOKED => "approver_key_revoked",
     APPROVER_KEY_STORE_FAILED => "approver_key_store_failed",

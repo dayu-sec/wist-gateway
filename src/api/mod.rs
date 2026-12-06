@@ -300,7 +300,8 @@ impl ApiState {
 
     /// 环回面准入：对端是不是**本机**。
     ///
-    /// 这几个面（`self-state` / `link-request` / `linkd-status` / `agent-package`）**无鉴权**，
+    /// 这几个面（`self-state` / `link-request` / `linkd-status` / `agent-package` /
+    /// `knowledge-package` / `approver-package`）**无鉴权**，
     /// 只面向宿主侧常驻 gwlinkd，靠**网络来源**把关。判据不是单纯的 `is_loopback()` —— 容器里宿主的
     /// 连接看起来来自 docker 网络网关，详见 [`crate::infra::LocalPeers`]。取不到 peer（fail-closed）
     /// 也拒。
@@ -456,6 +457,11 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/gateway/knowledge-package",
             post(knowledge_package::receive_knowledge_package),
+        )
+        // NOTE(hand-added): 中心下发审批终端包（环回写入）。见 api/approver_package.rs 说明。
+        .route(
+            "/api/v1/gateway/approver-package",
+            post(approver_package::receive_approver_package),
         )
         .route(
             "/api/v1/agent/install/{platform}/install.sh",

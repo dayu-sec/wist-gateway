@@ -3,6 +3,16 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.70.0-alpha] - 2026-12-06
+
+### 新增（审批终端包下发）
+
+- 新增环回端点 `POST /api/v1/gateway/approver-package`（loopback-only）：
+  gwlinkd 把中心下发的 `wist-approve` 三平台包交付给网关的「审批终端安装包」管理。
+- 载荷与 Agent 包下发同形（`artifacts[]`：platform / package_url / origin / package_sha256），
+  内核与 admin 录入共用：校验平台与架构、按摘要取包、缓存、写入记录。
+- `source` 记**中心镜像地址**（origin/留痕），不记 gwlinkd 的临时投放路径。
+
 ## [0.69.0-alpha] - 2026-12-06
 
 **容器里的库 / 队列不再因「没有宿主发布端口」被判不可采；Kafka 不再显示「未开通」。**
