@@ -3,6 +3,29 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.69.0-alpha] - 2026-12-06
+
+**容器里的库 / 队列不再因「没有宿主发布端口」被判不可采；Kafka 不再显示「未开通」。**
+
+### 新增（可达性三态）
+
+- `GET /key-services` 的 `exposure` 新增 `container`：没有宿主侧端点、但能定位到容器
+  （实例带 `container_id`）。agentd 以 root 读 `/proc/<pid>/net` 拿容器 netns 地址直采，
+  **不需要**宿主发布端口。
+- `collectable` 同口径：`有采集面 && (有宿主端点 ‖ 有容器身份)`。
+- 采集面（`DatabaseMetrics` / `MessageQueueMetrics`）的开启判定同步放宽：容器实例不再被跳过。
+  此前未发布端口的 compose 数据库会被永久判成「仅容器内网 / 不可达」，即使 agentd 实际连得上。
+
+### 修复
+
+- 没有自动开通流程的类型（Kafka 等）现在报 `provisioning.state = not_required`：
+  `null` 的语义是「没有绑在实例上的单」，页面会据此说「未开通」——对 Kafka 是永远为真的假信息。
+- 实例的开通进度统一由 `provisioning_of` 给出，与 `collection_request::engine_for` 同源。
+
+### 文档
+
+- `key-service-collection.md`：5.2.1 / 6.5.1 更新为三态可达性与新的兜底文案。
+
 ## [0.68.0-alpha] - 2026-12-06
 
 ### 新增（采集开通闭环：重投 / 陈旧单 / 实例级进度）

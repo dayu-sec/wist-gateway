@@ -175,14 +175,16 @@ key = host_id + service_type + 稳定定位符
 
 ### 5.2.1 宿主可达性（`exposure`）
 
-管理面视图里的 `exposure` 由 `endpoints` **派生**，不单独存储：
+管理面视图里的 `exposure` 由 `endpoints` + `container_id` **派生**，不单独存储：
 
 | 值 | 含义 | 采集行为 |
 |---|---|---|
 | `published` | 有宿主侧监听（含回环发布），agentd 在本机能探到 | 按授权正常开面 |
-| `internal` | 只在容器内网，宿主没有任何端点 | 授权可以给，但**不驱动采集面**（永远采不到） |
+| `container` | 没有宿主端口，但能定位到容器（agentd 读 `/proc/<pid>/net` 拿容器 netns 地址） | 按授权正常开面 |
+| `internal` | 既无宿主端点也定位不到容器 | 授权可以给，但**不驱动采集面**（真采不到） |
 
-页面把 `internal` 标成「内部资源」，端点列写「容器内网」，不提供采集预期。
+页面把 `container` 标成「容器网络」、`internal` 标成「内部资源」，端点列写「容器内网」，
+不提供 `internal` 的采集预期。
 
 ### 5.3 生命周期（快增慢减）
 
@@ -296,14 +298,20 @@ agent 离线、网关重启、文件轮转都不计数，否则一次抖动会�
 与「永远采不到」相矛盾。所以页面不展示 `intent`，改用派生的 `collectable`：
 
 ```
-collectable = family_for_service_type(type).is_some() && !endpoints.is_empty()
+collectable = family_for_service_type(type).is_some()
+           && (!endpoints.is_empty() || container_id.is_some())
+exposure    = published（有宿主端点）/ container（无宿主端口，有容器身份）/ internal（都没有）
 ```
 
-| 情况 | `collectable` | 例子 |
-|---|---|---|
-| 有探针 + 宿主可达 | `true` | 发布端口的 PG / MySQL / Doris / Kafka |
-| 有探针但宿主碰不到 | `false` | 只在容器内网的 PG |
-| 无探针 | `false` | nginx / redis（采集面还是 draft） |
+容器不需要宿主发布端口：agentd 以 root 读 `/proc/<pid>/net`，拿容器 netns 自身的地址
+（docker bridge / pod IP）直采。所以「只在 docker 内网」的库 / 队列同样能采。
+
+| 情况 | `exposure` | `collectable` | 例子 |
+|---|---|---|---|
+| 有探针 + 有宿主端点 | `published` | `true` | 发布端口的 PG / MySQL / Doris / Kafka |
+| 有探针 + 只在容器内网 | `container` | `true` | 未发布端口的 compose PG / Kafka |
+| 有探针 + 既无端点也无容器 | `internal` | `false` | 真采不到（历史数据 / 异常快照） |
+| 无探针 | 以上任一 | `false` | nginx / redis（采集面还是 draft） |
 
 页面把「实际采集」与「可采集」合并成一列「采集」：
 
@@ -312,7 +320,7 @@ collectable = family_for_service_type(type).is_some() && !endpoints.is_empty()
 | `采集中` / `采集失败` / `已暂停` | 采集器实际状态 |
 | `未采 · 待下发` | 可采但还没开面 |
 | `未采 · 无采集面` | 该类型暂无探针（draft） |
-| `未采 · 宿主不可达` | 内部资源 / 无宿主端点 |
+| `未采 · 采不到（无宿主端口，也不是容器）` | 真采不到 |
 
 探针清单仍然只在 `family_for_service_type` 一处维护，前端不复制。
 

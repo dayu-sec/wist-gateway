@@ -14,6 +14,10 @@
 //! `DatabaseMetrics`（PG / MySQL / Doris）与 `MessageQueueMetrics`（Kafka）在知识库里
 //! 是 `active` 单元，派下去 agentd 就会自探并出数。
 //!
+//! **容器不需要宿主发布端口**：agentd 读 `/proc/<pid>/net` 就能拿到容器 netns 的地址，
+//! 所以「只在 docker 内网」的库 / 队列同样能采（判定见 [`probeable`]）。
+//!
+//!
 //! redis / mongodb / rabbitmq / nats / pulsar / clickhouse / oracle 等**暂时没有探针**，
 //! 保持 `granted + off`（设计稿 §7）；Web / 代理的日志面 `NetworkService` 目前还是
 //! `draft`，等它转 `active` 时在 [`family_for_service_type`] 里加一行即可。
@@ -21,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use wist_contracts::key_service::service_type;
+use wist_contracts::key_service::{KeyService, service_type};
 
 use super::lifecycle::{CollectionIntent, InstanceRecord};
 
@@ -29,6 +33,23 @@ use super::lifecycle::{CollectionIntent, InstanceRecord};
 pub const FAMILY_DATABASE_METRICS: &str = "DatabaseMetrics";
 /// 消息队列指标面（当前只有 Kafka）。
 pub const FAMILY_MESSAGE_QUEUE_METRICS: &str = "MessageQueueMetrics";
+
+/// agentd 能不能采到这个实例。
+///
+/// 两条通路，满足一条即可：
+///
+/// - **宿主侧端点**（`endpoints` 非空）：agentd 直接连（含 compose 发布的回环端口）；
+/// - **容器**（`container_id` 非空）：agentd 以 root 读 `/proc/<pid>/net`，拿容器 netns
+///   自己的地址（docker bridge / pod IP）去连 —— **不需要**宿主发布端口。
+///
+/// 两者都没有才是真的采不到：授权可以给，但不开采集面，否则一台只跑内部库的机器会领到
+/// 一份永远出不了数的工作。
+///
+/// 与 `api::key_services` 的 `exposure` / `collectable` 是同一判定：页面说「可达」的实例，
+/// 这里就必须愿意开面（不一致时现场表现是「页面说能采，但采集面永远没开」）。
+pub fn probeable(service: &KeyService) -> bool {
+    !service.endpoints.is_empty() || service.container_id.is_some()
+}
 
 /// 归一化服务类型 → 采集面。`None` = 目前没有可用采集器（授权可以给，但不开面）。
 pub fn family_for_service_type(service_type: &str) -> Option<&'static str> {
@@ -86,9 +107,9 @@ pub type AppliedFamilies = BTreeMap<(String, String), CollectionAction>;
 pub fn desired_families(records: &BTreeMap<String, InstanceRecord>) -> AppliedFamilies {
     let mut desired: AppliedFamilies = BTreeMap::new();
     for record in records.values() {
-        // 内部资源（只在容器内网、没有宿主侧端点）：agentd 自探连不到，授权可以给，
-        // 但不该驱动采集面 —— 否则一台只跑内部库的机器会领到一份永远出不了数的工作。
-        if record.service.endpoints.is_empty() {
+        // 采不到的实例（既没有宿主侧端点，也不是容器）：授权可以给，但不该驱动采集面。
+        // 容器是例外：没有发布端口也能由 agentd 进容器网络直采。
+        if !probeable(&record.service) {
             continue;
         }
         let Some(family) = family_for_service_type(&record.service.service_type) else {
@@ -251,8 +272,32 @@ mod tests {
         let desired = desired_families(&records(vec![internal]));
         assert!(
             desired.is_empty(),
-            "内部资源宿主碰不到，不该开采集面：{desired:?}"
+            "既没宿主端口也不是容器，采不到，不该开采集面：{desired:?}"
         );
+    }
+
+    /// 容器没有发布端口（只在 docker 网络里）也能采：agentd 读 `/proc/<pid>/net`
+    /// 拿到容器 IP。这道闸如果仍按 `endpoints` 判，现场就是「库在跑、授权了、永远未采」。
+    #[test]
+    fn a_container_without_a_host_port_still_opens_the_family() {
+        let mut container = record("h1", "postgres", CollectionIntent::On, Grant::Granted);
+        container.service.key = "h1::postgres::container-wist-pg".to_string();
+        container.service.endpoints.clear();
+        container.service.container_id = Some("3adbdb2a6413".to_string());
+        let desired = desired_families(&records(vec![container]));
+        assert_eq!(
+            desired[&("h1".to_string(), FAMILY_DATABASE_METRICS.to_string())],
+            CollectionAction::Ensure
+        );
+    }
+
+    #[test]
+    fn container_identity_is_what_makes_an_instance_probeable() {
+        let mut service = record("h1", "kafka", CollectionIntent::On, Grant::Granted).service;
+        service.endpoints.clear();
+        assert!(!probeable(&service), "无端点无容器：采不到");
+        service.container_id = Some("abc".to_string());
+        assert!(probeable(&service), "有容器身份：agentd 能进容器网络");
     }
 
     #[test]

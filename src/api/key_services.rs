@@ -32,7 +32,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use wist_contracts::action_plan::ActionPlan;
-use wist_contracts::key_service::{KeyServiceEndpoint, KeyServiceIdentity};
+use wist_contracts::key_service::{KeyService, KeyServiceEndpoint, KeyServiceIdentity};
 use wist_contracts::local_work::AgentLocalWork;
 
 use crate::api::ApiState;
@@ -40,7 +40,7 @@ use crate::api::admin_auth::require_admin_bearer;
 use crate::api::codes;
 use crate::api::error::ApiError;
 use crate::api::rate_limit;
-use crate::app::key_service::collection::family_for_service_type;
+use crate::app::key_service::collection::{family_for_service_type, probeable};
 use crate::app::key_service::collection_request;
 use crate::app::key_service::lifecycle::{CollectionIntent, Grant, InstanceRecord};
 use crate::app::key_service::manual::{GrantAction, ManualGrants};
@@ -81,12 +81,28 @@ pub struct ObservedCollection<'a> {
 /// 这一层只依据**审批单事实**判定，不去解析 agentd 的错误文本。
 #[derive(Debug, Clone, Serialize)]
 pub struct ProvisioningStatus {
-    /// `pending` | `approved` | `issued` | `rejected` | `expired` | `unknown`。
+    /// `pending` | `approved` | `issued` | `rejected` | `expired` | `unknown` | `not_required`。
     pub state: &'static str,
-    /// 这张（最靠前的）单的 id（页面可直接用它跳到审批详情）。
+    /// 这张（最靠前的）单的 id。`state = not_required` 时为空（不序列化）。
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub approval_id: String,
-    /// 单的到期时刻（提醒「别拖到过期」）。
+    /// 单的到期时刻。`state = not_required` 时为空（不序列化）。
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub expires_at: String,
+}
+
+impl ProvisioningStatus {
+    /// 该类型**不需要**自动开通（无凭据投放流程，如 Kafka）。
+    ///
+    /// 显式给一个状态而不是 `null`：`null` 的语义是「没有绑在实例上的单」，
+    /// 页面会据此说「未开通」—— 对 Kafka 是永远为真的假信息。
+    fn not_required() -> Self {
+        Self {
+            state: "not_required",
+            approval_id: String::new(),
+            expires_at: String::new(),
+        }
+    }
 }
 
 /// 一个实例的管理面视图（服务信息平铺 + 状态机字段）。
@@ -98,11 +114,14 @@ pub struct KeyServiceView<'a> {
     pub version: Option<&'a str>,
     pub identity: &'a KeyServiceIdentity,
     pub endpoints: &'a [KeyServiceEndpoint],
-    /// `published`（有宿主侧端点，agentd 能自探）/ `internal`（只在容器内网，宿主碰不到）。
+    /// `published`（有宿主侧端点）/ `container`（没有宿主端口，但有容器身份：agentd 进
+    /// 容器网络直采）/ `internal`（两者都没有，采不到）。
     ///
-    /// 由 `endpoints` **派生**，不单独存储：两者是同一件事的两种表达，存两份迟早不一致。
+    /// 由 `endpoints` + `container_id` **派生**，不单独存储：它们是同一件事的两种表达，
+    /// 存两份迟早不一致。
     pub exposure: &'static str,
-    /// 现在是否真的能采：**有采集面**（该类型有探针）且**宿主可达**（有端点）。
+    /// 现在是否真的能采：**有采集面**（该类型有探针）且 **agentd 能到达它**
+    /// （有宿主端点，或能定位到容器）。
     ///
     /// 页面用它回答「授权之后能不能真采到」，不用把「有没有探针」的知识复制到前端 ——
     /// 探针清单只在 [`family_for_service_type`] 一处维护。
@@ -125,10 +144,24 @@ pub struct KeyServiceView<'a> {
 
 /// 服务实例的宿主可达性。
 pub mod exposure {
-    /// 有宿主侧监听（含回环发布）：agentd 在本机能探到。
+    /// 有宿主侧监听（含回环发布）：agentd 在本机能直接探到。
     pub const PUBLISHED: &str = "published";
-    /// 没有任何宿主侧端点（只在容器内网）：授权仍可给，但采不到。
+    /// 没有宿主侧端点，但能定位到容器：agentd 读 `/proc/<pid>/net` 拿容器 netns 地址，
+    /// **不需要**宿主发布端口。
+    pub const CONTAINER: &str = "container";
+    /// 既没有宿主端点也不是容器：授权仍可给，但采不到。
     pub const INTERNAL: &str = "internal";
+}
+
+/// 实例的可达性：有宿主端点 > 能定位到容器 > 采不到。
+fn exposure_of(service: &KeyService) -> &'static str {
+    if !service.endpoints.is_empty() {
+        exposure::PUBLISHED
+    } else if service.container_id.is_some() {
+        exposure::CONTAINER
+    } else {
+        exposure::INTERNAL
+    }
 }
 
 /// 服务实例的宿主可达性。
@@ -145,13 +178,9 @@ impl<'a> KeyServiceView<'a> {
             version: record.service.version.as_deref(),
             identity: &record.service.identity,
             endpoints: &record.service.endpoints,
-            exposure: if record.service.endpoints.is_empty() {
-                exposure::INTERNAL
-            } else {
-                exposure::PUBLISHED
-            },
+            exposure: exposure_of(&record.service),
             collectable: family_for_service_type(&record.service.service_type).is_some()
-                && !record.service.endpoints.is_empty(),
+                && probeable(&record.service),
             container_id: record.service.container_id.as_deref(),
             evidence: &record.service.evidence,
             last_seen: &record.service.last_seen,
@@ -370,9 +399,14 @@ pub async fn list_key_services(
             )
         },
         |record| {
-            approvals
+            // 按主机取一次审批单（同一台机上的实例共用）。主机不在表里只会出现在
+            // 存储读失败的上游分支（那里已经 500）；这里当作「没有单」处理，
+            // 而 `provisioning_of` 仍会给无开通流程的类型（Kafka 等）一个 `not_required`。
+            let host_approvals = approvals
                 .get(&record.service.host_id)
-                .and_then(|approvals| provisioning_status(approvals, &record.service.key))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            provisioning_of(record, host_approvals)
         },
     );
     Json(list).into_response()
@@ -797,6 +831,18 @@ fn is_current_reservation(plan: &ActionPlan, expected_credential_key: &str) -> b
     }
 }
 
+/// 这个实例的开通进度。没有自动开通流程的类型（Kafka 等）返回 `not_required`：
+/// 「没有单」不能被页面读成「未开通」。
+fn provisioning_of(
+    record: &InstanceRecord,
+    approvals: &[StoredActionApproval],
+) -> Option<ProvisioningStatus> {
+    if collection_request::engine_for(&record.service.service_type).is_none() {
+        return Some(ProvisioningStatus::not_required());
+    }
+    provisioning_status(approvals, &record.service.key)
+}
+
 /// 这个实例的开通走到哪一步。只看**绑在它身上**的单（`selectors.key_service`）。
 ///
 /// 用优先级而不是「取最新一张」：轮换期可能同时存在「上一张已签发」与「新一张待审批」，
@@ -976,6 +1022,41 @@ mod tests {
         assert!(observed.error.is_none());
     }
 
+    /// Kafka 与数据库共用一套 `target_ref` 口径：agentd 发 `kafka:127.0.0.1:<port>`，
+    /// 网关按端点回环 ref join。此前 Kafka 发 `kafka:<cluster>:<broker>`，两边永不相等。
+    #[test]
+    fn a_kafka_instance_joins_the_loopback_collection_target() {
+        let mut record = record(None, "0.0.0.0", 9092);
+        record.service.service_type = "kafka".to_string();
+        record.service.key = "host-a::kafka::9092".to_string();
+        let agent = agent_with(vec![target("kafka:127.0.0.1:9092", "succeeded", None)]);
+
+        let observed = observed_collection_of(&record, Some(&agent)).expect("Kafka 也要能 join");
+        assert_eq!(observed.status, "succeeded");
+    }
+
+    /// 容器没有发布端口（只在 docker 网络里）也「可达」：agentd 读 `/proc/<pid>/net`
+    /// 拿容器 IP 直采。页面必须与 `collection::probeable` 同口径，
+    /// 否则会出现「页面说能采、采集面却不开」。
+    #[test]
+    fn a_container_without_a_host_port_is_reachable_through_the_container_network() {
+        let mut container = record(Some("field-pg"), "0.0.0.0", 5432);
+        container.service.endpoints.clear();
+        container.service.key = "host-a::postgres::container-field-pg".to_string();
+
+        let view = KeyServiceView::of(&container, None, None);
+        assert_eq!(view.exposure, exposure::CONTAINER);
+        assert!(view.collectable, "容器网络可达 → 授权后应能开面");
+
+        // 既没宿主端点也不是容器：仍然不可采。
+        let mut bare = container.clone();
+        bare.service.container_id = None;
+        bare.service.key = "host-a::postgres::5432".to_string();
+        let view = KeyServiceView::of(&bare, None, None);
+        assert_eq!(view.exposure, exposure::INTERNAL);
+        assert!(!view.collectable);
+    }
+
     /// 别把**别的实例**的结果贴到这个实例上：按 `target_ref` 精确 join，不做模糊匹配。
     #[test]
     fn a_target_for_another_instance_is_not_borrowed() {
@@ -1134,6 +1215,21 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_service_type_without_provisioning_says_so_instead_of_nothing() {
+        // Kafka 没有凭据投放流程：没有单是**永远正常**的，不能交给页面去读成「未开通」。
+        let mut kafka = record(None, "0.0.0.0", 9092);
+        kafka.service.service_type = "kafka".to_string();
+        kafka.service.key = "host-a::kafka::9092".to_string();
+        let status = provisioning_of(&kafka, &[]).expect("没有开通流程也要给状态");
+        assert_eq!(status.state, "not_required");
+        assert!(status.approval_id.is_empty() && status.expires_at.is_empty());
+
+        // 数据库仍按审批单事实：没有单才是「未开通」的依据。
+        let postgres = record(None, "127.0.0.1", 5432);
+        assert!(provisioning_of(&postgres, &[]).is_none());
     }
 
     #[test]
