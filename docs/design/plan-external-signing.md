@@ -243,10 +243,10 @@ wist-approve key generate  --out ~/.wist/approver.key     # 生成密钥对（sp
 wist-approve key show      --key ~/.wist/approver.key     # 打印 key_id + 指纹（与页面核对）
 wist-approve list          [--gateway …]                  # 待批 / 已批 / 已签发
 wist-approve show          <approval_id>                  # 从待签字节渲染摘要 + 摘要指纹
-wist-approve approve       <approval_id>                  # 记录投票（服务端事实）
-wist-approve approve --sign <approval_id> --key …        # 一步：投票 + 签名 + 提交
+wist-approve approve       <approval_id>                  # 批准并签发（默认一步：投票 + 签名 + 提交）
+wist-approve approve --no-sign <approval_id>             # 只投票（批量 / air-gap）
 wist-approve reject        <approval_id> [--comment …]    # 驳回（也是一票）
-wist-approve sign          <approval_id> --key …          # 仅签名（不投票，用于已批单）
+wist-approve sign          <approval_id> [--key …]        # 补签发（已批准但没签成的单）
 wist-approve submit        <approval_id> --attestation apv_….json   # air-gap：人工带回签名
 wist-approve status        <approval_id>                  # 下发 / 执行结果
 ```
@@ -258,7 +258,7 @@ wist-approve status        <approval_id>                  # 下发 / 执行结�
 
 ```
  ↑↓/jk 选择   tab/←→ 切换过滤（待审批/已批准/全部）
- a 批准   s 签发   A 批准+签发   x 驳回   r 刷新   ? 帮助   q 退出
+ a 批准并签发   s 补签发   x 驳回   r 刷新   ? 帮助   q 退出
 ```
 
 界面的三条硬约束（与 §7.1 同一套）：
@@ -303,12 +303,12 @@ wist-approve status        <approval_id>                  # 下发 / 执行结�
 签名     gw-plan-k1（指纹 a1b2c3d4e5f60718）
 ```
 
-### 7.3 交互形态：`approve --sign` 一步完成
+### 7.3 交互形态：**批准就是批准并签发**（一次动作）
 
-单审批人（§8）前提下，审批和签名在 CLI 里合到**一次操作** —— 合的是交互，不是信任边界：
+单审批人（§8）前提下，审批和签发在 CLI 里就是**一次动作** —— 合的是交互，不是信任边界：
 
 ```
-wist-approve approve --sign <id>
+wist-approve approve <id>
   ① POST vote            → status = approved（事实落库）
   ② GET signing-payload  → 含 approvers + plan_digest
   ③ 本地重算摘要 + 打印 + 终端确认
@@ -324,17 +324,17 @@ wist-approve approve --sign <id>
 
 | 场景 | 走哪条 |
 |---|---|
-| 签名机就在手边 | `approve --sign`（默认） |
-| 签名机在别的机房 / air-gap | `approve` → 过后 `sign` + `submit` |
-| 批量处理多条 | 全部 `approve`，最后集中 `sign` |
-| 只想看不想签 | `approve`（停在「已批准（待签）」） |
+| 签名机就在手边 | `approve`（默认：批准并签发） |
+| 签名机在别的机房 / air-gap | `approve --no-sign` → 过后 `sign` + `submit` |
+| 批量处理多条 | 全部 `approve --no-sign`，最后集中 `sign` |
+| 只想投票、暂不签发 | `approve --no-sign`（停在「已批准（待签）」） |
 
 状态机（页面与 CLI 看到的是同一个）：
 
 ```
 pending ──approve/reject──▶ approved ──（待签）──▶ issued ──▶ dispatched ──▶ 结果
                               │
-                              └── 只 approve 时停在这里，直到 sign+submit
+                              └── 只 --no-sign 时停在这里，直到 sign+submit
 ```
 
 页面侧注意：**不要给批准按钮**。它只能展示状态；否则同一件事有两个入口，两边的校验一定会漂。
