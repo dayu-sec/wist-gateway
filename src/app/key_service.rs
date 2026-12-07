@@ -383,13 +383,15 @@ impl DsnapSubscriber {
                     log::error!("key-service registry save failed (kept in memory): {err}");
                 }
             }
-            if reconcile.new_instances > 0 || reconcile.revoked > 0 {
+            if reconcile.new_instances > 0 || reconcile.revoked > 0 || reconcile.superseded > 0 {
                 log::info!(
-                    "key-service registry: new={} grant_changed={} stage_changed={} revoked={}",
+                    "event=KeyServiceRegistryReconciled new={} grant_changed={} stage_changed={} revoked={} pruned={} superseded={}",
                     reconcile.new_instances,
                     reconcile.grant_changed,
                     reconcile.stage_changed,
-                    reconcile.revoked
+                    reconcile.revoked,
+                    reconcile.pruned,
+                    reconcile.superseded
                 );
             }
             // 采集面只在快照更新后规划（≈5 分钟一轮）：意愿只会在那一轮变；

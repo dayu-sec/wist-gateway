@@ -105,6 +105,21 @@ impl ProvisioningStatus {
     }
 }
 
+/// 这个实例「迁移前的凭据身份」：历史上用**另一套 key 口径**签发过开通计划。
+///
+/// 今天只有一种情形：容器从 `container-<容器 ID>` 改成了 `container-<容器名>`
+/// （contracts 0.17.4 / agentd 0.58）。旧单冻结的目录采集器已经不再读，而库里那个
+/// `wist-probe` 账号仍在 —— 不认这段历史就会把重投判成「首次开通」并撞上「账号已存在」。
+///
+/// 暴露给页面的用途：把「申请采集」叫成「重新申请授权」，并说明会轮换旧账号。
+#[derive(Debug, Clone, Serialize)]
+pub struct CredentialMigration {
+    /// 旧单下发过的凭据 key（当时 agentd 写盘的目录名）。
+    pub from_credential_key: String,
+    /// 那张旧单的单号（要追溯历史时用）。
+    pub approval_id: String,
+}
+
 /// 一个实例的管理面视图（服务信息平铺 + 状态机字段）。
 #[derive(Debug, Serialize)]
 pub struct KeyServiceView<'a> {
@@ -136,6 +151,8 @@ pub struct KeyServiceView<'a> {
     pub observed_collection: Option<ObservedCollection<'a>>,
     /// 这个实例的开通审批走到哪一步；`null` = 没有绑在它身上的单。
     pub provisioning: Option<ProvisioningStatus>,
+    /// 这个实例的凭据目录换过口径时的迁移描述；`null` = 没有可继承的历史。
+    pub migration: Option<CredentialMigration>,
     pub intent: &'static str,
     pub missed_rounds: u32,
     pub first_seen_at: &'a str,
@@ -170,6 +187,7 @@ impl<'a> KeyServiceView<'a> {
         record: &'a InstanceRecord,
         observed: Option<ObservedCollection<'a>>,
         provisioning: Option<ProvisioningStatus>,
+        migration: Option<CredentialMigration>,
     ) -> Self {
         Self {
             key: &record.service.key,
@@ -189,6 +207,7 @@ impl<'a> KeyServiceView<'a> {
             collection: record.collection.as_str(),
             observed_collection: observed,
             provisioning,
+            migration,
             intent: record.intent.as_str(),
             missed_rounds: record.missed_rounds,
             first_seen_at: &record.first_seen_at,
@@ -220,6 +239,7 @@ impl<'a> KeyServiceList<'a> {
         records: impl Iterator<Item = &'a InstanceRecord>,
         observed: impl Fn(&InstanceRecord) -> Option<ObservedCollection<'a>>,
         provisioning: impl Fn(&InstanceRecord) -> Option<ProvisioningStatus>,
+        migration: impl Fn(&InstanceRecord) -> Option<CredentialMigration>,
     ) -> Self {
         let mut counts = KeyServiceCounts::default();
         let services: Vec<KeyServiceView<'a>> = records
@@ -230,7 +250,12 @@ impl<'a> KeyServiceList<'a> {
                     Grant::Denied => counts.denied += 1,
                     Grant::None => counts.pending += 1,
                 }
-                KeyServiceView::of(record, observed(record), provisioning(record))
+                KeyServiceView::of(
+                    record,
+                    observed(record),
+                    provisioning(record),
+                    migration(record),
+                )
             })
             .collect();
         Self {
@@ -408,6 +433,13 @@ pub async fn list_key_services(
                 .unwrap_or(&[]);
             provisioning_of(record, host_approvals)
         },
+        |record| {
+            let host_approvals = approvals
+                .get(&record.service.host_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            migration_of(record, host_approvals)
+        },
     );
     Json(list).into_response()
 }
@@ -425,13 +457,13 @@ pub async fn list_key_service_candidates(
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    let snapshot = match state.key_services.read() {
-        Ok(snapshot) => snapshot,
-        Err(err) => return internal_lock_error(err.to_string()),
-    };
-    let list = KeyServiceList::build(
-        &snapshot.generated_at,
-        snapshot
+    // 快照只在锁内取一份**副本**：下面要逐主机 awaited 读审批单，不能把读锁跨 await 拿着。
+    let (generated_at, records) = {
+        let snapshot = match state.key_services.read() {
+            Ok(snapshot) => snapshot,
+            Err(err) => return internal_lock_error(err.to_string()),
+        };
+        let records: Vec<InstanceRecord> = snapshot
             .registry
             .records()
             .values()
@@ -439,10 +471,45 @@ pub async fn list_key_service_candidates(
             .filter(|record| {
                 record.stage != crate::app::key_service::lifecycle::LifecycleStage::Revoked
             })
-            .filter(|record| matches_filter(record, &filter)),
+            .filter(|record| matches_filter(record, &filter))
+            .cloned()
+            .collect();
+        (snapshot.generated_at.clone(), records)
+    };
+    // 候选还没被授权，不会有采集结果（不必读 local_work）；但「迁移过来的候选」要看审批历史。
+    let mut approvals: BTreeMap<String, Vec<StoredActionApproval>> = BTreeMap::new();
+    for record in &records {
+        let host_id = record.service.host_id.clone();
+        if approvals.contains_key(&host_id) {
+            continue;
+        }
+        let host_approvals = match state.store.list_action_approvals(Some(&host_id)).await {
+            Ok(approvals) => approvals,
+            Err(err) => {
+                return ApiError::internal(
+                    codes::APPROVAL_LOAD_FAILED,
+                    "failed to load action approvals",
+                    err,
+                )
+                .into_response();
+            }
+        };
+        approvals.insert(host_id, host_approvals);
+    }
+    let list = KeyServiceList::build(
+        &generated_at,
+        records.iter(),
         // 候选还没被授权：它不可能有采集结果，也没必要去读它的审批单。
         |_| None,
         |_| None,
+        // 但候选正需要这条：迁移过来的实例要在候选里就能看出「这是重新申请授权」。
+        |record| {
+            let host_approvals = approvals
+                .get(&record.service.host_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            migration_of(record, host_approvals)
+        },
     );
     Json(list).into_response()
 }
@@ -691,7 +758,25 @@ pub async fn create_collection_request(
     // 这个实例以前签发过开通计划吗？有则说明 `wist-probe` 很可能是本链路建的，允许轮换
     // 密码；首次开通保持 false —— 库里若已有一个同名的（人类/其它工具的）账号，宁可让
     // apply 拒掉，也不静默接管它。
-    let rotate_existing = has_issued_provisioning(&state, &record.service.host_id, &key).await;
+    let host_approvals = state
+        .store
+        .list_action_approvals(Some(&record.service.host_id))
+        .await
+        // 读不到审批历史就退回最严的一侧（当作首次开通），不静默放开轮换。
+        .unwrap_or_default();
+    // 同一实例换了凭据目录口径（容器 ID → 容器名）时，历史那张**已签发**的单说明
+    // `wist-probe` 是本链路建的，且当时的目录已经没人读了。不认这段历史，重投会被判成
+    // 「首次开通」→ `rotate_existing = false` → apply 撞「账号已存在」，用户点一次、签一次
+    // 还是不通。所以这里把迁移也当成「可轮换」的依据。
+    let migration = migration_of(&record, &host_approvals);
+    let rotate_existing = has_issued_provisioning(&host_approvals, &key) || migration.is_some();
+    if let Some(migration) = &migration {
+        log::info!(
+            "event=CollectionReauthorizeMigrated key={key} service_key={service_key} from_credential_key={} previous_approval={} rotate_existing=true detail=\"凭据目录口径升级（容器 ID → 容器名）：本次重投会轮换旧的 wist-probe 账号\"",
+            migration.from_credential_key,
+            migration.approval_id
+        );
+    }
     let Some(plan) = collection_request::build_plan(
         &record,
         target,
@@ -741,20 +826,13 @@ pub async fn create_collection_request(
 /// 该实例以前有没有**签发过**开通计划（= `wist-probe` 很可能是本链路建的）。
 ///
 /// 只看 `issued_plan_json`：未签发的申请不算（计划可能被驳回或过期）。
-async fn has_issued_provisioning(state: &ApiState, agent_id: &str, key: &str) -> bool {
+fn has_issued_provisioning(approvals: &[StoredActionApproval], key: &str) -> bool {
     use crate::app::key_service::collection_request::SELECTOR_KEY_SERVICE;
-
-    let Ok(approvals) = state.store.list_action_approvals(Some(agent_id)).await else {
-        // 读不到就当没有：退回最严的一侧（要求 apply 侧确认账号不是既有的）。
-        return false;
-    };
     approvals.iter().any(|approval| {
         approval
             .issued_plan_json
             .as_deref()
-            .and_then(|issued| {
-                serde_json::from_str::<wist_contracts::action_plan::ActionPlan>(issued).ok()
-            })
+            .and_then(|issued| serde_json::from_str::<ActionPlan>(issued).ok())
             .is_some_and(|plan| {
                 plan.target
                     .selectors
@@ -763,6 +841,47 @@ async fn has_issued_provisioning(state: &ApiState, agent_id: &str, key: &str) ->
                     == Some(key)
             })
     })
+}
+
+/// 迁移检测：这个实例的历史审批单用的是**另一套**凭据 key。
+///
+/// 三个条件全部满足才算（宁可漏判，也不能把一个人类建的账号误判成「可以接管」）：
+/// 1. 当前口径推出来的 key 与历史 key 不同；
+/// 2. 历史 key 正好是这套实例的旧形状（`container-<容器 ID>`）；
+/// 3. 那张单**已签发**（`issued_plan_json`）—— 只有签发过才会在库里建账号、在机器上写目录。
+fn migration_of(
+    record: &InstanceRecord,
+    approvals: &[StoredActionApproval],
+) -> Option<CredentialMigration> {
+    let current = collection_request::service_key_for(record)?;
+    let legacy = collection_request::legacy_credential_keys(record);
+    if legacy.is_empty() {
+        return None;
+    }
+    let mut hit: Option<CredentialMigration> = None;
+    for approval in approvals {
+        let Some(plan) = approval
+            .issued_plan_json
+            .as_deref()
+            .and_then(|issued| serde_json::from_str::<ActionPlan>(issued).ok())
+        else {
+            continue;
+        };
+        let Some(issued_key) = collection_request::credential_key_of_plan(&plan) else {
+            continue;
+        };
+        // 已经按**新口径**投过就不算迁移了 —— 否则重投完页面会永远写着「重新申请授权」。
+        if issued_key == current {
+            return None;
+        }
+        if hit.is_none() && legacy.iter().any(|key| key == issued_key) {
+            hit = Some(CredentialMigration {
+                from_credential_key: issued_key.to_string(),
+                approval_id: approval.approval_id.clone(),
+            });
+        }
+    }
+    hit
 }
 
 /// 同一实例是否已有一张**有效的**未签发审批单（`pending` / 已批未签发）。
@@ -989,6 +1108,98 @@ mod tests {
         }
     }
 
+    /// 迁移前的实例记录：容器 ID 当凭据身份，证据里没有 `container=`（那时还没有）。
+    fn pre_migration_record() -> InstanceRecord {
+        let mut record = record(Some("test-postgres-1"), "127.0.0.1", 35432);
+        record.service.key = "host-a::postgres::deadbeef".to_string();
+        record.service.evidence.clear();
+        record
+    }
+
+    fn plan_for(record: &InstanceRecord) -> ActionPlan {
+        collection_request::build_plan(
+            record,
+            collection_request::target_for("host-a", None, "node-a", None, "linux", "x86_64"),
+            "tenant-a",
+            "env-a",
+            "admin:test",
+            None,
+            false,
+            chrono::Utc::now(),
+            600,
+        )
+        .expect("plan")
+    }
+
+    fn issued(approval_id: &str, plan: &ActionPlan) -> StoredActionApproval {
+        let json = serde_json::to_string(plan).expect("plan json");
+        StoredActionApproval {
+            approval_id: approval_id.to_string(),
+            agent_id: "host-a".to_string(),
+            plan_digest: String::new(),
+            risk_level: "R2".to_string(),
+            requested_by: "admin:test".to_string(),
+            reason: None,
+            requested_at: "2026-12-06T00:00:00Z".to_string(),
+            plan_json: json.clone(),
+            required_approvers: 1,
+            status: "issued".to_string(),
+            approved_at: Some("2026-12-06T00:00:00Z".to_string()),
+            expires_at: "2026-12-07T00:00:00Z".to_string(),
+            issued_plan_json: Some(json),
+        }
+    }
+
+    /// 升级后重投要认历史：旧单冻结的是 `container-<容器 ID>`，现在采集器读 `container-<容器名>`。
+    #[test]
+    fn a_legacy_container_id_plan_is_detected_as_a_migration() {
+        let current = record(Some("test-postgres-1"), "127.0.0.1", 35432);
+        let approvals = vec![issued("apv-old", &plan_for(&pre_migration_record()))];
+
+        let migration = migration_of(&current, &approvals).expect("应当认出旧口径");
+        assert_eq!(migration.from_credential_key, "container-deadbeef");
+        assert_eq!(migration.approval_id, "apv-old");
+    }
+
+    /// 已经是新口径的单不是迁移 —— 不能拿它当「可以接管既有账号」的依据。
+    #[test]
+    fn a_plan_that_already_used_the_current_key_is_not_a_migration() {
+        let current = record(Some("test-postgres-1"), "127.0.0.1", 35432);
+        let approvals = vec![issued("apv-new", &plan_for(&current))];
+        assert!(migration_of(&current, &approvals).is_none());
+    }
+
+    /// 别的容器的历史不能算到这台库头上（宁可漏判，不可误判）。
+    #[test]
+    fn another_containers_history_does_not_count() {
+        let current = record(Some("test-postgres-1"), "127.0.0.1", 35432);
+        let mut other = pre_migration_record();
+        other.service.container_id = Some("cafebabe".to_string());
+        let approvals = vec![issued("apv-other", &plan_for(&other))];
+        assert!(migration_of(&current, &approvals).is_none());
+    }
+
+    /// 只有**签发过**的单才算：没签发的申请没在库里建过账号、也没写过目录。
+    #[test]
+    fn a_pending_approval_is_not_a_migration() {
+        let current = record(Some("test-postgres-1"), "127.0.0.1", 35432);
+        let mut approval = issued("apv-pending", &plan_for(&pre_migration_record()));
+        approval.issued_plan_json = None;
+        approval.status = "pending".to_string();
+        assert!(migration_of(&current, &[approval]).is_none());
+    }
+
+    /// 已经按新口径投过之后，就不再算迁移（否则重投完页面会永远写着「重新申请授权」）。
+    #[test]
+    fn a_completed_reprovisioning_ends_the_migration() {
+        let current = record(Some("test-postgres-1"), "127.0.0.1", 35432);
+        let approvals = vec![
+            issued("apv-old", &plan_for(&pre_migration_record())),
+            issued("apv-new", &plan_for(&current)),
+        ];
+        assert!(migration_of(&current, &approvals).is_none());
+    }
+
     /// 现场症状：agentd 报了「哪个实例失败、为什么」，列表就不能只显示一句聚合错误。
     #[test]
     fn a_failed_target_is_reported_as_not_collecting() {
@@ -1044,7 +1255,7 @@ mod tests {
         container.service.endpoints.clear();
         container.service.key = "host-a::postgres::container-field-pg".to_string();
 
-        let view = KeyServiceView::of(&container, None, None);
+        let view = KeyServiceView::of(&container, None, None, None);
         assert_eq!(view.exposure, exposure::CONTAINER);
         assert!(view.collectable, "容器网络可达 → 授权后应能开面");
 
@@ -1052,7 +1263,7 @@ mod tests {
         let mut bare = container.clone();
         bare.service.container_id = None;
         bare.service.key = "host-a::postgres::5432".to_string();
-        let view = KeyServiceView::of(&bare, None, None);
+        let view = KeyServiceView::of(&bare, None, None, None);
         assert_eq!(view.exposure, exposure::INTERNAL);
         assert!(!view.collectable);
     }

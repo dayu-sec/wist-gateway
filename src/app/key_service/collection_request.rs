@@ -145,6 +145,34 @@ pub(crate) fn pod_of(record: &InstanceRecord) -> Option<(&str, &str)> {
     })
 }
 
+/// 这个实例在**当前口径之外**、历史上可能用过的凭据 key。
+///
+/// 只为一处口径变化存在：容器身份从「容器 ID」改成「容器名」（contracts 0.17.4 / agentd 0.58）。
+/// 旧审批单在申请那一刻就把凭据 key 冻进了计划，冻结值仍是 `container-<容器 ID>`；采集器现在
+/// 读 `container-<容器名>`。不认这段历史，每次重投都会被判成「第一次开通」，于是
+/// `rotate_existing = false` 撞上库里已存在的 `wist-probe` —— 用户点一次、批一次、签一次，
+/// 还是不通，而且看不出去哪修。
+///
+/// 返回空 = 没有可继承的历史形状（宿主端口 / k8s pod 都是新加的，没有旧形状）。
+pub fn legacy_credential_keys(record: &InstanceRecord) -> Vec<String> {
+    let Some(container_id) = record
+        .service
+        .container_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Vec::new();
+    };
+    // 旧口径只有这一种形状：`container-<容器 ID>`（拿不到名字时的降级档也是它）。
+    resolve_credential_key(&CredentialIdentity {
+        container_id: Some(container_id),
+        ..Default::default()
+    })
+    .map(|resolved| vec![resolved.key])
+    .unwrap_or_default()
+}
+
 /// 从一份计划里取回绑定的关键服务 key（只有采集开通计划才有）。
 pub fn key_service_of_plan(plan: &ActionPlan) -> Option<&str> {
     plan.target
@@ -401,6 +429,42 @@ mod tests {
             service_key_for(&record).as_deref(),
             Some("container-abc123")
         );
+    }
+
+    #[test]
+    fn the_legacy_container_key_is_the_container_id_one() {
+        // 迁移前容器用的是容器 ID 目录；重投要认它，否则 `rotate_existing` 永远是 false。
+        let mut record = record("postgres", Some("36fa4403"), 35432);
+        record
+            .service
+            .evidence
+            .push("container=test-postgres-1".to_string());
+        assert_eq!(
+            service_key_for(&record).as_deref(),
+            Some("container-test-postgres-1")
+        );
+        assert_eq!(legacy_credential_keys(&record), vec!["container-36fa4403"]);
+    }
+
+    #[test]
+    fn host_records_have_no_legacy_shape() {
+        // 宿主端口实例（没有容器）本次口径没变，不需要继承任何历史目录。
+        assert!(legacy_credential_keys(&record("postgres", None, 5432)).is_empty());
+    }
+
+    #[test]
+    fn k8s_pods_inherit_the_container_id_history_too() {
+        // pod 上的库在迁移前也只有 `container-<ID>` 这一种目录；pod key 是这次新加的。
+        let mut record = record("mysql", Some("abc123"), 3306);
+        record.service.evidence = vec![
+            "container=mysql".to_string(),
+            "k8s=prod/mysql-0".to_string(),
+        ];
+        assert_eq!(
+            service_key_for(&record).as_deref(),
+            Some("pod-prod-mysql-0")
+        );
+        assert_eq!(legacy_credential_keys(&record), vec!["container-abc123"]);
     }
 
     #[test]

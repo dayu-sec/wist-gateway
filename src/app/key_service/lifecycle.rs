@@ -209,6 +209,9 @@ pub struct ReconcileOutcome {
     pub pending_revoke: usize,
     pub revoked: usize,
     pub pruned: usize,
+    /// 被「同一容器实体的新 key」顶掉的旧记录数（凭据目录口径升级时会发生）；
+    /// 这部分也计入 `pruned`。
+    pub superseded: usize,
 }
 
 /// 每台主机最后见过什么快照。
@@ -370,9 +373,39 @@ impl KeyServiceRegistry {
                 .get(observation.host_id)
                 .cloned()
                 .unwrap_or_default();
+            // 本轮**活着**的容器实体（服务类型 + 容器 ID）。
+            //
+            // 凭据目录口径从「容器 ID」改成「容器名」后，同一个库会以两个 key 先后出现在
+            // 注册表里：旧的 `…::postgres::<容器 ID>`、新的 `…::postgres::<端口>`。那不是
+            // 「多了一个实例」，继续留着就是两条并存的同一个库（旧的还挂着「已授权」），
+            // 而它要等 300 轮才会被自然淘汰 —— 按小时级的快照周期就是十来天。
+            // 新 key 一旦在场，旧 key 立即淘汰（授权/审批历史留存在审批单里，重投时由
+            // `migration_of` 认领）。
+            let live_entities: BTreeSet<(String, String)> = seen
+                .iter()
+                .filter_map(|key| self.records.get(*key))
+                .filter_map(|record| {
+                    record.service.container_id.as_deref().map(|container_id| {
+                        (
+                            record.service.service_type.clone(),
+                            container_id.to_string(),
+                        )
+                    })
+                })
+                .collect();
             let mut prune: Vec<String> = Vec::new();
             for (key, record) in self.records.iter_mut() {
                 if record.service.host_id != observation.host_id || seen.contains(key.as_str()) {
+                    continue;
+                }
+                if let Some(container_id) = record.service.container_id.as_deref()
+                    && live_entities.contains(&(
+                        record.service.service_type.clone(),
+                        container_id.to_string(),
+                    ))
+                {
+                    prune.push(key.clone());
+                    outcome.superseded += 1;
                     continue;
                 }
                 record.missed_rounds = record.missed_rounds.saturating_add(1);
@@ -572,6 +605,66 @@ mod tests {
         assert_eq!(record.intent, CollectionIntent::On);
         assert_eq!(record.collection, Collection::Off, "阶段 3 没有采集器");
         assert_eq!(record.first_seen_at, NOW);
+    }
+
+    #[test]
+    fn a_record_rekeyed_to_the_same_container_is_retired_immediately() {
+        // 凭据目录口径从「容器 ID」改成「容器名」后，同一个库会先以旧 key、再以新 key
+        // 出现在快照里。旧的那条不是「另一个实例」—— 留着就是两条并存的同一个库，
+        // 而且旧的还挂着「已授权」，要等 300 轮才会自然淘汰。
+        let mut registry = KeyServiceRegistry::default();
+        let mut old = service("h1", "postgres", 5432);
+        old.key = "h1::postgres::36fa4403".to_string();
+        old.container_id = Some("36fa4403".to_string());
+        observe(
+            &mut registry,
+            "h1",
+            &[old],
+            true,
+            &granted(&["h1::postgres::36fa4403"]),
+        );
+
+        let mut new = service("h1", "postgres", 35432);
+        new.container_id = Some("36fa4403".to_string());
+        new.evidence = vec!["container=test-postgres-1".to_string()];
+        let outcome = observe(&mut registry, "h1", &[new], true, &Manual::default());
+
+        assert_eq!(outcome.superseded, 1);
+        assert!(!registry.records().contains_key("h1::postgres::36fa4403"));
+        assert!(registry.records().contains_key("h1::postgres::35432"));
+    }
+
+    #[test]
+    fn a_different_container_or_service_type_is_never_superseded() {
+        // 归并的唯一依据是「同一主机 + 同一服务类型 + 同一容器」。
+        // 同一个容器里的 MySQL 和 PostgreSQL 是两个库，不能互相顶掉。
+        let mut registry = KeyServiceRegistry::default();
+        let mut old = service("h1", "postgres", 5432);
+        old.key = "h1::postgres::36fa4403".to_string();
+        old.container_id = Some("36fa4403".to_string());
+        observe(&mut registry, "h1", &[old], true, &Manual::default());
+
+        // 同一容器、不同服务类型
+        let mut other_type = service("h1", "mysql", 3306);
+        other_type.container_id = Some("36fa4403".to_string());
+        // 同一类型、不同容器
+        let mut other_container = service("h1", "postgres", 5433);
+        other_container.container_id = Some("aaaa1111".to_string());
+        let outcome = observe(
+            &mut registry,
+            "h1",
+            &[other_type, other_container],
+            true,
+            &Manual::default(),
+        );
+
+        assert_eq!(outcome.superseded, 0);
+        assert!(registry.records().contains_key("h1::postgres::36fa4403"));
+        assert_eq!(
+            registry.records()["h1::postgres::36fa4403"].missed_rounds,
+            1,
+            "没被顶掉的记录走原有的慢减计数"
+        );
     }
 
     #[test]

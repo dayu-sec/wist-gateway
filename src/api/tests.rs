@@ -19358,6 +19358,177 @@ async fn key_services_expose_internal_resources_as_internal() {
     );
 }
 
+/// 造一个「凭据目录口径升级」的现场：同一台机器上，库里已经有迁移前签发过的单。
+///
+/// 返回 `(env, app, 新口径的实例 key)`。
+async fn key_services_migration_app(with_legacy_approval: bool) -> (TestEnv, axum::Router, String) {
+    use crate::app::key_service::collection_request;
+    use crate::app::key_service::lifecycle::{
+        CollectionIntent, Grant, KeyServiceRegistry, LifecycleStage,
+    };
+
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    // 计划目标要真实的 platform / arch。
+    env.store_handle
+        .upsert_agent_fact_summary(&facts_with_evidence(&agent_id, &[], &[]))
+        .await
+        .expect("store facts");
+    report_exec_capabilities(&env, &agent_id, &["db.provision.apply"], &["agent_exec_v1"]).await;
+
+    if with_legacy_approval {
+        // 迁移前：没有 `container=` 证据，凭据身份退到容器 ID。
+        let mut legacy = key_instance(
+            &agent_id,
+            "postgres",
+            35432,
+            Grant::Granted,
+            LifecycleStage::Active,
+            CollectionIntent::On,
+        );
+        legacy.service.key = format!("{agent_id}::postgres::deadbeef");
+        legacy.service.container_id = Some("deadbeef".to_string());
+        let plan = collection_request::build_plan(
+            &legacy,
+            collection_request::target_for(&agent_id, None, "node-a", None, "linux", "x86_64"),
+            "tenant-default",
+            "env-default",
+            "admin:test",
+            None,
+            false,
+            chrono::Utc::now(),
+            600,
+        )
+        .expect("legacy plan");
+        let json = serde_json::to_string(&plan).expect("plan json");
+        env.store_handle
+            .insert_action_approval(&crate::infra::StoredActionApproval {
+                approval_id: "apv-legacy".to_string(),
+                agent_id: agent_id.clone(),
+                plan_digest: String::new(),
+                risk_level: "R2".to_string(),
+                requested_by: "admin:test".to_string(),
+                reason: None,
+                requested_at: "2026-12-05T00:00:00Z".to_string(),
+                plan_json: json.clone(),
+                required_approvers: 1,
+                status: "issued".to_string(),
+                approved_at: Some("2026-12-05T00:00:00Z".to_string()),
+                expires_at: "2026-12-06T00:00:00Z".to_string(),
+                issued_plan_json: Some(json),
+            })
+            .await
+            .expect("insert legacy approval");
+    }
+
+    // 升级后：容器探针回来了，同一个库的 key 变成发布端口，且带上了容器名。
+    let mut current = key_instance(
+        &agent_id,
+        "postgres",
+        35432,
+        Grant::None,
+        LifecycleStage::Candidate,
+        CollectionIntent::Off,
+    );
+    current.service.container_id = Some("deadbeef".to_string());
+    current.service.evidence = vec!["container=test-postgres-1".to_string()];
+    let key = current.service.key.clone();
+
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    {
+        let mut snapshot = state.key_services.write().expect("snapshot");
+        snapshot.generated_at = "2026-12-07T00:00:00Z".to_string();
+        snapshot.registry = KeyServiceRegistry::with_records(vec![current]);
+    }
+    let app = super::router_with_state(state);
+    (env, app, key)
+}
+
+/// 从指定实例重新申请授权：清单里要能看到「迁移自旧目录」。
+async fn requested_provision_plan(
+    env: &TestEnv,
+    app: &axum::Router,
+    key: &str,
+) -> wist_contracts::action_plan::ActionPlan {
+    let response = call_key_services(
+        app,
+        "POST",
+        "/api/v1/admin/key-services/collection-requests",
+        Some(TEST_ADMIN_API_TOKEN),
+        Some(serde_json::json!({ "key": key })),
+    )
+    .await;
+    let status = response.status();
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "重新申请授权应当被接受：{body}");
+    assert_eq!(body["service_key"], "container-test-postgres-1");
+    let approval_id = body["approval_id"].as_str().expect("approval id");
+    let approvals = env
+        .store_handle
+        .list_action_approvals(Some("agent-node-a"))
+        .await
+        .expect("approvals");
+    let created = approvals
+        .iter()
+        .find(|approval| approval.approval_id == approval_id)
+        .expect("新单已入库");
+    serde_json::from_str(&created.plan_json).expect("plan")
+}
+
+/// 迁移过来的实例重新申请授权时，计划必须带 `rotate_existing = true`。
+///
+/// 库里那个 `wist-probe` 是**旧单建的**，而且旧单绑的是 `container-<容器 ID>`；按新 key
+/// 看它是「第一次开通」，`rotate_existing` 会是 false → apply 撞「账号已存在」，
+/// 用户点一次、批一次、签一次还是不通，而且看不出去哪修。
+#[tokio::test]
+async fn reauthorizing_a_migrated_instance_rotates_the_existing_account() {
+    let (env, app, key) = key_services_migration_app(true).await;
+    let plan = requested_provision_plan(&env, &app, &key).await;
+    assert_eq!(
+        plan.program.steps[0].args.as_ref().expect("args")["rotate_existing"],
+        serde_json::Value::Bool(true),
+        "历史那张已签发单说明 wist-probe 是本链路建的，重投要轮换它"
+    );
+}
+
+/// 没有历史的实例不能被当成「可以接管既有账号」：首次开通仍然是 `rotate_existing = false`。
+#[tokio::test]
+async fn a_first_time_request_never_rotates_an_unrelated_account() {
+    let (env, app, key) = key_services_migration_app(false).await;
+    let plan = requested_provision_plan(&env, &app, &key).await;
+    assert_eq!(
+        plan.program.steps[0].args.as_ref().expect("args")["rotate_existing"],
+        serde_json::Value::Bool(false)
+    );
+}
+
+/// 迁移过来的实例在列表里要能看出「这是重新申请授权」：`migration` 非空。
+#[tokio::test]
+async fn a_migrated_instance_reports_where_it_came_from() {
+    let (_env, app, key) = key_services_migration_app(true).await;
+    let response = call_key_services(
+        &app,
+        "GET",
+        "/api/v1/admin/key-services",
+        Some(TEST_ADMIN_API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    let service = body["services"]
+        .as_array()
+        .expect("services")
+        .iter()
+        .find(|service| service["key"] == key.as_str())
+        .expect("the rekeyed instance is listed");
+    assert_eq!(
+        service["migration"]["from_credential_key"],
+        "container-deadbeef"
+    );
+    assert_eq!(service["migration"]["approval_id"], "apv-legacy");
+}
+
 #[tokio::test]
 async fn key_service_grant_batch_writes_manual_overrides() {
     let (env, app) = key_services_app(key_services_fixture()).await;
