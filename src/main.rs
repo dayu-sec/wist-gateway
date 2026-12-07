@@ -23,7 +23,7 @@ use hyper_util::{
 };
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use wist_gateway::infra::{VerifiedAgentIdentity, VerifiedHarvestIdentity};
+use wist_gateway::infra::{Store as _, VerifiedAgentIdentity, VerifiedHarvestIdentity};
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -215,6 +215,28 @@ async fn build_store(
             "failed to import legacy store {}: {err}",
             config.store_file.display()
         ),
+    }
+    // 网关自签形态（`[plan_signing]`）下，agentd 强制验签 —— 这把公钥必须出现在 agentd 的
+    // 信任锚里（登记为审批公钥后自动下发）。没登记时自签的 R2/R3 会在机器上被
+    // `unknown_signing_key` 拒掉，而日志里只有机器侧的一行，很难联想到网关这边
+    // 「配了私钥却没登记公钥」。启动时先说一声。
+    if config.plan_signer.is_some() {
+        match store.list_approver_keys().await {
+            Ok(keys)
+                if !keys
+                    .iter()
+                    .any(|key| key.key_id == config.plan_signing_key_id && key.is_active()) =>
+            {
+                log::warn!(
+                    "event=PlanSigningKeyNotDistributed key_id={} detail=\"自签公钥没有登记为审批公钥：agentd 强制验签，自签的 R2/R3 会被 unknown_signing_key 拒绝；在 /api/v1/admin/approver-keys 登记这把公钥即可自动下发\"",
+                    config.plan_signing_key_id
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                log::warn!("failed to check whether the plan signing key is registered: {err}")
+            }
+        }
     }
     Ok(Arc::new(store))
 }

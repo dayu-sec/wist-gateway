@@ -171,16 +171,14 @@ status       <approval_id>
 
 1. 审批机生成钥匙：`wist-approve key generate --out ~/.wist/site.key` → 记下 `key_id` 与指纹；
 2. 页面「审批公钥」导入 `site.key.pub.pem`，核对指纹；
-3. agentd 侧钉锚（**需 sudo**）：
+3. agentd 侧钉锚（**需 sudo**；验签恒强制，无开关）：
    ```toml
    [attestation]
-   enforced = false
    trusted_keys = [{ key_id = "…", public_key_pem_file = "/etc/wist-agentd/site.pub.pem" }]
    ```
-   然后重启服务；
+   然后重启服务（或在网关登记后等 agentd 自动同步到 `attestation/keys/`）；
 4. 提交一条 R2（金丝雀参数：`min_age_hours=8760`，匹配不到文件）→ 批准 → `approve --sign`；
-5. 预期：命令队列 `acked/succeeded`；结果 `detail` 出现「attestation 已验签」；
-6. 再翻 `enforced = true` 重启，重复一次确认仍通过。
+5. 预期：命令队列 `acked/succeeded`；结果 `detail` 出现「attestation 已验签」。
 
 ## 6. V2：锚目录化 + 升级搭车
 
@@ -188,7 +186,7 @@ status       <approval_id>
 
 - 升级器**第一批**拿不到锚（旧 upgrader 忽略 `anchors`）→ 首次铺仍要带外；
 - 升级通道只允许 **add** 新 key_id，**不允许覆盖已有**；
-- 锚失败不阻断升级；`enforced` 不由升级携带；
+- 锚失败不阻断升级；升级不碰验签开关（`enforced` 已删除）；
 - 启动期只校验形状，坏文件/冲突在 review 期降级。
 
 ## 7. V3：角色分离
@@ -211,7 +209,7 @@ status       <approval_id>
 | 网关 API | §2.4 九条（含 confused deputy 与旧路径回归） |
 | CLI | §3.4 六条 |
 | agentd（V2） | 目录扫描 / 逐文件降级 / 冲突告警 / anchors 六条规则 |
-| 端到端 | §5 六步（advisory → enforced） |
+| 端到端 | §5 五步（登记锚 → 签 → 下发 → 验签） |
 
 ## 9. 风险与回滚
 

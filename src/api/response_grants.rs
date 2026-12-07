@@ -528,7 +528,7 @@ pub(crate) fn authorize_under_grant(
     let needs_proof = risk_rank(risk) > 0;
     let Some(signer) = state.config.plan_signer.clone() else {
         if needs_proof {
-            // 不降级：一份没有证明的写动作在 `enforced = true` 的机器上会被拒，
+            // 不降级：没有证明的写动作在 agentd 上会被拒（验签恒强制），
             // 与其让它在机器上失败，不如在这里说清「去配 [plan_signing]」。
             return Err(ApiError::unavailable(
                 codes::PLAN_SIGNING_UNAVAILABLE,

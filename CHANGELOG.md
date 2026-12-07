@@ -3,6 +3,32 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.71.0-alpha] - 2026-12-07
+
+**新装机器不再带「发现开关」；关键服务的凭据身份与 agentd 用同一份实现。**
+
+### 变更（初始配置不再下发发现开关）
+
+- `agentd.toml` 初始配置模板删除整个 `[discovery]` 段：发现探针在 agentd 侧恒开、无开关。
+  旧模板写死的 `container_enabled = false` 是「容器里的库推不出名字」的源头。
+
+### 修复（凭据身份与 agentd 对齐）
+
+- 审批计划的 `credential_key` 与观测 join 改用 `wist_contracts::credential`（与 agentd 同一份）：
+  k8s `pod-<ns>-<pod>`（新增 `k8s=<ns>/<pod>` 证据）、容器名、容器 ID（降级）、宿主端口。
+  两边各自抄一份规则，漂移一次就是「已开通但永远采不到」。
+- 依赖 `wist-contracts 0.17.4`。
+
+### 新增（自签公钥自检）
+
+- 配了 `[plan_signing]` 而它的 `key_id` 没有登记为审批公钥时，启动打
+  `event=PlanSigningKeyNotDistributed`：agentd 强制验签，自签的 R2/R3 会被
+  `unknown_signing_key` 拒绝；在网关登记公钥后会自动下发到机器。
+
+### 测试
+
+- 初始配置契约测试钉死：不允许再出现 8 个已废弃开关（发现 7 个 + `enforced`）。
+
 ## [0.70.0-alpha] - 2026-12-06
 
 ### 新增（审批终端包下发）

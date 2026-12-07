@@ -936,12 +936,6 @@ auth_mode = "enrollment_token"
 #   其它位置（用户级安装）→ 数据与日志留在配置目录下
 # 一旦在此声明（即使值等于默认），agentd 就不再填默认值，系统级安装会退回配置目录下。
 {telemetry}
-[discovery]
-host_enabled = true
-network_enabled = true
-endpoint_enabled = true
-process_enabled = true
-container_enabled = false
 "#,
         environment_id = toml_escape(&config.environment_id),
         instance_name = toml_escape(&instance_name),

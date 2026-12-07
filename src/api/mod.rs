@@ -241,6 +241,11 @@ pub use log_prune::{AGENT_LOG_PRUNE_TICK, spawn_agent_log_prune_tick};
 pub struct ApiState {
     pub config: AdminConfig,
     pub store: Arc<dyn Store>,
+    /// 本进程的启动时刻（Unix 秒）。
+    ///
+    /// 总览页用它划「维护窗口」：网关 / 数据面重启期间，agentd 的指标帧必然上送失败，
+    /// 那是我们自己的重启而不是机器出问题，不能算到「需要关注」头上（见 `api::overview`）。
+    pub boot_unix_seconds: i64,
     pub runtime: Arc<Mutex<AdminRuntimeState>>,
     pub rate_limits: Arc<Mutex<rate_limit::RateLimitState>>,
     /// 当前装载着的**知识库内容**（采集目录三件套 + 用途规则 + 发现策略）。
@@ -355,6 +360,7 @@ pub fn build_state_with_knowledge(
     ApiState {
         config,
         store,
+        boot_unix_seconds: chrono::Utc::now().timestamp(),
         runtime: Arc::new(Mutex::new(AdminRuntimeState::default())),
         rate_limits: Arc::new(Mutex::new(rate_limit::RateLimitState::default())),
         knowledge: Arc::new(RwLock::new(Arc::new(knowledge))),

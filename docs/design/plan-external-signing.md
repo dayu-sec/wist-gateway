@@ -115,20 +115,20 @@ sequenceDiagram
 | 落点 | 用途 | 信任语义 | 变更路径 |
 |---|---|---|---|
 | 网关 `approver_key` 登记表 | 收到签名后验一遍；页面显示指纹供人核对 | 只是**挡垃圾**，不是授权 | 随时可加 / 吊销 |
-| agentd 锚目录 | `enforced=true` 时验不过就**拒绝执行** | **真正的授权** | 变更要过 40 台铺 / 收 |
+| agentd 锚目录 | 验不过就**拒绝执行**（验签恒强制，无开关） | **真正的授权** | 网关登记后自动铺；显式钉死走本地 |
 
 顺序约束（与锚下发那篇一致）：
 
 ```
 ① 生成站点签署钥匙 → 导出公钥
-② agentd 铺锚（enforced = false，advisory）
-③ 网关登记公钥 + 打开外部签发
+② 网关登记公钥（agentd 会在下次拉取时自动落盘，验签恒强制）
+③ 打开外部签发
 ④ 金丝雀 R2 确认 detail「attestation 已验签」
-⑤ 分环翻 enforced = true
 ```
 
-反过来（先开外部签发、后铺锚）会出现「签了但没地方能验」，40 台的错误只会记成
-`unknown_signing_key`，看起来像故障。
+2026-12 起不再有「先 `enforced=false` 再分环翻 true」：验签是强制的，灰度靠
+「先不派 R2 计划」或金丝雀站点。因此顺序只保留一条硬约束：
+**先让锚铺到机器上（登记 / 同步），再发 R2 计划**，否则只会看到 `unknown_signing_key`。
 
 ## 6. 接口改造
 
@@ -473,8 +473,8 @@ scripts/install-approver-package.sh --check               # 只看网关当前�
 
 ## 9. 边界：不解决什么
 
-- **本机 root**：可以改 agentd 锚、改 `enforced`、绕过 agentd 直接删文件（与
-  `plan-attestation.md` §8.1 一致）；
+- **本机 root**：可以改 agentd 锚、绕过 agentd 直接删文件（与
+  `plan-attestation.md` §8.1 一致）；验签强制没有本地开关可关；
 - **签名机被控**：钥匙在别人手上时，本方案不提供额外保护；KMS 的价值就在这里（审计 + 不可导出）；
 - **升级通道**：网关仍能推二进制（`upgrade.rs:1226` 只校验网关给的 sha256）。本方案只封住「审批」，
   不封「分发」。要把这层也封住，需要包签名或把升级纳入审批（见锚下发文档 §2.1）；
@@ -487,8 +487,8 @@ scripts/install-approver-package.sh --check               # 只看网关当前�
 |---|---|---|
 | 1 | 契约不变；网关加 `signing-payload` + `issue` 带 attestation + `approver_key` 登记表；页面去掉批准入口 | 用测试密钥走通「外部签 → 下发 → agentd 验过」 |
 | 2 | `wist-approve`：`key` / `list` / `show` / `approve [--sign]` / `sign` / `submit` / `status` | 同一份包，CLI 独立重算的摘要与网关一致（黄金向量） |
-| 3 | 站点签署钥匙 + agentd 锚（first batch 带外） | 40 台铺完，`enforced=false`，detail 出现「attestation 已验签」 |
-| 4 | 分环 `enforced=true` | 抽样确认 R2/R3 正常、无 `unknown_signing_key` |
+| 3 | 站点签署钥匙 + agentd 锚（网关登记后自动同步） | 抽样机器 detail 出现「attestation 已验签」（验签已恒强制） |
+| 4 | 金丝雀 R2 验收 | R2/R3 正常、无 `unknown_signing_key`；doctor 的 `attestation.anchors` 为 ok |
 | 5 | 角色分离（维护者 / 审批者 + 禁止自批 + approver scope token） | 单账号无法完成一次 R2（除非显式 `allow_self_approval`） |
 
 阶段 5 是角色模型（网关授权）的事，本文只依赖它「存在」；授权矩阵单独成文，不在这里展开。

@@ -2,7 +2,7 @@
 
 [package]
 name = "wist-gateway"
-version = "0.70.0" #@gxl:set(version)
+version = "0.71.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -121,6 +121,8 @@ tower = { version = "0.5", features = ["util"] }
 # 2026-12-06：逐目标采集结果（`AgentLocalCollection.targets`）是 contracts 的追加内容 ——
 # 联调期走 path；contracts **0.17.3 已发布**，patch 已切回 registry（保留注释，否则 CI 报
 # `patch location ... does not contain packages`）。
+# 2026-12-07：统一凭据身份（`wist_contracts::credential`）—— contracts **0.17.4 已发布**，
+# patch 已切回 registry（保留注释，否则 CI 报 `patch location ... does not contain packages`）。
 # wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }
 # wist-metrics = { path = "../wist-metrics" }

@@ -102,7 +102,7 @@ id 形如 `apv_{agent}_{micros}_{rand4}`。随机后缀与有界重试解决的�
 
 | # | 检查 | 错误码 |
 |---|---|---|
-| 1 | R2/R3 且 `enforced` 时必须带证明 | `attestation_missing` |
+| 1 | R2/R3（以及 `db.provision.apply`）必须带证明 | `attestation_missing` |
 | 2 | 本地重算 `plan_digest` == `attestation.plan_digest` | `plan_digest_mismatch` |
 | 3 | `key_id` 命中本地信任锚 | `unknown_signing_key` |
 | 4 | 用本地公钥验 `signing_payload()` | `signature_invalid` |
@@ -123,29 +123,31 @@ id 形如 `apv_{agent}_{micros}_{rand4}`。随机后缀与有界重试解决的�
 两者取更严。想收紧就两边都改 —— 这也是为什么 gateway 与 agentd 各写一份下限，
 而不是共享常量：一方被改，不会让另一方自动放宽。
 
-## 6. `enforced` 是开关，不是版本
+## 6. 验签是强制的（2026-12 起）
 
 ```toml
 [attestation]
-enforced = false
 trusted_keys = [{ key_id = "gw-plan-k1", public_key_pem_file = "/etc/wist-agentd/gw.pub" }]
 ```
 
-- `false`：**仍然会验**，只是不拦。失败原因进日志（`event=ActionPlanAttestationNotVerified`）
-  与命令结果的 `detail`。
-- `true`：R2/R3 没有可信证明就拒。
+`[attestation] enforced` 已被删除：
 
-灰度靠翻这个开关，不需要发版 —— 出问题时第一个动作应该是关掉它，而不是回滚整台机器。
+- “`false` = 验但不拦”就是**静默降级** —— 锚没铺对、签名坏了都只是一行日志；
+- 而且无法在上万台机器上逐个翻，反而变成一个能关掉授权的风险面。
 
-`enforced=true` + 空 `trusted_keys` ⇒ 所有 R2/R3 都被拒（`unknown_signing_key`）。
-这是 fail-closed：宁可拒绝，也不要「没配就当没这项」。
+现在的行为：R2/R3 没有可信证明就拒（`attestation_missing`），签名坏了就拒
+（`signature_invalid` / `unknown_signing_key` / `plan_digest_mismatch`…）。灰度靠
+“先不派 R2 计划”或金丝雀站点，不是靠关验证。
 
-> 目标形态是把锚改成**目录**（`attestation/keys/<key_id>.pem`，加锚不重启、新旧天然并存），
-> 理由与迁移见 [`plan-anchor-distribution.md`](../../../wist-agentd/docs/design/plan-anchor-distribution.md)。
-> 在目录化落地前，本文的 `trusted_keys` 语义仍然有效。
+空锚（`trusted_keys` 与 `attestation/keys/` 都为空）⇒ 所有 R2/R3 都被拒
+（`unknown_signing_key`，错误里会列出本机可信的 key_id）。这是 fail-closed：宁可拒绝，
+也不要「没配就当没这项」。agentd 的 `doctor` 会报 `attestation.anchors`。
+
+> 锚的目录化（`attestation/keys/<key_id>.pem`，加锚不重启）已落地，理由与迁移见
+> [`plan-anchor-distribution.md`](../../../wist-agentd/docs/design/plan-anchor-distribution.md)。
 
 **升级顺序**：`AgentConfig` 是 `deny_unknown_fields`，旧 agentd 读到 `[attestation]` 会拒启。
-先升 agentd，再加配置段（建议先 `enforced=false` 观察一轮）。
+先升 agentd（≥ 0.40），再在网关登记审批公钥——登记后锚自动铺到机器，不需要改 TOML。
 
 ## 7. 信任锚（执行侧）
 

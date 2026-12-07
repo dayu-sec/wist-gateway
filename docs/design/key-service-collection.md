@@ -386,8 +386,11 @@ exposure    = published（有宿主端点）/ container（无宿主端口，有�
 
 关键边界：
 
-- `service_key` 由记录里的 `container_id`（容器）或监听端口（宿主）**推出**，调用方不能指定
-  容器 / 地址 / SQL；容器场景不发布端口也能开通（host 侧走 bridge IP 自探）；
+- `service_key` 由**唯一一份规则**（`wist_contracts::credential::resolve_credential_key`）推出，
+  调用方不能指定容器 / 地址 / SQL。顺序：k8s `pod-<ns>-<pod>`（来自记录 `evidence` 的
+  `k8s=<ns>/<pod>`）→ 容器名 `container-<name>`（`evidence` 的 `container=<name>`）→ 容器 ID
+  `container-<id>`（降级，重建会换）→ 宿主 `port-<port>`（按监听端口）。agentd 自探用的
+  是同一个函数，两边逐字一致；容器场景不发布端口也能开通（host 侧走 bridge IP 自探）；
 - 同一实例已有一张 `pending` / 已批未签发的审批单时，再发起返回
   `key_service_approval_pending`（不堆重复单）；
 - 发起时先做**能力闸**：机器没上报 `db.provision.apply` 就直接 409，
@@ -403,9 +406,9 @@ exposure    = published（有宿主端点）/ container（无宿主端口，有�
   attestation 时对该 op 回 `approval_external_required`；直发端点
   （`POST /agents/{id}/plans`，含授权单路径）同样拒绝。否则一个 admin token 就能
   「发起 → 投票 → 自签 → 下发」，请求人与审批人的分离名存实亡。
-- **agentd 侧 op 级兜底**：`db.provision.apply` 即使 `[attestation] enforced = false`
-  也必须有可信签发证明（`plan_review` 对该 op 硬编码）。风险等级开关只用于灰度低风险
-  动作，不用于放开建账号。
+- **agentd 侧 op 级兜底**：`db.provision.apply` 必须有可信签发证明（`plan_review`
+  对该 op 硬编码）。验签现在已全局强制（`[attestation] enforced` 已删除），这条兜底
+  保证它不因任何配置而放宽。
 - **审批人必须看得见实例**：`wist-approve` 把 `target.selectors.key_service` 渲染进摘要；
   缺这个 selector 直接拒签；未知 selector / 未知参数默认拒签。
 - **不静默接管同名账号**：计划带 `rotate_existing`。首次开通为 `false`，agentd 发现

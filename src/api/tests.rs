@@ -2283,6 +2283,29 @@ async fn initial_config_matches_agent_config_contract() {
         parsed["control_plane"]["trust_bundle"].as_str(),
         Some("internal-ca-stub")
     );
+    // 发现探针恒开（agentd 侧已没有开关）：初始配置里**不写** `[discovery]`，
+    // 全部走 agentd 的默认值。旧模板曾把 container_enabled 等开关写在这里，
+    // 12 / 97 现场就是被写死 `false`，导致容器里的库只能退成容器 ID 作凭据身份。
+    assert!(
+        parsed.get("discovery").is_none(),
+        "初始配置不应再写 [discovery]（发现探针恒开）"
+    );
+    // 发现 / 签发开关一律不下发：新装机器不需要任何人替它决定“要不要发现 / 要不要验签”。
+    for obsolete in [
+        "host_enabled",
+        "network_enabled",
+        "endpoint_enabled",
+        "process_enabled",
+        "container_enabled",
+        "source_resolve",
+        "kafka_discovery",
+        "enforced",
+    ] {
+        assert!(
+            !text.contains(obsolete),
+            "初始配置不应再写已废弃的开关 {obsolete}"
+        );
+    }
     // 模板不声明 [paths] / [telemetry.logs.output.file]：布局由 agentd 按配置目录推导，
     // 系统级（/etc/wist-agentd）才能落到 /var/lib/wist-agentd 与 /var/log/wist-agentd。
     // 一旦在此声明（即使值等于默认），agentd 就不再填默认值，系统级安装会退回配置目录下。
@@ -5154,7 +5177,7 @@ fn uplink_failure_range_derives_total_and_restart_aware_increase() {
         .into_iter()
         .collect();
 
-    let failures = super::overview::merge_uplink_failure_range(&range, &wanted);
+    let failures = super::overview::merge_uplink_failure_range(&range, &wanted, None);
     assert_eq!(
         failures.len(),
         3,
@@ -5172,6 +5195,187 @@ fn uplink_failure_range_derives_total_and_restart_aware_increase() {
     let c = failures.get("agent-node-c").expect("agent-node-c");
     assert_eq!(c.total, 0, "负数按 0 收，不把非法值当计数");
     assert_eq!(c.increase, 0);
+}
+
+/// 窗口边界写死为「启动前 60s / 启动后 180s」。
+///
+/// 这两个数就是现场观测出来的：`docker compose stop` 到 `/api/v1/version` 能通是几秒，
+/// 而 wparse 从启动到监听 9000 约 2 分钟。改它们等于改「什么算我们自己的重启」，
+/// 所以用一条用例钉住影响面。
+#[test]
+fn maintenance_window_covers_shutdown_and_data_plane_warmup() {
+    let boot = 1_700_000_000i64;
+    assert_eq!(
+        super::overview::maintenance_quiet_window(boot),
+        (boot - 60, boot + 180)
+    );
+}
+
+/// 网关自己的维护窗口（重启 + 数据面就绪）里的失败不能顶到「需要关注」上。
+///
+/// 截图现场就是：栈升级重启，三台机同时「近 1 小时失败 14 次」。那些失败属于我们
+/// 自己重启，不是机器出问题。窗口内的样本既不计增量，也不做基线。
+#[test]
+fn maintenance_window_hides_our_own_restart_failures() {
+    let t0 = 1_700_000_000i64;
+    let range = serde_json::json!({
+        "data": {"result": [
+            {"metric": {"__name__": "agent_uplink_metrics_failed_total", "agent": "agent-node-a"},
+             "values": [[t0 as f64, "3"],
+                        [(t0 + 30) as f64, "5"],
+                        [(t0 + 60) as f64, "12"],
+                        [(t0 + 90) as f64, "13"],
+                        [(t0 + 120) as f64, "15"]]},
+        ]}
+    });
+    let wanted: std::collections::HashSet<&str> = ["agent-node-a"].into_iter().collect();
+
+    // 维护窗口：t0+31 ~ t0+89（丢掉中间那个 12 的样本）。
+    let failures =
+        super::overview::merge_uplink_failure_range(&range, &wanted, Some((t0 + 31, t0 + 89)));
+    let a = failures.get("agent-node-a").expect("agent-node-a");
+    assert_eq!(a.total, 15, "累计仍取最后一个采样点");
+    assert_eq!(
+        a.increase, 4,
+        "窗口内 5→12 的跳变（7）不算，窗口后只算 13→15：{a:?}"
+    );
+
+    // 同一条线不开窗口时就是 12：证明差异确实来自窗口过滤。
+    let raw = super::overview::merge_uplink_failure_range(&range, &wanted, None);
+    assert_eq!(raw.get("agent-node-a").expect("raw").increase, 12);
+}
+
+/// 窗口覆盖整个查询区间（刚重启不到一分钟）：不能因为「没有基线」就把计数全算成新增。
+#[test]
+fn a_window_covering_the_whole_range_yields_zero_increase() {
+    let t0 = 1_700_000_000i64;
+    let range = serde_json::json!({
+        "data": {"result": [
+            {"metric": {"__name__": "agent_uplink_metrics_failed_total", "agent": "agent-node-a"},
+             "values": [[t0 as f64, "2"], [(t0 + 30) as f64, "9"]]},
+        ]}
+    });
+    let wanted: std::collections::HashSet<&str> = ["agent-node-a"].into_iter().collect();
+    let failures =
+        super::overview::merge_uplink_failure_range(&range, &wanted, Some((t0 - 60, t0 + 300)));
+    let a = failures.get("agent-node-a").expect("agent-node-a");
+    assert_eq!(a.total, 9);
+    assert_eq!(a.increase, 0, "9 是重启期间涨的，不是机器故障");
+}
+
+/// 造一份「上送失败计数器」的 range 响应：`(agent, [(秒, 累计值)])`。
+fn uplink_failure_range(series: &[(&str, &[(i64, u64)])]) -> serde_json::Value {
+    let result: Vec<serde_json::Value> = series
+        .iter()
+        .map(|(agent, points)| {
+            let values: Vec<serde_json::Value> = points
+                .iter()
+                .map(|(at, total)| serde_json::json!([*at as f64, total.to_string()]))
+                .collect();
+            serde_json::json!({
+                "metric": {"__name__": "agent_uplink_metrics_failed_total", "agent": agent},
+                "values": values,
+            })
+        })
+        .collect();
+    serde_json::json!({"data": {"result": result}})
+}
+
+/// 窗口完全在查询区间之外（网关不是刚启动的）：行为与不传窗口一模一样。
+#[test]
+fn a_window_outside_the_range_changes_nothing() {
+    let t0 = 1_700_000_000i64;
+    let range = uplink_failure_range(&[("agent-node-a", &[(t0, 3), (t0 + 30, 5), (t0 + 60, 9)])]);
+    let wanted: std::collections::HashSet<&str> = ["agent-node-a"].into_iter().collect();
+
+    for quiet in [(t0 - 600, t0 - 60), (t0 + 600, t0 + 900)] {
+        let failures = super::overview::merge_uplink_failure_range(&range, &wanted, Some(quiet));
+        let a = failures.get("agent-node-a").expect("agent-node-a");
+        assert_eq!(a.total, 9);
+        assert_eq!(a.increase, 6, "窗口在区间外时增量不变：{quiet:?}");
+    }
+}
+
+/// agentd 恰好在窗口里重启（计数器回退）也不能被算成新增：
+/// 回退前那一段（3→12）与本轮重启都是我们自己造成的。
+#[test]
+fn an_agentd_restart_inside_the_window_is_not_counted() {
+    let t0 = 1_700_000_000i64;
+    let range = uplink_failure_range(&[(
+        "agent-node-a",
+        // 3 → 12（窗口内）→ 0（窗口内重启）→ 1（窗口后基线）→ 3
+        &[
+            (t0, 3),
+            (t0 + 30, 12),
+            (t0 + 60, 0),
+            (t0 + 90, 1),
+            (t0 + 120, 3),
+        ],
+    )]);
+    let wanted: std::collections::HashSet<&str> = ["agent-node-a"].into_iter().collect();
+
+    let failures =
+        super::overview::merge_uplink_failure_range(&range, &wanted, Some((t0 + 25, t0 + 89)));
+    let a = failures.get("agent-node-a").expect("agent-node-a");
+    assert_eq!(a.total, 3, "累计仍取最后一个采样点");
+    assert_eq!(a.increase, 2, "只算窗口后的 1→3：{a:?}");
+
+    // 不开窗口时：3→12 计 9、12→0 回退归零、0→1 计 1、1→3 计 2 = 12。
+    let raw = super::overview::merge_uplink_failure_range(&range, &wanted, None);
+    assert_eq!(raw.get("agent-node-a").expect("raw").increase, 12);
+}
+
+/// 窗口是全局的（网关重启影响所有机器），但只吃“落在窗口里的样本”：
+/// 采样点完全在窗口外的机器照常统计。
+#[test]
+fn the_window_only_suppresses_agents_whose_samples_fall_inside_it() {
+    let t0 = 1_700_000_000i64;
+    let range = uplink_failure_range(&[
+        // 全在窗口前：1→2→4 = 3。
+        ("agent-before", &[(t0, 1), (t0 + 30, 2), (t0 + 60, 4)]),
+        // 中间那个落在窗口里：5（基线）→9（窗口内）→11（窗口后基线）= 0。
+        (
+            "agent-inside",
+            &[(t0 + 100, 5), (t0 + 200, 9), (t0 + 260, 11)],
+        ),
+    ]);
+    let wanted: std::collections::HashSet<&str> =
+        ["agent-before", "agent-inside"].into_iter().collect();
+
+    let failures =
+        super::overview::merge_uplink_failure_range(&range, &wanted, Some((t0 + 150, t0 + 250)));
+    let before = failures.get("agent-before").expect("agent-before");
+    assert_eq!(before.increase, 3, "窗口前的机器不受影响");
+    let inside = failures.get("agent-inside").expect("agent-inside");
+    assert_eq!(inside.increase, 0, "窗口内的跳变不算");
+    assert_eq!(inside.total, 11);
+}
+
+/// 窗口边界是闭区间：正好落在 start / end 上的样本也要被过滤。
+#[test]
+fn window_boundaries_are_inclusive() {
+    let t0 = 1_700_000_000i64;
+    let range = uplink_failure_range(&[(
+        "agent-node-a",
+        &[
+            (t0, 2),
+            (t0 + 30, 9),
+            (t0 + 60, 9),
+            (t0 + 90, 10),
+            (t0 + 120, 13),
+        ],
+    )]);
+    let wanted: std::collections::HashSet<&str> = ["agent-node-a"].into_iter().collect();
+
+    let failures =
+        super::overview::merge_uplink_failure_range(&range, &wanted, Some((t0 + 30, t0 + 60)));
+    let a = failures.get("agent-node-a").expect("agent-node-a");
+    assert_eq!(a.increase, 3, "只算窗口后的 10→13：{a:?}");
+    assert_eq!(a.total, 13);
+
+    // 不开窗口时：2→9 计 7、9→9 计 0、9→10 计 1、10→13 计 3 = 11。
+    let raw = super::overview::merge_uplink_failure_range(&range, &wanted, None);
+    assert_eq!(raw.get("agent-node-a").expect("raw").increase, 11);
 }
 
 /// 采集记账按 `target_kind × outcome` 落到每台机器上，顺序固定。
@@ -11550,6 +11754,8 @@ async fn test_state() -> ApiState {
         agent_ca: super::load_agent_ca(&env.config),
         config: env.config.clone(),
         store: Arc::clone(&env.store_handle),
+        // 测试里给一个「刚刚启动」的值：维护窗口过滤不会吃掉用例造的样本。
+        boot_unix_seconds: chrono::Utc::now().timestamp(),
         runtime: Arc::new(Mutex::new(AdminRuntimeState::default())),
         rate_limits: Arc::new(Mutex::new(super::rate_limit::RateLimitState::default())),
         knowledge: Arc::new(RwLock::new(Arc::new(knowledge))),
@@ -23437,7 +23643,7 @@ async fn issuing_without_a_signing_key_is_unavailable() {
 
 /// 已签发的计划**不能**从直发端点下发：网关没有信任锚（那是 agentd 的），无法判断证明真假。
 /// 如果这里照单全收，任何人自造一份 `attestation` 就能绕过授权
-/// （再加上 `[attestation] enforced = false` 的默认值，动作会真的执行）。
+/// （agentd 验签恒强制，会拒掉这种自造证明；但网关仍不该放行）。
 #[tokio::test]
 async fn an_attested_plan_cannot_be_dispatched_directly() {
     let mut env = TestEnv::new().await;

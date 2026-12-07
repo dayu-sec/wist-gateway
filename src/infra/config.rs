@@ -353,7 +353,7 @@ struct RawAdminConfig {
 /// `[plan_signing]` 段：执行计划的审批与签发。
 ///
 /// 缺省 = 不配私钥：所有审批/签发端点回 503，E2 的直发路径不受影响
-/// （除非 agentd 端开了 `[attestation] enforced`）。
+/// （但 R2/R3 计划在 agentd 上仍会因缺少签发证明被拒——验签恒强制）。
 #[derive(Debug, Default, Deserialize)]
 struct RawPlanSigningConfig {
     /// Ed25519 PKCS#8 PEM 私钥文件（相对配置目录）。私钥**只在控制面**。

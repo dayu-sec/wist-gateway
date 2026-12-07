@@ -150,6 +150,25 @@ const ONLINE_WINDOW_SECONDS: i64 = 300;
 const HISTORY_WINDOW_SECONDS: i64 = 3600;
 const HISTORY_STEP_SECONDS: i64 = 30;
 
+/// 网关自身重启前后的「维护窗口」。
+///
+/// 栈升级 / 重启时，网关先关再开，数据面（wparse）还要几十秒到两分钟才重新监听
+/// 9000 —— 这段时间里**每台** agentd 都必然上送失败。它不是机器出问题，是我们自己
+/// 重启，不能顶到「需要关注」的第一个位置上（现场看到的是「近 1 小时失败 14 次」）。
+///
+/// 窗口 = [启动前 60s（关机 / 升级），启动后 180s（数据面就绪）]。窗口内的
+/// 样本既不计增量，也不做基线（见 [`merge_uplink_failure_range`]）。
+const MAINTENANCE_QUIET_BEFORE_SECONDS: i64 = 60;
+const MAINTENANCE_QUIET_AFTER_SECONDS: i64 = 180;
+
+/// 本进程的维护窗口（Unix 秒区间，闭区间）。
+pub(super) fn maintenance_quiet_window(boot_unix_seconds: i64) -> (i64, i64) {
+    (
+        boot_unix_seconds - MAINTENANCE_QUIET_BEFORE_SECONDS,
+        boot_unix_seconds + MAINTENANCE_QUIET_AFTER_SECONDS,
+    )
+}
+
 pub async fn agent_overview(state: &ApiState) -> AgentOverview {
     // 有意吞掉存储错误：总览页在存储不可用时降级为空列表，而不是整页 500。
     let agents = state
@@ -195,7 +214,13 @@ pub async fn agent_overview(state: &ApiState) -> AgentOverview {
         .iter()
         .map(|agent| agent.agent_id.clone())
         .collect();
-    let histories = agent_metrics_histories(&state.config.victoria_metrics_url, &agent_ids).await;
+    let histories = agent_metrics_histories(
+        &state.config.victoria_metrics_url,
+        &agent_ids,
+        // 自己的重启不该算到机器头上（见 `maintenance_quiet_window`）。
+        Some(maintenance_quiet_window(state.boot_unix_seconds)),
+    )
+    .await;
     // 采集记账只取最新一点：每台最多 3 kind × 3 outcome = 9 条序列，塞进 1h × 30s 的
     // range 查询会把 100 台机队的响应放大到十万级样本点，而它只需要「现在是多少」。
     let collect_targets =
@@ -352,7 +377,11 @@ struct AgentMetricHistories {
     uplink_failures: HashMap<String, UplinkMetricsFailure>,
 }
 
-async fn agent_metrics_histories(vm_url: &str, agent_ids: &[String]) -> AgentMetricHistories {
+async fn agent_metrics_histories(
+    vm_url: &str,
+    agent_ids: &[String],
+    quiet: Option<(i64, i64)>,
+) -> AgentMetricHistories {
     let empty = AgentMetricHistories::default();
     if agent_ids.is_empty() {
         return empty;
@@ -389,7 +418,7 @@ async fn agent_metrics_histories(vm_url: &str, agent_ids: &[String]) -> AgentMet
     let wanted: HashSet<&str> = agent_ids.iter().map(String::as_str).collect();
     AgentMetricHistories {
         samples: merge_agent_metric_range(&range, &wanted),
-        uplink_failures: merge_uplink_failure_range(&range, &wanted),
+        uplink_failures: merge_uplink_failure_range(&range, &wanted, quiet),
     }
 }
 
@@ -406,9 +435,13 @@ pub(super) struct UplinkMetricsFailure {
 ///
 /// 增量才是能进「需要关注」的信号：累计值在 agentd 重启后归零，单独看分不清
 /// 「很久以前失败过 3 次」和「刚刚又失败了 3 次」。
+///
+/// `quiet` 是网关**自己的**维护窗口（`[start, end]`，Unix 秒）：窗口内的样本不计增量，
+/// 也不当作基线 —— 重启前后的跳变全部落在窗口里，不把我们自己重启造成的失败报成机器故障。
 pub(super) fn merge_uplink_failure_range(
     range: &serde_json::Value,
     wanted: &HashSet<&str>,
+    quiet: Option<(i64, i64)>,
 ) -> HashMap<String, UplinkMetricsFailure> {
     let mut per_agent: HashMap<String, BTreeMap<i64, u64>> = HashMap::new();
 
@@ -455,7 +488,26 @@ pub(super) fn merge_uplink_failure_range(
             let mut increase = 0u64;
             let mut previous: Option<u64> = None;
             let mut total = 0u64;
-            for value in series.values() {
+            let mut in_quiet = false;
+            for (at, value) in &series {
+                // 样本键是**毫秒**（上面按 `×1000` 归一过），窗口是秒。
+                let in_window = quiet.is_some_and(|(start, end)| {
+                    *at >= start.saturating_mul(1000) && *at <= end.saturating_mul(1000)
+                });
+                if in_window {
+                    // 维护窗口：不计增量，也不留基线（重启前后的跳变全在这里）。
+                    in_quiet = true;
+                    previous = None;
+                    total = *value;
+                    continue;
+                }
+                if in_quiet {
+                    // 窗口后的第一个样本只做新基线：它与窗口前的差值都发生在窗口里。
+                    in_quiet = false;
+                    previous = Some(*value);
+                    total = *value;
+                    continue;
+                }
                 if let Some(prev) = previous {
                     increase += if *value >= prev {
                         value - prev

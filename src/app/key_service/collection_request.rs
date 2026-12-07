@@ -5,10 +5,12 @@
 //!
 //! ## 为什么 `service_key` 能从关键服务记录里推出来
 //!
-//! agentd 的凭据 key 由它自己的自探决定（容器是 `container-<容器名>`、宿主是 `port-<port>`）；
-//! 关键服务记录里正好有这两样东西：
+//! agentd 的凭据 key 由**唯一一处**规则决定（`wist_contracts::credential`）：
+//! k8s `pod-<ns>-<pod>`、容器 `container-<容器名>`（拿不到名字退 `container-<id>`）、
+//! 宿主 `port-<port>`。关键服务记录里正好有这几样线索：
 //!
-//! - 容器锚点 → 容器名（`evidence` 里的 `container=<name>`）；
+//! - pod 归属 → `evidence` 里的 `k8s=<namespace>/<pod>`；
+//! - 容器锚点 → `evidence` 里的 `container=<name>`；
 //! - 宿主实例 → `endpoints` 里的监听端口。
 //!
 //! 因此网关**不需要**再向 agent 要一遍 key，也不需要让调用方填容器 / 地址。
@@ -22,6 +24,7 @@ use wist_contracts::action_plan::{
     ActionPlan, ActionPlanConstraints, ActionPlanMeta, ActionPlanProgram, ActionPlanStep,
     ActionPlanTarget, ApprovalMode, RiskLevel, STEP_KIND_INVOKE,
 };
+use wist_contracts::credential::{CredentialIdentity, resolve_credential_key};
 use wist_contracts::key_service::service_type;
 
 use super::lifecycle::InstanceRecord;
@@ -65,6 +68,9 @@ pub fn engine_for(service_type: &str) -> Option<Engine> {
 }
 
 /// 关键服务记录 → agentd 的凭据 key。推不出来就 `None`（调用方回 409，不猜）。
+///
+/// 与 agentd 用**同一个**推导函数（`wist_contracts::credential::resolve_credential_key`）：
+/// 两边各自抄一份规则，漂移一次现场就是「已开通但永远采不到」。
 pub fn service_key_for(record: &InstanceRecord) -> Option<String> {
     if let Some(key) = container_credential_key(record) {
         return Some(key);
@@ -84,11 +90,15 @@ pub fn service_key_for(record: &InstanceRecord) -> Option<String> {
                 .find(|endpoint| endpoint.protocol.eq_ignore_ascii_case("tcp"))
                 .map(|endpoint| endpoint.port)
         })?;
-    Some(format!("port-{port}"))
+    resolve_credential_key(&CredentialIdentity {
+        host_port: Some(port),
+        ..Default::default()
+    })
+    .map(|resolved| resolved.key)
 }
 
-/// 容器实例在 agentd 侧的凭据身份：`container-<容器名>`（容器没有名字时退回容器 ID，
-/// 与 agentd 的 `discover_container_name` 一致）。`None` = 不是容器实例。
+/// 容器实例在 agentd 侧的凭据身份：`pod-<ns>-<pod>` / `container-<容器名>`
+/// （名字拿不到时退回容器 ID）。`None` = 不是容器实例。
 pub(crate) fn container_credential_key(record: &InstanceRecord) -> Option<String> {
     let container_id = record
         .service
@@ -96,9 +106,19 @@ pub(crate) fn container_credential_key(record: &InstanceRecord) -> Option<String
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())?;
-    // agentd 的容器身份是 **容器名**，不是容器 ID：容器重建后 ID 会变，名字是部署者固定下来的。
-    let identity = container_name_of(record).unwrap_or(container_id);
-    Some(sanitize_credential_key(&format!("container-{identity}")))
+    // agentd 的容器身份是 **容器名 / pod**，不是容器 ID：容器重建后 ID 会变，名字是部署者固定下来的。
+    let (k8s_namespace, k8s_pod) = match pod_of(record) {
+        Some((namespace, pod)) => (Some(namespace), Some(pod)),
+        None => (None, None),
+    };
+    resolve_credential_key(&CredentialIdentity {
+        k8s_namespace,
+        k8s_pod,
+        container_name: container_name_of(record),
+        container_id: Some(container_id),
+        ..Default::default()
+    })
+    .map(|resolved| resolved.key)
 }
 
 /// 容器名：`KeyService::evidence` 里的 `container=<name>`（提取时由
@@ -112,28 +132,17 @@ pub(crate) fn container_name_of(record: &InstanceRecord) -> Option<&str> {
     })
 }
 
-/// agentd 的凭据目录名规则：小写、只留 `[a-z0-9-]`、连续分隔合并成一个 `-`、去掉尾部 `-`。
+/// pod 归属：`KeyService::evidence` 里的 `k8s=<namespace>/<pod>`。
 ///
-/// **必须**与 agentd 的 `discovery::db_source::sanitize_key` 同规则：名字对不上会写成
-/// `container-My_PG`，而采集器读的是 `container-my-pg` —— 现场表现就是「已开通但读不到密码文件」。
-fn sanitize_credential_key(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_dash = true;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    let out = out.trim_end_matches('-').to_string();
-    if out.is_empty() {
-        "unknown".to_string()
-    } else {
-        out
-    }
+/// 与 agentd 的 `pod-<namespace>-<pod>` 同一口径。只有一半（缺 namespace / 缺 pod）
+/// 一律当作没有 —— 半截归属会算出一个谁也不认的 key。
+pub(crate) fn pod_of(record: &InstanceRecord) -> Option<(&str, &str)> {
+    record.service.evidence.iter().find_map(|entry| {
+        let (namespace, pod) = entry.strip_prefix("k8s=")?.split_once('/')?;
+        let namespace = namespace.trim();
+        let pod = pod.trim();
+        (!namespace.is_empty() && !pod.is_empty()).then_some((namespace, pod))
+    })
 }
 
 /// 从一份计划里取回绑定的关键服务 key（只有采集开通计划才有）。
@@ -348,6 +357,46 @@ mod tests {
     fn an_old_container_record_without_evidence_falls_back_to_the_container_id() {
         // 0.17.2 之前的记录没有 `container=` 行；agentd 拿不到名字时也用容器 ID 当名字。
         let record = record("postgres", Some("abc123"), 5432);
+        assert_eq!(
+            service_key_for(&record).as_deref(),
+            Some("container-abc123")
+        );
+    }
+
+    #[test]
+    fn a_k8s_pod_key_matches_what_agentd_derives() {
+        // agentd 对 pod 里的库用 `pod-<ns>-<pod>`；网关必须从 `k8s=` 证据得到同一个值，
+        // 否则「已授权」在页面上永远是未采。
+        let mut record = record("mysql", Some("abc123"), 3306);
+        record.service.evidence = vec![
+            "container=mysql".to_string(),
+            "k8s=prod/mysql-0".to_string(),
+        ];
+        assert_eq!(
+            service_key_for(&record).as_deref(),
+            Some("pod-prod-mysql-0"),
+            "pod 归属比容器名优先，且与 agentd 同一口径"
+        );
+    }
+
+    #[test]
+    fn a_half_pod_evidence_is_ignored() {
+        for evidence in ["k8s=prod", "k8s=/mysql-0", "k8s=prod/", "k8s=/"] {
+            let mut record = record("mysql", Some("abc123"), 3306);
+            record.service.evidence = vec!["container=mysql".to_string(), evidence.to_string()];
+            assert_eq!(
+                service_key_for(&record).as_deref(),
+                Some("container-mysql"),
+                "{evidence} 不能被当成完整的 pod 归属"
+            );
+        }
+    }
+
+    /// 容器名安全化后为空（纯标点）时不能拼出 `container` 这种共用目录。
+    #[test]
+    fn an_unusable_container_name_falls_back_to_the_container_id() {
+        let mut record = record("mysql", Some("abc123"), 3306);
+        record.service.evidence.push("container=___".to_string());
         assert_eq!(
             service_key_for(&record).as_deref(),
             Some("container-abc123")

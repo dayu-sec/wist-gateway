@@ -104,7 +104,7 @@ listen_addr = "127.0.0.1:3001"
 # ── 执行计划的审批与签发（响应能力 B 线）──
 # 网关用这把 **Ed25519 私钥**给审批通过的计划签 attestation；被管端用对应公钥本地验签
 # （agentd 的 `[attestation] trusted_keys`）。**不配 = 不签发**：审批端点回 503
-# `plan_signing_unavailable`，不做“跳过签名”的降级（一份没签名的计划在 enforced 机器上会被拒）。
+# `plan_signing_unavailable`，不做“跳过签名”的降级（一份没签名的计划在 agentd 上会被验签拒掉）。
 #
 # 生成（私钥只留在控制面，**不要**拷到被管机）：
 #   openssl genpkey -algorithm ed25519 -out state/plan-signing.key

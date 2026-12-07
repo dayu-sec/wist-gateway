@@ -244,8 +244,8 @@ impl<'a> KeyServiceList<'a> {
 /// 这个实例在 agentd 侧可能的采集目标身份（`target_ref`）。
 ///
 /// 口径与 agentd 的 `PgInstanceEntry::instance()` / `MysqlInstanceEntry::instance()` 一致：
-/// 宿主 `<type>:<host>:<port>`，容器 `<type>:container-<容器名>`。它俩都不是本模块
-/// 另起的命名 —— 改那边就要同步这里。
+/// 宿主 `<type>:<host>:<port>`，容器 `<type>:pod-<ns>-<pod>` / `<type>:container-<名字>`。
+/// 它俩都不是本模块另起的命名 —— 改那边就要同步这里。
 fn target_refs_of(record: &InstanceRecord) -> Vec<String> {
     let service_type = record.service.service_type.as_str();
     let mut refs: Vec<String> = Vec::new();

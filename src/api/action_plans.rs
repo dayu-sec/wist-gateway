@@ -116,9 +116,9 @@ pub async fn dispatch_agent_plan(
     // 带签发证明的计划只能由**网关自己**签发后下发（审批流 / 授权单），不能接受客户端自带。
     //
     // 为什么：网关没有信任锚（那是 agentd 的），所以它无法验证一份证明的真假 —— 如果这里
-    // 照单全收，任何人都能自己造一个 `attestation` 绕过授权，然后靠 `enforced = false` 的
-    // 机器放行。真正「已签发」的计划走 `enqueue_plan`（`issue_approval` / 授权单放行），
-    // 不经过这个端点。
+    // 照单全收，任何人都能自己造一个 `attestation` 绕过授权；agentd 会验签失败，
+    // 但网关本身也不该把这种计划放进队列。真正「已签发」的计划走 `enqueue_plan`
+    // （`issue_approval` / 授权单放行），不经过这个端点。
     if plan.attestation.is_some() {
         return ApiError::bad_request(
             codes::ACTION_PLAN_INVALID,
