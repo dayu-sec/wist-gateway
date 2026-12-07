@@ -3,6 +3,29 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.72.1-alpha] - 2026-12-07
+
+**开通成功回执终于能把实例置为「已授权」（以前是一直静默失效）。**
+
+### 修复（回执与审批单的 join 用错了摘要）
+
+- `grant_provisioned_key_service` 拿 agentd 上报的 `plan_digest` 去比审批单的
+  `plan_digest`：前者是 agentd 本地去重用的 `wist_shared::integrity::digest_json`
+  （`fnv64:…`），后者是 `wist_contracts::action_plan::plan_digest`
+  （`plan-v1:sha256:…`）—— 两侧**永远不相等**，于是每次开通成功都静默 no-op。
+- 现改为用 `action_id` 对（网关铸计划时写入、命令与回执都带着它，且已用于结单）。
+- 现场症状：凭据已落地、`MetricsCollectionRecovered` 也打了，实例却一直 `grant=none` /
+  `intent=off`，页面停在「已开通 · 等待上报」—— 逐目标采集结果在 `intent=off` 时会被
+  有意隐藏，所以看起来像“从未上报”。
+- 新增两条用例：开通计划成功回执必须写 `granted`（回执摘要故意用 `fnv64:` 形状）；
+  普通处置计划的成功回执不得写任何授权。
+
+### 存量现场
+
+- 已经签发并执行成功、但卡在「未授权」的实例不会自动回补（回执已 ack）。
+  对它们做一次实例级「授权」即可（`POST /api/v1/admin/key-services/grants`
+  `{"keys":[...],"action":"grant"}`），采集会立刻开始上报。
+
 ## [0.72.0-alpha] - 2026-12-07
 
 **凭据目录口径升级（容器 ID → 容器名）不再是「一台台重新授权」。**
