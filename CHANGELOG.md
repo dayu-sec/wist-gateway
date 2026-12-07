@@ -3,6 +3,35 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.72.0-alpha] - 2026-12-07
+
+**凭据目录口径升级（容器 ID → 容器名）不再是「一台台重新授权」。**
+
+### 新增（重新申请授权）
+
+- 关键服务列表新增 `migration`：实例的凭据目录换过口径时，带出历史单的
+  `from_credential_key` 与 `approval_id`。页面上可以据此把「申请采集」叫成「重新申请授权」。
+- 迁移过来的实例发起申请时，计划自动带 `rotate_existing = true`：历史那张**已签发**的
+  单说明库里那个 `wist-probe` 是本链路建的、旧目录已经没人读了。不认这段历史，重投会被
+  当成「首次开通」→ apply 撞「账号已存在」—— 用户点一次、批一次、签一次还是不通。
+- 首次开通的判定没有放宽：没有历史（或历史单只是 `pending`）时仍是 `rotate_existing = false`，
+  不会去接管一个人类/其它工具建的 `wist-probe`。
+- 申请时打 `event=CollectionReauthorizeMigrated`，带上旧目录与旧单号，便于事后追溯。
+
+### 修复（服务 key 迁移后残留两条）
+
+- 同一个库换 key 形状后会先以旧 key、再以新 key 出现。旧的那条不再按慢减倒计时陪着耗
+  （默认 `288+12=300` 轮；按小时级的快照周期就是十来天），而是**新 key 一在场立即可淘汰**：
+  依据只有「同一主机 + 同一服务类型 + 同一容器」。同一个容器里的 MySQL 与 PostgreSQL
+  是两个库，不会互相顶掉。
+- 注册表调和日志加上 `superseded` 计数（`event=KeyServiceRegistryReconciled`）。
+
+### 升级注意
+
+- 需要宿主侧 `wist-agentd` ≥ `0.58.0-alpha`（容器名口径）。
+- 存量站点升级后：容器里的库会以新 key 重新出现，旧的重复行会自动消失；对新条目做一次
+  「申请采集」+ 审批签发即可重新投放凭据（会自动轮换旧的 `wist-probe` 密码）。
+
 ## [0.71.0-alpha] - 2026-12-07
 
 **新装机器不再带「发现开关」；关键服务的凭据身份与 agentd 用同一份实现。**
