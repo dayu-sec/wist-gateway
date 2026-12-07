@@ -1247,6 +1247,54 @@ mod tests {
         assert_eq!(observed.status, "succeeded");
     }
 
+    /// k8s 里的 Kafka：网关按 **pod 身份**（`k8s=` 证据优先）算 ref，agentd 必须报同一个。
+    ///
+    /// 这条是跨仓契约的消费端：agentd 曾经只报 `kafka:container-<容器名>`，两边永不相等，
+    /// 现场表现是「采集面采集正常、实例永远未采·待下发」（3 台 k8s 节点上的 kafka）。
+    #[test]
+    fn a_k8s_kafka_instance_joins_the_pod_identity() {
+        let mut record = record(Some("kafka"), "0.0.0.0", 9092);
+        record.service.service_type = "kafka".to_string();
+        record.service.key = "host-a::kafka::kafka".to_string();
+        // 容器只在集群网络里，没有宿主端点；身份只能从证据里的 `k8s=` 推。
+        record.service.endpoints.clear();
+        record.service.evidence = vec![
+            "container=kafka".to_string(),
+            "k8s=default/kafka-controller-0".to_string(),
+            "identity=image:kafka".to_string(),
+        ];
+        let agent = agent_with(vec![
+            target("kafka:pod-default-kafka-controller-0", "succeeded", None),
+            // 集群级目标（离线分区等）不属于任何实例，不应被 join。
+            target("kafka:YrPzqa2CUmWgQ71CjNnL8w", "succeeded", None),
+        ]);
+
+        let observed = observed_collection_of(&record, Some(&agent))
+            .expect("k8s 上的 kafka 必须能 join 到 pod 身份");
+        assert_eq!(observed.status, "succeeded");
+    }
+
+    /// 只报容器名**不应该**被当成同一个实例。
+    ///
+    /// 这一条同时也是「不要给 k8s 实例加 `container-<名字>` 兜底 ref」的理由：
+    /// 同一台机上不同 namespace 的同名容器（如两个 `kafka`）会被贴成同一个实例。
+    #[test]
+    fn a_k8s_instance_is_not_joined_by_the_container_name_ref() {
+        let mut record = record(Some("kafka"), "0.0.0.0", 9092);
+        record.service.service_type = "kafka".to_string();
+        record.service.endpoints.clear();
+        record.service.evidence = vec![
+            "container=kafka".to_string(),
+            "k8s=default/kafka-controller-0".to_string(),
+        ];
+        let agent = agent_with(vec![target("kafka:container-kafka", "succeeded", None)]);
+
+        assert!(
+            observed_collection_of(&record, Some(&agent)).is_none(),
+            "k8s 实例不能被容器名口径 join（同名容器会串实例）"
+        );
+    }
+
     /// 容器没有发布端口（只在 docker 网络里）也「可达」：agentd 读 `/proc/<pid>/net`
     /// 拿容器 IP 直采。页面必须与 `collection::probeable` 同口径，
     /// 否则会出现「页面说能采、采集面却不开」。
