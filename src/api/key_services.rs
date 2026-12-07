@@ -646,8 +646,9 @@ pub(crate) fn grant_key_service(state: &ApiState, key: &str) -> std::io::Result<
 
 /// `POST /api/v1/admin/key-services/collection-requests`
 ///
-/// 采集授权不再直接写 `grants.json`：先编一份 `db.provision.apply` 计划，
-/// 走既有审批 / 签发；计划成功入队后由 `issue_approval` 把实例置为 `granted`。
+/// 采集授权不再直接写 `grants.json`：先编一份 `db.provision.apply` 计划，走既有审批 /
+/// 签发；**回执成功**（账号与密码已经真正落地）时由 `report_action_result`
+/// 把实例置为 `granted`。
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectionRequest {

@@ -19529,6 +19529,147 @@ async fn a_migrated_instance_reports_where_it_came_from() {
     assert_eq!(service["migration"]["approval_id"], "apv-legacy");
 }
 
+/// 开通计划的**成功回执**要把实例置为 `granted`。
+///
+/// 现场症状：凭据已经落地、采集也跑起来了，实例却一直停在「未授权」，页面显示
+/// 「已开通 · 等待上报」—— 因为这段匹配曾经拿 agentd 的 `fnv64:` 摘要去比审批单里的
+/// `plan-v1:sha256:` 摘要，永远不相等，于是静默 no-op（`intent=off` 时逐目标采集结果
+/// 会被有意隐藏，所以看起来就是“从未上报”）。
+#[tokio::test]
+async fn a_succeeded_provision_result_grants_the_key_service() {
+    use crate::app::key_service::collection_request;
+    use crate::app::key_service::lifecycle::{CollectionIntent, Grant, LifecycleStage};
+    use crate::app::key_service::manual::ManualGrants;
+
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+
+    // 一张**已签发**的开通审批单：计划里带着 key_service / credential_key 两个 selector。
+    let record = key_instance(
+        &agent_id,
+        "postgres",
+        5432,
+        Grant::None,
+        LifecycleStage::Candidate,
+        CollectionIntent::Off,
+    );
+    let plan = collection_request::build_plan(
+        &record,
+        collection_request::target_for(&agent_id, None, "node-a", None, "linux", "x86_64"),
+        "tenant-default",
+        "env-default",
+        "admin:test",
+        None,
+        true,
+        chrono::Utc::now(),
+        600,
+    )
+    .expect("plan");
+    let action_id = plan.meta.action_id.clone();
+    let plan_json = serde_json::to_string(&plan).expect("plan json");
+    env.store_handle
+        .insert_action_approval(&crate::infra::StoredActionApproval {
+            approval_id: "apv-prov-1".to_string(),
+            agent_id: agent_id.clone(),
+            // 审批单的摘要是 `plan-v1:sha256:…`，与 agentd 上报的形状**不同**。
+            plan_digest: "plan-v1:sha256:whatever".to_string(),
+            risk_level: "R2".to_string(),
+            requested_by: "admin:test".to_string(),
+            reason: None,
+            requested_at: "2026-12-07T00:00:00Z".to_string(),
+            plan_json: plan_json.clone(),
+            required_approvers: 1,
+            status: "issued".to_string(),
+            approved_at: Some("2026-12-07T00:00:00Z".to_string()),
+            expires_at: "2026-12-08T00:00:00Z".to_string(),
+            issued_plan_json: Some(plan_json),
+        })
+        .await
+        .expect("insert approval");
+
+    let report = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/action-results",
+        Some(&agent_id),
+        &ReportActionResult::new(
+            "rep-prov-1".to_string(),
+            action_id.clone(),
+            1,
+            FinalStatus::Succeeded,
+            "exec-prov-1".to_string(),
+            // agentd 上报的是它本地去重用的摘要。
+            "fnv64:86a64e5276cee037".to_string(),
+            agent_id.clone(),
+            "node-a".to_string(),
+            ResultAttestation {
+                result_digest: "sha256:test".to_string(),
+                signature: "test-signature".to_string(),
+                issued_by: agent_id.clone(),
+                attested_at: DateTime::now().to_chrono().to_rfc3339(),
+            },
+            DateTime::now().to_chrono().to_rfc3339(),
+            ActionResult::new(
+                action_id.clone(),
+                "exec-prov-1".to_string(),
+                FinalStatus::Succeeded,
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(report.status(), StatusCode::ACCEPTED);
+
+    let grants = ManualGrants::load(&env.config.key_service.state_dir);
+    assert_eq!(
+        grants.get(&record.service.key),
+        Some(Grant::Granted),
+        "开通成功回执必须把实例置为已授权，否则页面永远停在「已开通 · 等待上报」"
+    );
+}
+
+/// 非开通计划（没有 `key_service` selector）的成功回执不写任何授权。
+#[tokio::test]
+async fn an_ordinary_action_result_never_grants_a_key_service() {
+    use crate::app::key_service::manual::ManualGrants;
+
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+
+    let report = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/action-results",
+        Some(&agent_id),
+        &ReportActionResult::new(
+            "rep-cleanup-1".to_string(),
+            "act-cleanup-1".to_string(),
+            1,
+            FinalStatus::Succeeded,
+            "exec-cleanup-1".to_string(),
+            "fnv64:00".to_string(),
+            agent_id.clone(),
+            "node-a".to_string(),
+            ResultAttestation {
+                result_digest: "sha256:test".to_string(),
+                signature: "test-signature".to_string(),
+                issued_by: agent_id.clone(),
+                attested_at: DateTime::now().to_chrono().to_rfc3339(),
+            },
+            DateTime::now().to_chrono().to_rfc3339(),
+            ActionResult::new(
+                "act-cleanup-1".to_string(),
+                "exec-cleanup-1".to_string(),
+                FinalStatus::Succeeded,
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(report.status(), StatusCode::ACCEPTED);
+
+    let grants = ManualGrants::load(&env.config.key_service.state_dir);
+    assert_eq!(grants.get("agent-node-a::postgres::5432"), None);
+}
+
 #[tokio::test]
 async fn key_service_grant_batch_writes_manual_overrides() {
     let (env, app) = key_services_app(key_services_fixture()).await;

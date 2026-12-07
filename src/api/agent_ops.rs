@@ -1056,7 +1056,7 @@ async fn store_action_result(state: &ApiState, input: &ReportActionResult) -> Re
     // 失败（或没回执）则保持未授权，不会出现「已授权但采不到」。
     if input.final_status == FinalStatus::Succeeded
         && let Err(err) =
-            grant_provisioned_key_service(state, &input.agent_id, &input.plan_digest).await
+            grant_provisioned_key_service(state, &input.agent_id, &input.action_id).await
     {
         // 结果已落库、命令也已结单；但授权没写下去。回 5xx 让 agent 重发，
         // 重发会幂等地再试一次授权（结果与结单都不会重复生效）。
@@ -1077,12 +1077,20 @@ async fn store_action_result(state: &ApiState, input: &ReportActionResult) -> Re
 
 /// 开通计划的成功回执 → 把关键服务置为 `granted`。
 ///
-/// 用 `plan_digest` 找回审批单（审批原文里带着 `target.selectors.key_service`）。
+/// 用 `action_id` 找回审批单（审批原文里带着 `target.selectors.key_service`）。
 /// 只处理**带这个 selector** 的计划：普通的处置计划不受影响。
+///
+/// 为什么不用 `plan_digest`：它们不是同一个东西。审批单存的是
+/// `wist_contracts::action_plan::plan_digest`（`plan-v1:sha256:…`），而 agentd 上报的是
+/// 它本地去重用的 `wist_shared::integrity::digest_json`（`fnv64:…`）—— 两侧永远不相等，
+/// 匹配就成了静默 no-op：凭据已经落地、采集也跑起来了，实例却一直停在「未授权」，
+/// 页面显示「已开通 · 等待上报」（`intent=off` 时逐目标结果会被有意隐藏）。
+/// `action_id` 是两侧真正共享的字节：网关编计划时铸、命令与回执都带着它，
+/// 且已用于结单（`settle_action_plan_command`）。
 async fn grant_provisioned_key_service(
     state: &ApiState,
     agent_id: &str,
-    plan_digest: &str,
+    action_id: &str,
 ) -> Result<(), String> {
     let approvals = state
         .store
@@ -1090,9 +1098,6 @@ async fn grant_provisioned_key_service(
         .await
         .map_err(|err| format!("load approvals: {err}"))?;
     for approval in approvals {
-        if approval.plan_digest != plan_digest {
-            continue;
-        }
         let Some(issued) = approval.issued_plan_json.as_deref() else {
             continue;
         };
@@ -1100,6 +1105,9 @@ async fn grant_provisioned_key_service(
         else {
             continue;
         };
+        if plan.meta.action_id != action_id {
+            continue;
+        }
         let Some(key) = crate::app::key_service::collection_request::key_service_of_plan(&plan)
         else {
             continue;
