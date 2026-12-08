@@ -13,6 +13,7 @@
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -56,6 +57,12 @@ const AGENT_PROJECTION: &str = "SELECT a.agent_id, a.tenant_id, a.environment_id
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    /// 运行时态（纯内存）：心跳/画像/证书、自观测采样、gwlinkd 心跳。
+    ///
+    /// 这些数据默认 30 秒一拍且可从下一次上报重建 —— 落库会让 SQLite 的单写者成为瓶颈
+    /// （曾把正常心跳撞成 `SQLITE_BUSY_SNAPSHOT` / 500），所以由这一层统一接管。
+    /// 详见 [`crate::infra::runtime_plane`]。
+    runtime: Arc<crate::infra::runtime_plane::RuntimePlane>,
 }
 
 /// 删一台 Agent 时要清的 per-agent 表（**子表在前**），与 `delete_agent` 配套。
@@ -162,6 +169,18 @@ impl SqliteStore {
     ///
     /// DSN 形如 `sqlite:/var/lib/wist-gateway/gateway.db` 或 `sqlite::memory:`。
     pub async fn connect(database_url: &str) -> Result<Self, StoreError> {
+        Self::connect_with_runtime(
+            database_url,
+            crate::infra::runtime_plane::RuntimePlane::new(),
+        )
+        .await
+    }
+
+    /// 同一个库，但**运行时态由调用方给定**（多个 store 句柄要共享同一份运行态时用）。
+    pub async fn connect_with_runtime(
+        database_url: &str,
+        runtime: Arc<crate::infra::runtime_plane::RuntimePlane>,
+    ) -> Result<Self, StoreError> {
         let in_memory = database_url.contains(":memory:");
         let options = SqliteConnectOptions::from_str(database_url)
             .map_err(|err| sql_error(err, "invalid sqlite dsn"))?
@@ -184,7 +203,7 @@ impl SqliteStore {
             .map_err(|err| sql_error(err, "run sqlite migrations"))?;
         // 拒绝名单的 GC **不在这里**：它不是「打开库」的职责，而是运行期的周期清扫
         // （见 `api::spawn_revocation_gc_tick`）。只放一处，免得两个触发点各自漂移。
-        Ok(Self { pool })
+        Ok(Self { pool, runtime })
     }
 
     /// 按文件路径打开默认库（父目录会自动创建）。
@@ -195,6 +214,11 @@ impl SqliteStore {
             fs::create_dir_all(parent).source_err(StoreReason::Io, "create sqlite dir")?;
         }
         Self::connect(&format!("sqlite:{}", path.display())).await
+    }
+
+    /// 运行时态（供装配层放进 `ApiState`，以及 `Store::runtime_plane`）。
+    pub fn runtime(&self) -> Arc<crate::infra::runtime_plane::RuntimePlane> {
+        Arc::clone(&self.runtime)
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -389,30 +413,6 @@ fn serialize_work_state_changes(
     }
 }
 
-/// 本机工作视图落一个 TEXT 列（只留最近一份）。
-fn serialize_local_work(
-    value: Option<wist_contracts::local_work::AgentLocalWork>,
-) -> StoreResult<Option<String>> {
-    match value {
-        Some(value) => serde_json::to_string(&value)
-            .map(Some)
-            .source_err(StoreReason::Json, "serialize local work view"),
-        None => Ok(None),
-    }
-}
-
-/// 实际生效的采集输出状态落一个 TEXT 列（只留最近一份），与 `serialize_local_work` 同形。
-fn serialize_uplink_state(
-    value: Option<wist_contracts::agent_uplink::AgentUplinkState>,
-) -> StoreResult<Option<String>> {
-    match value {
-        Some(value) => serde_json::to_string(&value)
-            .map(Some)
-            .source_err(StoreReason::Json, "serialize agent uplink state"),
-        None => Ok(None),
-    }
-}
-
 /// 与 `deserialize_work_state_changes` 同一条取舍：读到坏 JSON 就当「没报过」（`None`），
 /// 不让一列坏数据把「读取 agent」整条路打挂。
 fn deserialize_local_work(
@@ -435,22 +435,6 @@ fn deserialize_uplink_state(
     }
 }
 
-/// 日志能力清单落一个 TEXT 列（只留最近一份），与 `serialize_uplink_state` 同形。
-///
-/// 为什么整块存 JSON 而不是拆列：能力桶会随演进加（`file_inputs` / `multiline_modes` /
-/// `exporters` …），拆成固定列每加一种能力就是一次迁移；而网关**只消费**它，
-/// 不按桶建索引。
-fn serialize_logs_capabilities(
-    value: Option<wist_contracts::capability_report::LogsCapabilities>,
-) -> StoreResult<Option<String>> {
-    match value {
-        Some(value) => serde_json::to_string(&value)
-            .map(Some)
-            .source_err(StoreReason::Json, "serialize agent logs capabilities"),
-        None => Ok(None),
-    }
-}
-
 /// 与 `deserialize_local_work` 同一条取舍：读到坏 JSON 就当「没报过」（`None`）——
 /// 效果是退回契约判据（不多派新能力，也不拿坏数据当依据）。
 fn deserialize_logs_capabilities(
@@ -462,19 +446,6 @@ fn deserialize_logs_capabilities(
     }
 }
 
-/// 调查能力同样整块存 JSON（面会随演进加），只留最近一份。
-fn serialize_investigation_capabilities(
-    value: Option<wist_contracts::capability_report::InvestigationCapabilities>,
-) -> StoreResult<Option<String>> {
-    match value {
-        Some(value) => serde_json::to_string(&value).map(Some).source_err(
-            StoreReason::Json,
-            "serialize agent investigation capabilities",
-        ),
-        None => Ok(None),
-    }
-}
-
 /// 读到坏 JSON 就当「没报过」（`None`）= 网关侧按「不可用」处理（不发注定失败的调查）。
 fn deserialize_investigation_capabilities(
     raw: Option<String>,
@@ -482,18 +453,6 @@ fn deserialize_investigation_capabilities(
     match raw.as_deref() {
         Some(value) if !value.is_empty() => serde_json::from_str(value).ok(),
         _ => None,
-    }
-}
-
-/// 执行能力同样整块存 JSON（opcode 会随演进加），只留最近一份。
-fn serialize_exec_capabilities(
-    value: Option<wist_contracts::capability_report::ExecCapabilities>,
-) -> StoreResult<Option<String>> {
-    match value {
-        Some(value) => serde_json::to_string(&value)
-            .map(Some)
-            .source_err(StoreReason::Json, "serialize agent exec capabilities"),
-        None => Ok(None),
     }
 }
 
@@ -512,18 +471,6 @@ fn deserialize_ip_addresses(raw: Option<String>) -> Vec<String> {
     match raw.as_deref() {
         Some(value) if !value.is_empty() => serde_json::from_str(value).unwrap_or_default(),
         _ => Vec::new(),
-    }
-}
-
-/// 最近一次续签判定落一个 TEXT 列（只留最近一份），与 `serialize_uplink_state` 同形。
-fn serialize_renewal_report(
-    value: Option<wist_api::status::AgentCredentialRenewal>,
-) -> StoreResult<Option<String>> {
-    match value {
-        Some(value) => serde_json::to_string(&value)
-            .map(Some)
-            .source_err(StoreReason::Json, "serialize agent credential renewal"),
-        None => Ok(None),
     }
 }
 
@@ -949,6 +896,10 @@ async fn revoke_active_batch_tokens(
 
 #[async_trait]
 impl Store for SqliteStore {
+    fn runtime_plane(&self) -> Option<Arc<crate::infra::runtime_plane::RuntimePlane>> {
+        Some(Arc::clone(&self.runtime))
+    }
+
     async fn insert_enrollment_token(&self, token: &StoredEnrollmentToken) -> StoreResult<()> {
         let mut tx = self
             .pool
@@ -1316,7 +1267,13 @@ impl Store for SqliteStore {
             .fetch_optional(&self.pool)
             .await
             .map_err(|err| sql_error(err, "select agent"))?;
-        row.as_ref().map(agent_from_row).transpose()
+        let mut agent = row.as_ref().map(agent_from_row).transpose()?;
+        // 运行态只存在内存里（见 `runtime_plane`）：读投影必须在**这一层**叠加上去，
+        // 否则每个调用点都会读到上一次落库的旧值。
+        if let Some(agent) = agent.as_mut() {
+            self.runtime.overlay(agent);
+        }
+        Ok(agent)
     }
 
     async fn agent_exists(&self, agent_id: &str) -> StoreResult<bool> {
@@ -1344,7 +1301,14 @@ impl Store for SqliteStore {
             .fetch_all(&self.pool)
             .await
             .map_err(|err| sql_error(err, "list agents"))?;
-        rows.iter().map(agent_from_row).collect()
+        let mut agents: Vec<StoredAgentRegistration> = rows
+            .iter()
+            .map(agent_from_row)
+            .collect::<StoreResult<_>>()?;
+        for agent in &mut agents {
+            self.runtime.overlay(agent);
+        }
+        Ok(agents)
     }
 
     async fn get_agent_install_package(
@@ -2279,6 +2243,10 @@ impl Store for SqliteStore {
     }
 
     async fn get_gateway_linkd_status(&self) -> StoreResult<Option<StoredGatewayLinkdStatus>> {
+        // 运行态优先；重启后还没收到心跳时回落库里的“上次已知”。
+        if let Some(status) = self.runtime.linkd_status() {
+            return Ok(Some(status));
+        }
         let row = sqlx::query(
             "SELECT setting_id, gateway_id, instance_id, version, gops_version, gx_version, \
              center_endpoint, state, \
@@ -2313,36 +2281,8 @@ impl Store for SqliteStore {
         &self,
         status: &StoredGatewayLinkdStatus,
     ) -> StoreResult<()> {
-        sqlx::query(
-            "INSERT INTO gateway_linkd_status (setting_id, gateway_id, instance_id, version, \
-             gops_version, gx_version, center_endpoint, state, credential_expires_at, \
-             last_center_report_at, last_error, reported_at, received_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
-             ON CONFLICT (setting_id) DO UPDATE SET gateway_id = excluded.gateway_id, \
-             instance_id = excluded.instance_id, version = excluded.version, \
-             gops_version = excluded.gops_version, gx_version = excluded.gx_version, \
-             center_endpoint = excluded.center_endpoint, state = excluded.state, \
-             credential_expires_at = excluded.credential_expires_at, \
-             last_center_report_at = excluded.last_center_report_at, \
-             last_error = excluded.last_error, reported_at = excluded.reported_at, \
-             received_at = excluded.received_at",
-        )
-        .bind(DEFAULT_GATEWAY_LINKD_STATUS_SETTING_ID)
-        .bind(&status.gateway_id)
-        .bind(&status.instance_id)
-        .bind(&status.version)
-        .bind(&status.gops_version)
-        .bind(&status.gx_version)
-        .bind(&status.center_endpoint)
-        .bind(&status.state)
-        .bind(&status.credential_expires_at)
-        .bind(&status.last_center_report_at)
-        .bind(&status.last_error)
-        .bind(&status.reported_at)
-        .bind(&status.received_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| sql_error(err, "upsert gateway linkd status"))?;
+        // 只进内存（gwlinkd 每拍上报，落库是白写）。
+        self.runtime.set_linkd_status(status);
         Ok(())
     }
 
@@ -2352,22 +2292,9 @@ impl Store for SqliteStore {
         state: &str,
         keep_after: i64,
     ) -> StoreResult<()> {
-        // 同一秒重复心跳落在同一行（主键冲突即忽略）——轨迹是「每拍一条」，不是流水账。
-        sqlx::query(
-            "INSERT INTO gateway_linkd_status_history (at_seconds, state) VALUES (?1, ?2) \
-             ON CONFLICT (at_seconds) DO NOTHING",
-        )
-        .bind(at_seconds)
-        .bind(state)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| sql_error(err, "append gateway linkd heartbeat"))?;
-        // 顺手裁掉窗口外的旧行（环形记录：保留量恒定，不会无限增长）。
-        sqlx::query("DELETE FROM gateway_linkd_status_history WHERE at_seconds < ?1")
-            .bind(keep_after)
-            .execute(&self.pool)
-            .await
-            .map_err(|err| sql_error(err, "prune gateway linkd heartbeat"))?;
+        // 只进内存环形（同上）。
+        self.runtime
+            .append_linkd_heartbeat(at_seconds, state, keep_after);
         Ok(())
     }
 
@@ -2375,22 +2302,7 @@ impl Store for SqliteStore {
         &self,
         since_seconds: i64,
     ) -> StoreResult<Vec<StoredGatewayLinkdHeartbeat>> {
-        let rows = sqlx::query(
-            "SELECT at_seconds, state FROM gateway_linkd_status_history \
-             WHERE at_seconds >= ?1 ORDER BY at_seconds ASC",
-        )
-        .bind(since_seconds)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| sql_error(err, "list gateway linkd heartbeats"))?;
-        let mut heartbeats = Vec::with_capacity(rows.len());
-        for row in &rows {
-            heartbeats.push(StoredGatewayLinkdHeartbeat {
-                at_seconds: column!(row, "at_seconds"),
-                state: column!(row, "state"),
-            });
-        }
-        Ok(heartbeats)
+        Ok(self.runtime.linkd_heartbeats_since(since_seconds))
     }
 
     async fn append_gateway_self_state_sample(
@@ -2398,27 +2310,8 @@ impl Store for SqliteStore {
         sample: &StoredGatewaySelfStateSample,
         keep_after: i64,
     ) -> StoreResult<()> {
-        // 同秒重复采样落在同一行（主键冲突即忽略）。
-        sqlx::query(
-            "INSERT INTO gateway_self_state_history \
-             (at_seconds, cpu_percent, memory_bytes, load_1m, online_agents, disk_usage_percent) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (at_seconds) DO NOTHING",
-        )
-        .bind(sample.at_seconds)
-        .bind(sample.cpu_percent)
-        .bind(sample.memory_bytes.map(|bytes| bytes as i64))
-        .bind(sample.load_1m)
-        .bind(sample.online_agents)
-        .bind(sample.disk_usage_percent)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| sql_error(err, "append gateway self state sample"))?;
-        // 顺手裁掉窗口外的旧行（环形记录：保留量恒定）。
-        sqlx::query("DELETE FROM gateway_self_state_history WHERE at_seconds < ?1")
-            .bind(keep_after)
-            .execute(&self.pool)
-            .await
-            .map_err(|err| sql_error(err, "prune gateway self state sample"))?;
+        // 只进内存环形（30 秒一拍的观测值；重后曲线重新开始）。
+        self.runtime.append_self_state(sample, keep_after);
         Ok(())
     }
 
@@ -2426,54 +2319,17 @@ impl Store for SqliteStore {
         &self,
         since_seconds: i64,
     ) -> StoreResult<Vec<StoredGatewaySelfStateSample>> {
-        let rows = sqlx::query(
-            "SELECT at_seconds, cpu_percent, memory_bytes, load_1m, online_agents, \
-             disk_usage_percent FROM gateway_self_state_history \
-             WHERE at_seconds >= ?1 ORDER BY at_seconds ASC",
-        )
-        .bind(since_seconds)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| sql_error(err, "list gateway self state samples"))?;
-        let mut samples = Vec::with_capacity(rows.len());
-        for row in &rows {
-            // SQLite 只有 i64：字节数按 i64 解出来再转回 u64（写入时也是这么下去的）。
-            let memory_bytes: Option<i64> = column!(row, "memory_bytes");
-            samples.push(StoredGatewaySelfStateSample {
-                at_seconds: column!(row, "at_seconds"),
-                cpu_percent: column!(row, "cpu_percent"),
-                memory_bytes: memory_bytes.map(|bytes| bytes as u64),
-                load_1m: column!(row, "load_1m"),
-                online_agents: column!(row, "online_agents"),
-                disk_usage_percent: column!(row, "disk_usage_percent"),
-            });
-        }
-        Ok(samples)
+        Ok(self.runtime.self_state_since(since_seconds))
     }
 
     async fn upsert_agent_certificate_status(
         &self,
         status: &StoredAgentCertificateStatus,
     ) -> StoreResult<()> {
-        let last_renewal_json = serialize_renewal_report(status.last_renewal.clone())?;
-        sqlx::query(
-            "INSERT INTO agent_certificate_status (agent_id, not_after, remaining_seconds, state, \
-             last_renewal_json, reported_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT (agent_id) DO UPDATE SET not_after = excluded.not_after, \
-             remaining_seconds = excluded.remaining_seconds, state = excluded.state, \
-             last_renewal_json = CASE WHEN excluded.last_renewal_json IS NULL \
-             THEN agent_certificate_status.last_renewal_json ELSE excluded.last_renewal_json END, \
-             reported_at = excluded.reported_at",
-        )
-        .bind(&status.agent_id)
-        .bind(&status.not_after)
-        .bind(status.remaining_seconds)
-        .bind(&status.state)
-        .bind(&last_renewal_json)
-        .bind(&status.reported_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| sql_error(err, "upsert agent certificate status"))?;
+        // 只进内存（随心跳上报的观测量，丢了下一拍就回来）。
+        // `last_renewal` 为 `None` 时**保留上一次**：旧 agentd / 本机台账一时读不到时，
+        // 不该把已经看到的续签记录丢掉（与之前那段 `CASE WHEN excluded... IS NULL` 同义）。
+        self.runtime.record_certificate(status);
         Ok(())
     }
 
@@ -2481,6 +2337,10 @@ impl Store for SqliteStore {
         &self,
         agent_id: &str,
     ) -> StoreResult<Option<StoredAgentCertificateStatus>> {
+        // 运行态优先；没有（重启后还没收到第一拍）就回落库里的“上次已知”。
+        if let Some(status) = self.runtime.certificate(agent_id) {
+            return Ok(Some(status));
+        }
         let row = sqlx::query(
             "SELECT agent_id, not_after, remaining_seconds, state, last_renewal_json, reported_at \
              FROM agent_certificate_status WHERE agent_id = ?1",
@@ -2736,12 +2596,16 @@ impl Store for SqliteStore {
         let mut identities = Vec::with_capacity(rows.len());
         for row in &rows {
             let ip_addresses: Option<String> = column!(row, "ip_addresses");
-            identities.push(StoredAgentIdentity {
+            let mut identity = StoredAgentIdentity {
                 agent_id: column!(row, "agent_id"),
                 node_id: column!(row, "node_id"),
                 hostname: column!(row, "hostname"),
                 ip_addresses: deserialize_ip_addresses(ip_addresses),
-            });
+            };
+            // 机器画像（主机名 / node_id / 网卡地址）随心跳只进内存，这里必须补上，
+            // 否则指标端点会拿上一次落库的旧主机名去 join（甚至 join 不到）。
+            self.runtime.overlay_identity(&mut identity);
+            identities.push(identity);
         }
         Ok(identities)
     }
@@ -2774,102 +2638,13 @@ impl Store for SqliteStore {
     }
 
     async fn record_agent_status(&self, update: &AgentStatusUpdate<'_>) -> StoreResult<bool> {
-        // 写事务：见 [`SqliteStore::begin_write`] —— 默认 `BEGIN` 在这里会撞 517（快照失效），
-        // 而 `busy_timeout` 对 517 不生效，于是一条正常的状态上报变成 500。
-        let mut tx = self.begin_write().await?;
-        if !agent_exists_tx(&mut tx, update.agent_id).await? {
-            // 不再静默丢弃：调用方据此返回 404/409。
+        // 运行时态**只进内存**（30 秒一拍）。落库会让 SQLite 的单写者成为瓶颈，并引发
+        // `SQLITE_BUSY_SNAPSHOT` 把正常心跳打成 500 —— 见 `runtime_plane` 的模块文档。
+        // 仍然如实回答“这台 agent 是否存在”：未知 agent 的上报要给上报方看到 404。
+        if !self.agent_exists(update.agent_id).await? {
             return Ok(false);
         }
-
-        let current_instance: Option<String> =
-            sqlx::query_scalar("SELECT current_instance_id FROM agents WHERE agent_id = ?1")
-                .bind(update.agent_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|err| sql_error(err, "select current instance"))?;
-        let instance_id = if update.instance_id.is_empty() {
-            current_instance.clone().unwrap_or_default()
-        } else {
-            update.instance_id.to_string()
-        };
-
-        if !instance_id.is_empty() {
-            let work_state_changes =
-                serialize_work_state_changes(update.work_state_changes.clone())?;
-            let local_work = serialize_local_work(update.local_work.clone())?;
-            let uplink_state = serialize_uplink_state(update.uplink_state.clone())?;
-            let logs_capabilities = serialize_logs_capabilities(update.logs_capabilities.clone())?;
-            let investigation_capabilities =
-                serialize_investigation_capabilities(update.investigation_capabilities.clone())?;
-            let exec_capabilities = serialize_exec_capabilities(update.exec_capabilities.clone())?;
-            // 实例行不存在则新建（Agentd 重启换 boot_id / instance_id 时保留历史）。
-            sqlx::query(
-                "INSERT INTO agent_instances (instance_id, agent_id, boot_id, version, \
-                 started_at, last_seen_at, memory_bytes, cpu_percent, cpu_cores, admin_latency_ms, \
-                 work_state_changes, discovery_policy_version, local_work, uplink_state, \
-                 logs_capabilities, investigation_capabilities, exec_capabilities) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
-                 ON CONFLICT (instance_id) DO UPDATE SET version = excluded.version, \
-                 boot_id = CASE WHEN excluded.boot_id = '' THEN agent_instances.boot_id \
-                 ELSE excluded.boot_id END, \
-                 last_seen_at = excluded.last_seen_at, \
-                 memory_bytes = excluded.memory_bytes, cpu_percent = excluded.cpu_percent, \
-                 cpu_cores = excluded.cpu_cores, \
-                 admin_latency_ms = excluded.admin_latency_ms, \
-                 work_state_changes = excluded.work_state_changes, \
-                 discovery_policy_version = excluded.discovery_policy_version, \
-                 local_work = CASE WHEN excluded.local_work IS NULL \
-                 THEN agent_instances.local_work ELSE excluded.local_work END, \
-                 uplink_state = CASE WHEN excluded.uplink_state IS NULL \
-                 THEN agent_instances.uplink_state ELSE excluded.uplink_state END, \
-                 logs_capabilities = CASE WHEN excluded.logs_capabilities IS NULL \
-                 THEN agent_instances.logs_capabilities ELSE excluded.logs_capabilities END, \
-                 investigation_capabilities = CASE WHEN excluded.investigation_capabilities IS NULL \
-                 THEN agent_instances.investigation_capabilities \
-                 ELSE excluded.investigation_capabilities END, \
-                 exec_capabilities = CASE WHEN excluded.exec_capabilities IS NULL \
-                 THEN agent_instances.exec_capabilities \
-                 ELSE excluded.exec_capabilities END",
-            )
-            .bind(&instance_id)
-            .bind(update.agent_id)
-            .bind(update.boot_id)
-            .bind(update.version)
-            .bind(update.last_seen_at)
-            .bind(to_sql_int(update.memory_bytes))
-            .bind(update.cpu_percent)
-            .bind(update.cpu_cores)
-            .bind(to_sql_int(update.admin_latency_ms))
-            .bind(work_state_changes)
-            .bind(update.discovery_policy_version)
-            .bind(local_work)
-            .bind(uplink_state)
-            .bind(logs_capabilities)
-            .bind(investigation_capabilities)
-            .bind(exec_capabilities)
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| sql_error(err, "upsert agent instance"))?;
-        }
-
-        sqlx::query(
-            "UPDATE agents SET current_instance_id = ?1, updated_at = ?2 WHERE agent_id = ?3",
-        )
-        .bind(if instance_id.is_empty() {
-            None
-        } else {
-            Some(instance_id.as_str())
-        })
-        .bind(update.last_seen_at)
-        .bind(update.agent_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| sql_error(err, "update agent status"))?;
-
-        tx.commit()
-            .await
-            .map_err(|err| sql_error(err, "commit record agent status"))?;
+        self.runtime.record_status(update.agent_id, update);
         Ok(true)
     }
 
@@ -2877,36 +2652,17 @@ impl Store for SqliteStore {
         &self,
         update: &AgentMachineProfileUpdate<'_>,
     ) -> StoreResult<bool> {
-        // 只在字段非空时覆盖：老版本 agentd / 本次没带，都不该把已知的画像擦掉
-        // （与 local_work / uplink_state 同口径）。`ip_addresses` 用 COALESCE：NULL 保持原值。
-        let affected = sqlx::query(
-            "UPDATE agents SET \
-             node_id = CASE WHEN ?2 <> '' THEN ?2 ELSE node_id END, \
-             hostname = CASE WHEN ?3 <> '' THEN ?3 ELSE hostname END, \
-             machine_id = CASE WHEN ?4 <> '' THEN ?4 ELSE machine_id END, \
-             ip_addresses = COALESCE(?5, ip_addresses), \
-             updated_at = ?6 \
-             WHERE agent_id = ?1",
-        )
-        .bind(update.agent_id)
-        .bind(update.node_id)
-        .bind(update.hostname)
-        .bind(update.machine_id)
-        .bind(update.ip_addresses)
-        .bind(update.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| sql_error(err, "update agent machine profile"))?
-        .rows_affected();
-        Ok(affected > 0)
+        // 与心跳同口径：机器画像每 30 秒随心跳一起报，同样只进内存。
+        if !self.agent_exists(update.agent_id).await? {
+            return Ok(false);
+        }
+        self.runtime.record_machine_profile(update);
+        Ok(true)
     }
 
     async fn renew_agent_credential(&self, request: &RenewCredential<'_>) -> StoreResult<bool> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|err| sql_error(err, "begin renew credential"))?;
+        // 同样是“先读后写”：见 `begin_write` 的注释（默认 `BEGIN` 会撞 517）。
+        let mut tx = self.begin_write().await?;
 
         let row = sqlx::query(
             "SELECT a.current_instance_id, c.credential_id, c.token_hash, c.status, \
@@ -2921,7 +2677,14 @@ impl Store for SqliteStore {
         let Some(row) = row else {
             return Ok(false);
         };
-        let current_instance: Option<String> = column!(row, "current_instance_id");
+        // 实例判据**以内存为准**：`agents.current_instance_id` 不再随心跳更新（那是白写），
+        // 而 agentd 重启会换实例号 —— 只看库会把正常续期拒成 401。
+        // 内存里还没有（重启后还没收到第一拍）就回落库里那份。
+        let staged_instance: Option<String> = column!(row, "current_instance_id");
+        let current_instance = self
+            .runtime
+            .instance_id(request.agent_id)
+            .or(staged_instance);
         let credential_id: Option<String> = column!(row, "credential_id");
         let token_hash: Option<String> = column!(row, "token_hash");
         let status: Option<String> = column!(row, "status");
@@ -3000,6 +2763,9 @@ impl Store for SqliteStore {
     }
 
     async fn delete_agent(&self, agent_id: &str) -> StoreResult<bool> {
+        // 运行时态一起清：否则同名重新注册时，页面会先显示上一段生命的数字。
+        // 删前删后各清一次：中间可能夹着一条正在处理的状态上报把它写回来。
+        self.runtime.forget(agent_id);
         let mut tx = self
             .pool
             .begin()
@@ -3040,6 +2806,8 @@ impl Store for SqliteStore {
         tx.commit()
             .await
             .map_err(|err| sql_error(err, "commit delete agent"))?;
+        // 删完再清一次：删库前那次 forget 之后，可能还有一条正在处理的状态上报把它写回来。
+        self.runtime.forget(agent_id);
         Ok(deleted.rows_affected() > 0)
     }
 
@@ -6299,12 +6067,16 @@ mod tests {
         assert_eq!(stored.status, StoredEnrollmentTokenStatus::Expired);
     }
 
+    /// 运行态**不再落库**：状态上报只更新内存，`agent_instances` 保持为空。
+    ///
+    /// 这条同时钉住「未知 agent 仍然返回 false」（上报方要能看到 404）与「最新一拍生效」。
+    /// 背景见 `runtime_plane`。
     #[tokio::test]
-    async fn tracks_instances_per_agent_and_avoids_silent_drop() {
+    async fn status_reports_stay_in_memory_and_never_touch_instance_history() {
         let store = store().await;
         register(&store, "hash-f", "agent-1", "inst-1").await;
 
-        // 未知 Agent 不再静默成功。
+        // 未知 Agent 不静默成功。
         let missing = store
             .record_agent_status(&AgentStatusUpdate {
                 logs_capabilities: None,
@@ -6328,43 +6100,47 @@ mod tests {
             .unwrap();
         assert!(!missing);
 
-        // 同一个 Agent 换 boot/实例：保留两行历史，current 指向最新。
         for (instance_id, seen_at, memory) in [
             ("inst-1", "2026-01-02T00:00:00+00:00", Some(1024u64)),
             ("inst-2", "2026-01-03T00:00:00+00:00", Some(2048u64)),
         ] {
-            let recorded = store
-                .record_agent_status(&AgentStatusUpdate {
-                    logs_capabilities: None,
-                    investigation_capabilities: None,
-                    exec_capabilities: None,
-                    agent_id: "agent-1",
-                    instance_id,
-                    boot_id: "boot-1",
-                    version: "0.2.0",
-                    last_seen_at: seen_at,
-                    memory_bytes: memory,
-                    cpu_percent: Some(1.5),
-                    cpu_cores: None,
-                    admin_latency_ms: Some(7),
-                    discovery_policy_version: None,
-                    work_state_changes: None,
-                    local_work: None,
-                    uplink_state: None,
-                })
-                .await
-                .unwrap();
-            assert!(recorded);
+            assert!(
+                store
+                    .record_agent_status(&AgentStatusUpdate {
+                        logs_capabilities: None,
+                        investigation_capabilities: None,
+                        exec_capabilities: None,
+                        agent_id: "agent-1",
+                        instance_id,
+                        boot_id: "boot-1",
+                        version: "0.2.0",
+                        last_seen_at: seen_at,
+                        memory_bytes: memory,
+                        cpu_percent: Some(1.5),
+                        cpu_cores: None,
+                        admin_latency_ms: Some(7),
+                        discovery_policy_version: None,
+                        work_state_changes: None,
+                        local_work: None,
+                        uplink_state: None,
+                    })
+                    .await
+                    .unwrap()
+            );
         }
 
+        // 读投影看到的是**最新一拍**（内存 overlay）。
         let agent = store.get_agent("agent-1").await.unwrap().expect("agent");
         assert_eq!(agent.instance_id, "inst-2");
         assert_eq!(agent.last_seen_at, "2026-01-03T00:00:00+00:00");
         assert_eq!(agent.last_memory_bytes, Some(2048));
 
+        // 心跳不再写实例历史（注册时那一行不算）：随本次迁移下线，且没有 API 在读它。
         let instances = store.list_agent_instances("agent-1").await.unwrap();
-        assert_eq!(instances.len(), 2);
-        assert_eq!(instances[0].instance_id, "inst-2");
+        assert!(
+            instances.iter().all(|row| row.instance_id != "inst-2"),
+            "心跳不该再落 agent_instances：{instances:?}"
+        );
     }
 
     #[tokio::test]
@@ -7436,6 +7212,215 @@ mod tests {
             .unwrap();
         let agent = store.get_agent("agent-1").await.unwrap().expect("agent");
         assert_eq!(agent.last_discovery_policy_version, Some(0));
+    }
+
+    /// 凭据续期的「实例必须匹配」以**内存**为准。
+    ///
+    /// `agents.current_instance_id` 已不再随心跳更新（那是每 30 秒一次的白写），而 agentd
+    /// 重启会换实例号 —— 只看库会把正常续期拒成 401，把机器锁在门外。
+    #[tokio::test]
+    async fn renewal_accepts_the_instance_reported_in_memory() {
+        let store = store().await;
+        register(&store, "hash-r2", "agent-1", "inst-1").await;
+
+        // agentd 重启后换了实例号：只通过心跳进来，不再落库。
+        store
+            .record_agent_status(&AgentStatusUpdate {
+                logs_capabilities: None,
+                investigation_capabilities: None,
+                exec_capabilities: None,
+                agent_id: "agent-1",
+                instance_id: "inst-2",
+                boot_id: "",
+                version: "0.9.0",
+                last_seen_at: "2026-01-04T00:00:00+00:00",
+                memory_bytes: None,
+                cpu_percent: None,
+                cpu_cores: None,
+                admin_latency_ms: None,
+                discovery_policy_version: None,
+                work_state_changes: None,
+                local_work: None,
+                uplink_state: None,
+            })
+            .await
+            .expect("record status");
+        // 前提：库里那份确实没被心跳改写。
+        let staged: Option<String> =
+            sqlx::query_scalar("SELECT current_instance_id FROM agents WHERE agent_id = 'agent-1'")
+                .fetch_one(store.pool())
+                .await
+                .expect("read staged instance");
+        assert_eq!(
+            staged.as_deref(),
+            Some("inst-1"),
+            "心跳不该再写 current_instance_id"
+        );
+
+        // 完全不相干的实例仍然被拒（闸门没有被放开）。
+        assert!(
+            !store
+                .renew_agent_credential(&RenewCredential {
+                    agent_id: "agent-1",
+                    instance_id: "inst-9",
+                    current_token_hash: Some("cred-hash-agent-1"),
+                    new_credential_id: "cred-x",
+                    new_token_hash: "cred-hash-x",
+                    auth_scheme: "certificate",
+                    issued_at: "2026-02-01T00:00:00+00:00",
+                    expires_at: "2027-01-01T00:00:00+00:00",
+                })
+                .await
+                .expect("renew attempt"),
+            "对不上的实例必须拒绝"
+        );
+
+        // 内存里那个实例（重启后的新实例）必须能续期。
+        assert!(
+            store
+                .renew_agent_credential(&RenewCredential {
+                    agent_id: "agent-1",
+                    instance_id: "inst-2",
+                    current_token_hash: Some("cred-hash-agent-1"),
+                    new_credential_id: "cred-2",
+                    new_token_hash: "cred-hash-2",
+                    auth_scheme: "certificate",
+                    issued_at: "2026-02-01T00:00:00+00:00",
+                    expires_at: "2027-01-01T00:00:00+00:00",
+                })
+                .await
+                .expect("renew"),
+            "重启后的新实例必须能续期"
+        );
+    }
+
+    /// 网卡地址被上报成空数组时要**清空**（旧 SQL 的 `COALESCE` 语义：有值就盖）。
+    #[tokio::test]
+    async fn an_empty_address_list_clears_the_known_addresses() {
+        let store = store().await;
+        register(&store, "hash-a2", "agent-1", "inst-1").await;
+
+        store
+            .record_agent_machine_profile(&AgentMachineProfileUpdate {
+                agent_id: "agent-1",
+                node_id: "node-1",
+                hostname: "host-1",
+                machine_id: "mid-1",
+                ip_addresses: Some(r#"["en0 10.0.0.5/24"]"#),
+                updated_at: "2026-01-02T00:00:00+00:00",
+            })
+            .await
+            .expect("profile");
+        assert_eq!(
+            store
+                .get_agent("agent-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .ip_addresses,
+            vec!["en0 10.0.0.5/24".to_string()]
+        );
+
+        // 网卡都拔了：`[]` 是个值，不是“没带”。
+        store
+            .record_agent_machine_profile(&AgentMachineProfileUpdate {
+                agent_id: "agent-1",
+                node_id: "",
+                hostname: "",
+                machine_id: "",
+                ip_addresses: Some("[]"),
+                updated_at: "2026-01-02T00:01:00+00:00",
+            })
+            .await
+            .expect("profile");
+        assert!(
+            store
+                .get_agent("agent-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .ip_addresses
+                .is_empty(),
+            "空数组必须清掉旧地址"
+        );
+    }
+
+    /// 重启后（运行态为空）页面看到的是**库里那份上次已知**，而不是空白。
+    ///
+    /// 同时把“库里的那份是什么”钉住：它是**注册时**的快照，不是进程里最后一次上报
+    /// （心跳只进内存，已随进程消失）。
+    #[tokio::test]
+    async fn a_restart_falls_back_to_the_last_persisted_snapshot() {
+        let (before_restart, path) = file_store("cold").await;
+        register(&before_restart, "hash-c2", "agent-1", "inst-1").await;
+
+        let mut reported = status_update();
+        reported.version = "v-reported";
+        reported.last_seen_at = "2026-05-05T00:00:00+00:00";
+        before_restart
+            .record_agent_status(&reported)
+            .await
+            .expect("record status");
+        // 同一个进程里读：看到的是内存里的最新值。
+        assert_eq!(
+            before_restart
+                .get_agent("agent-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            "v-reported"
+        );
+
+        // 另一个 store 句柄（带一份空运行态）= 重启后的网关。
+        let after_restart = SqliteStore::connect_path(&path)
+            .await
+            .expect("reopen store");
+        let agent = after_restart
+            .get_agent("agent-1")
+            .await
+            .expect("get")
+            .expect("agent");
+        assert_eq!(agent.instance_id, "inst-1");
+        assert_eq!(
+            agent.version, "0.1.0",
+            "重启后看到的是注册时那份快照，不是进程里最后的上报"
+        );
+        assert_ne!(
+            agent.last_seen_at, "2026-05-05T00:00:00+00:00",
+            "重启后不该凭空看到上一段进程的 last_seen"
+        );
+
+        before_restart.pool().close().await;
+        after_restart.pool().close().await;
+        drop_file_db(&path);
+    }
+
+    /// 指标端点的身份投影也要叠加内存里的机器画像（否则会拿旧主机名去 join）。
+    #[tokio::test]
+    async fn identities_include_the_machine_profile_from_memory() {
+        let store = store().await;
+        register(&store, "hash-i2", "agent-1", "inst-1").await;
+        store
+            .record_agent_machine_profile(&AgentMachineProfileUpdate {
+                agent_id: "agent-1",
+                node_id: "node-mem",
+                hostname: "host-mem",
+                machine_id: "mid-mem",
+                ip_addresses: Some(r#"["en0 10.0.7.7/24"]"#),
+                updated_at: "2026-01-02T00:00:00+00:00",
+            })
+            .await
+            .expect("profile");
+
+        let identities = store.list_agent_identities().await.expect("identities");
+        let identity = identities
+            .iter()
+            .find(|identity| identity.agent_id == "agent-1")
+            .expect("identity");
+        assert_eq!(identity.hostname, "host-mem");
+        assert_eq!(identity.node_id, "node-mem");
+        assert_eq!(identity.ip_addresses, vec!["en0 10.0.7.7/24".to_string()]);
     }
 
     #[tokio::test]

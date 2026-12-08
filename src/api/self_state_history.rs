@@ -13,7 +13,7 @@ use std::time::Duration;
 use axum::{
     Json,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -49,13 +49,11 @@ pub fn spawn_self_state_sample_tick(state: ApiState) {
                 online_agents: snapshot.online_agents,
                 disk_usage_percent: snapshot.disk_usage_percent,
             };
-            if let Err(err) = state
-                .store
-                .append_gateway_self_state_sample(&sample, at_seconds - HISTORY_RETENTION_SECONDS)
-                .await
-            {
-                log::warn!("warn append gateway self state sample failed: {err}");
-            }
+            // **只进内存环形**：这是每 30 秒一拍的观测值，落库只会把 SQLite 的单写者占满
+            // （见 `infra::runtime_plane`）。重启后曲线重新开始。
+            state
+                .runtime_plane
+                .append_self_state(&sample, at_seconds - HISTORY_RETENTION_SECONDS);
         }
     });
 }
@@ -107,32 +105,22 @@ pub async fn admin_view_gateway_self_state_history(
         .unwrap_or(DEFAULT_HISTORY_WINDOW_SECONDS)
         .clamp(60, HISTORY_RETENTION_SECONDS);
     let since_seconds = chrono::Utc::now().timestamp() - window_seconds;
-    match state
-        .store
-        .list_gateway_self_state_samples(since_seconds)
-        .await
-    {
-        Ok(samples) => Json(GatewaySelfStateHistoryView {
-            window_seconds,
-            samples: samples
-                .into_iter()
-                .map(|sample| GatewaySelfStateSampleView {
-                    at: sample.at_seconds,
-                    cpu_percent: sample.cpu_percent,
-                    memory_bytes: sample.memory_bytes,
-                    load_1m: sample.load_1m,
-                    online_agents: sample.online_agents,
-                    disk_usage_percent: sample.disk_usage_percent,
-                })
-                .collect(),
-        })
-        .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to read gateway self state history: {err}"),
-        )
-            .into_response(),
-    }
+    let samples = state.runtime_plane.self_state_since(since_seconds);
+    Json(GatewaySelfStateHistoryView {
+        window_seconds,
+        samples: samples
+            .into_iter()
+            .map(|sample| GatewaySelfStateSampleView {
+                at: sample.at_seconds,
+                cpu_percent: sample.cpu_percent,
+                memory_bytes: sample.memory_bytes,
+                load_1m: sample.load_1m,
+                online_agents: sample.online_agents,
+                disk_usage_percent: sample.disk_usage_percent,
+            })
+            .collect(),
+    })
+    .into_response()
 }
 
 #[cfg(test)]

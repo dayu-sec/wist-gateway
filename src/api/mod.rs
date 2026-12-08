@@ -267,6 +267,11 @@ pub struct ApiState {
     /// **只挂进程内存、不落 DB**：待办是**一次性**的过路（gwlinkd 拉到即消费，并把它写进自己的
     /// `gwlinkd.toml` 作为持久记录），网关重启即丢 —— 丢了重提即可，无需持久化。
     pub link_request: Arc<Mutex<Option<link_request::LinkRequest>>>,
+    /// **运行时态**（纯内存）：agent 心跳/画像/证书、网关自观测采样、gwlinkd 心跳。
+    ///
+    /// 这些数据每 30 秒改写一次且可重建，落库会让 SQLite 的单写者成为瓶颈（曾把正常心跳
+    /// 撞成 500，见 `infra::runtime_plane` 的模块文档）。决定与身份仍在 `store`。
+    pub runtime_plane: Arc<crate::infra::runtime_plane::RuntimePlane>,
     /// 环回面的「本机对端」判据（环回 ∪ 容器默认网关 ∪ `[server] self_face_allow`）。
     /// 启动时解析一次（见 [`crate::infra::LocalPeers`]）。
     pub local_peers: LocalPeers,
@@ -355,6 +360,21 @@ pub fn build_state_with_knowledge(
     store: Arc<dyn Store>,
     knowledge: LoadedKnowledge,
 ) -> ApiState {
+    // 运行时态从 store 取：它必须与“读写运行态的那一份”是同一份（`Store::runtime_plane`）。
+    let plane = store.runtime_plane().unwrap_or_default();
+    build_state_with_knowledge_and_plane(config, store, knowledge, plane)
+}
+
+/// 同 [`build_state_with_knowledge`]，但由调用方给定**运行时态**。
+///
+/// 生产只有一个 `ApiState`，用不着这个入口；它存在是为了测试：测试里每条请求都新建一次
+/// `ApiState`，不共享运行态的话，“上报写进 A、读却看 B”会让所有状态类断言假红。
+pub fn build_state_with_knowledge_and_plane(
+    config: AdminConfig,
+    store: Arc<dyn Store>,
+    knowledge: LoadedKnowledge,
+    plane: Arc<crate::infra::runtime_plane::RuntimePlane>,
+) -> ApiState {
     let agent_ca = load_agent_ca(&config);
     let local_peers = LocalPeers::resolve(&config);
     ApiState {
@@ -366,6 +386,7 @@ pub fn build_state_with_knowledge(
         knowledge: Arc::new(RwLock::new(Arc::new(knowledge))),
         agent_ca,
         link_request: Arc::new(Mutex::new(None)),
+        runtime_plane: plane,
         local_peers,
         metrics_registry: Arc::new(RegistrySource::default()),
         key_services: Arc::new(std::sync::RwLock::new(

@@ -210,27 +210,14 @@ pub async fn report_gateway_linkd_status(
         reported_at: input.reported_at.trim().to_string(),
         received_at: received_at.clone(),
     };
-    if let Err(err) = state.store.upsert_gateway_linkd_status(&status).await {
-        return ApiError::internal(
-            codes::LINKD_STATUS_APPEND_FAILED,
-            "failed to store linkd status",
-            err,
-        )
-        .into_response();
-    }
-    // 顺手落一条心跳轨迹（供页面看「最近一小时稳不稳」）。
-    // 轨迹写失败**不影响**心跳本身受理 —— 当前态（上面那行）才是页面「在不在跑」的主判据。
-    if let Err(err) = state
-        .store
-        .append_gateway_linkd_heartbeat(
-            received_at_seconds,
-            &status.state,
-            received_at_seconds - HISTORY_RETENTION_SECONDS,
-        )
-        .await
-    {
-        log::warn!("warn append gateway linkd heartbeat failed: {err}");
-    }
+    // **只进内存**：gwlinkd 每拍上报，落库是白写（见 `infra::runtime_plane`）。
+    state.runtime_plane.set_linkd_status(&status);
+    // 顺手记一条心跳轨迹（供页面看「最近一小时稳不稳」）。
+    state.runtime_plane.append_linkd_heartbeat(
+        received_at_seconds,
+        &status.state,
+        received_at_seconds - HISTORY_RETENTION_SECONDS,
+    );
     Json(GatewayLinkdStatusAccepted {
         gateway_id: status.gateway_id,
         received_at,
@@ -248,15 +235,9 @@ pub async fn admin_view_gateway_linkd_status(
     if let Err(response) = super::admin_auth::require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    match state.store.get_gateway_linkd_status().await {
-        Ok(Some(status)) => Json(view(&status)).into_response(),
-        Ok(None) => Json(empty_view()).into_response(),
-        Err(err) => ApiError::internal(
-            codes::LINKD_STATUS_READ_FAILED,
-            "failed to read linkd status",
-            err,
-        )
-        .into_response(),
+    match state.runtime_plane.linkd_status() {
+        Some(status) => Json(view(&status)).into_response(),
+        None => Json(empty_view()).into_response(),
     }
 }
 
@@ -280,29 +261,18 @@ pub async fn admin_view_gateway_linkd_history(
         .unwrap_or(DEFAULT_HISTORY_WINDOW_SECONDS)
         .clamp(60, HISTORY_RETENTION_SECONDS);
     let since_seconds = chrono::Utc::now().timestamp() - window_seconds;
-    match state
-        .store
-        .list_gateway_linkd_heartbeats(since_seconds)
-        .await
-    {
-        Ok(heartbeats) => Json(GatewayLinkdHistoryView {
-            window_seconds,
-            samples: heartbeats
-                .into_iter()
-                .map(|heartbeat| GatewayLinkdHeartbeatView {
-                    at: heartbeat.at_seconds,
-                    state: heartbeat.state,
-                })
-                .collect(),
-        })
-        .into_response(),
-        Err(err) => ApiError::internal(
-            codes::LINKD_STATUS_HISTORY_READ_FAILED,
-            "failed to read linkd history",
-            err,
-        )
-        .into_response(),
-    }
+    let heartbeats = state.runtime_plane.linkd_heartbeats_since(since_seconds);
+    Json(GatewayLinkdHistoryView {
+        window_seconds,
+        samples: heartbeats
+            .into_iter()
+            .map(|heartbeat| GatewayLinkdHeartbeatView {
+                at: heartbeat.at_seconds,
+                state: heartbeat.state,
+            })
+            .collect(),
+    })
+    .into_response()
 }
 
 #[cfg(test)]

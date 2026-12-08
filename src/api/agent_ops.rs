@@ -61,6 +61,12 @@ const MAX_PENDING_COMMANDS_PER_ACK: usize = 8;
 /// 长期不上报的 Agent 会永远显示「等待认领」）。
 pub(crate) const PENDING_COMMAND_TTL_MS: i64 = 60 * 60 * 1000;
 
+/// 过期命令清理的最小间隔。
+///
+/// TTL 是 **60 分钟**，而心跳是 30 秒 —— 以前每拍都开一个写事务（绝大多数时候 0 行受影响），
+/// 纯属白写。现在按此刻度节流（现场每台每分钟 2 次 → 5 分钟 1 次）。
+const COMMAND_EXPIRY_INTERVAL_MS: i64 = 5 * 60 * 1000;
+
 pub async fn submit_agent_status(
     State(state): State<ApiState>,
     client_identity: Option<Extension<VerifiedAgentIdentity>>,
@@ -82,9 +88,12 @@ pub async fn submit_agent_status(
             let cpu_cores = input.cpu_cores;
             let admin_latency_ms = input.admin_latency_ms;
             let discovery_policy_version = input.discovery_policy_version;
-            let status_result = state
-                .store
-                .record_agent_status(&AgentStatusUpdate {
+            // **运行态只写内存**（默认 30s 一拍）。落库会把 SQLite 的单写者占满，并引发
+            // `SQLITE_BUSY_SNAPSHOT` 把正常心跳打成 500 —— 见 `infra::runtime_plane`。
+            // `authenticate_agent` 已经验明身份且库里确有这行，所以这里不再查存在性。
+            state.runtime_plane.record_status(
+                &agent.agent_id,
+                &AgentStatusUpdate {
                     agent_id: &agent.agent_id,
                     instance_id: &input.instance_id,
                     boot_id: "",
@@ -97,7 +106,7 @@ pub async fn submit_agent_status(
                     discovery_policy_version,
                     work_state_changes: input.work_state_changes.clone(),
                     local_work: input.local_work.clone(),
-                    // 与 local_work 同口径：`None`（旧版本 agentd 没带）落库时保持上一次的值。
+                    // 与 local_work 同口径：`None`（旧版本 agentd 没带）保持上一次的值。
                     uplink_state: input.uplink_state.clone(),
                     // D7 能力清单：同样“没带就不清”。旧 agentd 一直不报，网关就一直按
                     // “不知道”处理（不做能力裁剪），不会因为某次老报文把清单擦掉。
@@ -108,69 +117,35 @@ pub async fn submit_agent_status(
                     // 执行能力（E2）：同样“没带就不清”。`None` 在**入队前**被当作「不可用」
                     // （见 `api::action_plans`），而不是「什么计划都接」。
                     exec_capabilities: input.exec_capabilities.clone(),
-                })
-                .await;
-            match status_result {
-                Ok(true) => {}
-                Ok(false) => {
-                    // 未知 agent 的状态上报不再静默成功：旧实现会丢弃该次上报，
-                    // 这里显式返回 404，让上报方感知身份/凭据不一致。
-                    return ApiError::not_found(
-                        codes::AGENT_NOT_FOUND,
-                        format!("unknown agent {}", input.agent_id),
-                    )
-                    .into_response();
-                }
-                Err(err) => {
-                    return ApiError::internal(
-                        codes::AGENT_STATUS_UPDATE_FAILED,
-                        "failed to update agent status",
-                        err,
-                    )
-                    .into_response();
-                }
-            }
+                },
+            );
             // 机器画像回填（机器名 / node_id / 网卡地址）：凭证书首触重建登记时是空的，靠这里补齐。
-            // best-effort：主状态已经落了，这只是可观测性，存不动只记一行。
+            // 与心跳同口径：只写内存（重启后靠库里的上次已知值垫着）。
             if let Some(profile) = input.machine_profile.as_ref() {
                 let ip_addresses = serde_json::to_string(&profile.ip_addresses).ok();
-                if let Err(err) = state
-                    .store
-                    .record_agent_machine_profile(&crate::infra::AgentMachineProfileUpdate {
+                state.runtime_plane.record_machine_profile(
+                    &crate::infra::AgentMachineProfileUpdate {
                         agent_id: &agent.agent_id,
                         node_id: &profile.node_id,
                         hostname: &profile.hostname,
                         machine_id: &profile.machine_id,
                         ip_addresses: ip_addresses.as_deref(),
                         updated_at: &last_seen_at,
-                    })
-                    .await
-                {
-                    log::warn!(
-                        "event=AgentMachineProfileStoreFailed agent_id={} detail=\"{err}\"",
-                        agent.agent_id
-                    );
-                }
+                    },
+                );
             }
-            // 客户端证书状态（mTLS）：agent 本地判定、网关只存最近一份供页面看。
-            // 存不动**不**断上报 —— 主状态已经落了，这只是可观测性。
-            if let Some(certificate) = input.certificate_status.as_ref()
-                && let Err(err) = state
-                    .store
-                    .upsert_agent_certificate_status(&StoredAgentCertificateStatus {
+            // 客户端证书状态（mTLS）：agent 本地判定、网关只留最近一份供页面看。
+            if let Some(certificate) = input.certificate_status.as_ref() {
+                state
+                    .runtime_plane
+                    .record_certificate(&StoredAgentCertificateStatus {
                         agent_id: agent.agent_id.clone(),
                         not_after: certificate.not_after.clone(),
                         remaining_seconds: certificate.remaining_seconds,
                         state: certificate.state.clone(),
                         last_renewal: certificate.last_renewal.clone(),
                         reported_at: last_seen_at.clone(),
-                    })
-                    .await
-            {
-                log::warn!(
-                    "event=AgentCertificateStatusStoreFailed agent_id={} detail=\"{err}\"",
-                    agent.agent_id
-                );
+                    });
             }
             // agent 自身的运行指标**不在这里写时序**：自观测属于指标面，由 agentd 的
             // 指标帧经数据面（wparse）落到这台 VM，网关只把状态里的值留给页面即时展示。
@@ -200,7 +175,12 @@ pub async fn submit_agent_status(
                     ),
                 }
             }
-            if let Err(err) = state
+            // 过期命令清理：TTL 60 分钟，按最小间隔节流（心跳 30s 一拍，不节流就是白写）。
+            if state.runtime_plane.claim_command_expiry(
+                &agent.agent_id,
+                now_utc.timestamp_millis(),
+                COMMAND_EXPIRY_INTERVAL_MS,
+            ) && let Err(err) = state
                 .store
                 .expire_pending_agent_commands(
                     &agent.agent_id,

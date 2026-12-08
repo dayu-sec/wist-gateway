@@ -8021,6 +8021,169 @@ async fn delete_agent_refuses_an_online_agent() {
     );
 }
 
+/// 生产里 `ApiState` 必须和 store **共用同一份运行态**。
+///
+/// 否则就是“上报写进 A、读却看 B”：页面永远显示旧值，而所有单元测试都是绿的
+/// （测试里两条路径用的确实是同一份）。这条把不变式钉在装配层。
+#[tokio::test]
+async fn the_state_and_the_store_share_one_runtime_plane() {
+    let env = TestEnv::new().await;
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    let from_store = env
+        .store_handle
+        .runtime_plane()
+        .expect("sqlite store exposes a runtime plane");
+    assert!(
+        Arc::ptr_eq(&state.runtime_plane, &from_store),
+        "同一台网关只允许一份运行态"
+    );
+}
+
+/// 0.74.0 的分界线：状态上报**只进内存**，但读路径看到的仍是最新值。
+///
+/// 这条用例同时钉住三件事：
+/// 1. 管理员视图能看到刚上报的版本/内存/主机名（内存 overlay 生效）；
+/// 2. 库里**没有**新写入的实例行（心跳不再落库）；
+/// 3. 证书状态同样只在内存（表里没有行）。
+#[tokio::test]
+async fn a_status_report_updates_memory_only_and_the_read_path_still_sees_it() {
+    let env = TestEnv::new().await;
+    let credential = enroll_agent_credential(&env).await;
+
+    let mut report = AgentStatusReport {
+        exec_capabilities: None,
+        logs_capabilities: None,
+        investigation_capabilities: None,
+        machine_profile: Some(wist_contracts::enrollment::HostProfile {
+            node_id: "node-mem".to_string(),
+            hostname: "host-mem".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            machine_id: "mid-mem".to_string(),
+            cloud_instance_id: None,
+            k8s_node_uid: None,
+            ip_addresses: vec!["en0 10.0.9.9/24".to_string()],
+        }),
+        agent_id: "agent-node-a".to_string(),
+        instance_id: "inst-mem".to_string(),
+        version: "v0.74.0".to_string(),
+        memory_bytes: Some(4_096),
+        cpu_percent: Some(3.0),
+        cpu_cores: Some(2),
+        admin_latency_ms: Some(11),
+        discovery_policy_version: Some(9),
+        work_state_changes: None,
+        local_work: None,
+        uplink_state: None,
+        certificate_status: Some(wist_api::status::AgentCertificateStatus {
+            not_after: "2027-01-01T00:00:00Z".to_string(),
+            remaining_seconds: 3600,
+            state: "valid".to_string(),
+            last_renewal: None,
+        }),
+        command_acks: Vec::new(),
+    };
+    report.agent_id = "agent-node-a".to_string();
+    assert_eq!(
+        post_agent_json_to_router(
+            &env.config,
+            &env.store_handle,
+            "/api/v1/agent/status",
+            Some(&credential),
+            &report,
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+
+    // 1. 读路径（内存 overlay）
+    let view = get_agent_runtime_status(&env).await;
+    assert_eq!(view["version"], "v0.74.0");
+    assert_eq!(view["instance_id"], "inst-mem");
+    assert_eq!(view["hostname"], "host-mem");
+    assert_eq!(view["ip_addresses"], serde_json::json!(["en0 10.0.9.9/24"]));
+
+    // 2. 心跳不落库：这个实例没有行
+    let instances: Vec<String> = sqlx::query_scalar(
+        "SELECT instance_id FROM agent_instances WHERE agent_id = 'agent-node-a'",
+    )
+    .fetch_all(env.store.pool())
+    .await
+    .expect("read instances");
+    assert!(
+        !instances.iter().any(|id| id == "inst-mem"),
+        "心跳不该写 agent_instances：{instances:?}"
+    );
+
+    // 3. 证书状态只在内存
+    let cert_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_certificate_status WHERE agent_id = 'agent-node-a'",
+    )
+    .fetch_one(env.store.pool())
+    .await
+    .expect("count certificate rows");
+    assert_eq!(cert_rows, 0, "证书状态不该落库");
+    let runtime_status = get_agent_runtime_status(&env).await;
+    assert_eq!(runtime_status["certificate_status"]["state"], "valid");
+}
+
+/// 删除 agent 时运行态要一起清：“同名重新注册先看到上一段生命的数字”是个真会踩的坑。
+#[tokio::test]
+async fn deleting_an_agent_drops_its_runtime_state() {
+    let env = TestEnv::new().await;
+    let _credential = enroll_agent_credential(&env).await;
+    let plane = env
+        .store_handle
+        .runtime_plane()
+        .expect("sqlite store exposes runtime plane");
+
+    // 造一份运行态（直接走 store，避开“在线就不许删”的闸门）。
+    env.store_handle
+        .record_agent_status(&AgentStatusUpdate {
+            logs_capabilities: None,
+            investigation_capabilities: None,
+            exec_capabilities: None,
+            agent_id: "agent-node-a",
+            instance_id: "inst-old",
+            boot_id: "",
+            version: "v-old",
+            last_seen_at: "2026-01-01T00:00:00+00:00",
+            memory_bytes: None,
+            cpu_percent: None,
+            cpu_cores: None,
+            admin_latency_ms: None,
+            discovery_policy_version: None,
+            work_state_changes: None,
+            local_work: None,
+            uplink_state: None,
+        })
+        .await
+        .expect("seed runtime");
+    assert_eq!(
+        env.store_handle
+            .get_agent("agent-node-a")
+            .await
+            .expect("get")
+            .expect("agent")
+            .version,
+        "v-old"
+    );
+
+    let response = delete_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/agent-node-a",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        plane.certificate("agent-node-a").is_none(),
+        "删除后运行态必须一起消失"
+    );
+}
+
 /// 离线机器可以删：204，且注册与凭据都消失（旧 token 不能再被认出来）。
 #[tokio::test]
 async fn delete_agent_removes_an_offline_agent_and_its_credential() {
@@ -12363,6 +12526,7 @@ async fn test_state() -> ApiState {
         rate_limits: Arc::new(Mutex::new(super::rate_limit::RateLimitState::default())),
         knowledge: Arc::new(RwLock::new(Arc::new(knowledge))),
         link_request: Arc::new(Mutex::new(None)),
+        runtime_plane: env.store_handle.runtime_plane().unwrap_or_default(),
         local_peers: LocalPeers::resolve(&env.config),
         metrics_registry: Arc::new(crate::app::metrics_registry::RegistrySource::default()),
         key_services: Arc::new(std::sync::RwLock::new(

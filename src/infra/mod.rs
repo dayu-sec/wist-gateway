@@ -24,6 +24,7 @@ pub mod secret;
 pub use secret::*;
 pub mod single_instance;
 pub use single_instance::*;
+pub mod runtime_plane;
 pub mod sqlite_store;
 pub use sqlite_store::*;
 pub mod store;

@@ -483,11 +483,16 @@ pub async fn delete_agent(
         .into_response();
     }
     match state.store.delete_agent(&agent_id).await {
-        Ok(true) => Json(AgentDeletionResult {
-            agent_id,
-            deleted_at: DateTime::now(),
-        })
-        .into_response(),
+        Ok(true) => {
+            // 运行时态也要一起消失：否则同名 agent 重新注册时，页面会先显示上一段生命的
+            // 版本 / CPU / 最后在线时间（库里的行已经是新的，内存里还是旧的）。
+            state.runtime_plane.forget(&agent_id);
+            Json(AgentDeletionResult {
+                agent_id,
+                deleted_at: DateTime::now(),
+            })
+            .into_response()
+        }
         Ok(false) => {
             ApiError::not_found(codes::AGENT_NOT_FOUND, format!("unknown agent {agent_id}"))
                 .into_response()
@@ -2847,7 +2852,7 @@ pub async fn view_discovery_policies(
             instance_id: agent.instance_id,
             // 注册时会先建一行实例记录（`last_seen_at` 初值等于 `started_at`），但那不是一次
             // 状态上报。两者相等 = 注册过但一次状态都没报过，此时回 null，而不是把注册时刻
-            // 冒充成“最后一次上报”。
+            // 冒充成“最后一次上报”。（心跳只推进 `last_seen_at`，不动 `started_at`。）
             last_seen_at: if agent.last_seen_at == agent.started_at {
                 None
             } else {

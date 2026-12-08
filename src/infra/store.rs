@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -1510,6 +1511,18 @@ pub struct AgentQuery {
 
 #[async_trait]
 pub trait Store: Send + Sync + fmt::Debug {
+    /// 这个实现背后的**运行时态**（纯内存）。
+    ///
+    /// 默认 `None` = 不提供（调用方自建一份）。SQLite 实现提供它：高频、可重建的
+    /// 运行数据（心跳/画像/证书/自观测/心跳轨迹）走内存，而不是每次上报都占一次写锁
+    /// （背景见 [`crate::infra::runtime_plane`]）。
+    ///
+    /// 放在 trait 上而不是由装配层各自传：测试里每条请求都会重建 `ApiState`，
+    /// 只有从 store 取才能保证“写进去的那一份”和“读出来的那一份”是同一份。
+    fn runtime_plane(&self) -> Option<Arc<crate::infra::runtime_plane::RuntimePlane>> {
+        None
+    }
+
     // ── 注册 token ──
 
     async fn insert_enrollment_token(&self, token: &StoredEnrollmentToken) -> StoreResult<()>;
