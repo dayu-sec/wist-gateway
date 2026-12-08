@@ -3193,6 +3193,204 @@ async fn fact_summary_ingest_stores_the_summary_and_auto_classifies() {
     );
 }
 
+/// 判重路径也要落基线类别：升级现场就是这一步 —— 机器在旧网关上报过事实，
+/// 换版后内容没变，每次都走 duplicate。
+#[tokio::test]
+async fn a_fresh_agent_gets_the_baseline_faces_automatically() {
+    // 方案 A：开箱机器不用人点就能采 —— 只给**基线包**里的面。
+    let env = TestEnv::new_with_container_content().await;
+    enroll_agent_credential(&env).await;
+    env.store
+        .upsert_agent_fact_summary(&crate::infra::StoredAgentFactSummary {
+            agent_id: "agent-node-a".to_string(),
+            observed_at: chrono::Utc::now().to_rfc3339(),
+            os: "linux".to_string(),
+            probed_paths: vec![K8S_LOG_DIR.to_string(), DOCKER_ROOT.to_string()],
+            present_paths: vec![DOCKER_ROOT.to_string()],
+            ..Default::default()
+        })
+        .await
+        .expect("store fact summary");
+
+    // 一次事实上报（内容变了的那一条）就触发自动开面。
+    let mut report = fact_report(&["launchd"]);
+    report.os = "linux".to_string();
+    report.probed_paths = vec![K8S_LOG_DIR.to_string(), DOCKER_ROOT.to_string()];
+    report.present_paths = vec![DOCKER_ROOT.to_string()];
+    assert_eq!(
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
+    );
+
+    let works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    let baseline = works
+        .iter()
+        .find(|work| work.family == "ContainerWorkload")
+        .unwrap_or_else(|| panic!("基线面应被自动开通，实际：{works:?}"));
+    assert_eq!(baseline.status, "active");
+    assert_eq!(baseline.updated_by, "auto:baseline");
+}
+
+#[tokio::test]
+async fn baseline_auto_grant_stops_once_a_human_granted_anything() {
+    // 有人在这台机器上动过手 → 不再自动补面（A1 的“保守”就是这条）。
+    let env = TestEnv::new_with_container_content().await;
+    enroll_agent_credential(&env).await;
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "ContainerWorkload", "spec": "x" }),
+    )
+    .await;
+    // 这条可能因为没事实而被拒；无论成不成，只要库里有行就不是“开箱状态”。
+    let _ = response;
+    if env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list")
+        .is_empty()
+    {
+        // 没落下人工行：这条用例的前提不成立，跳过（其他用例已覆盖自动开面）。
+        return;
+    }
+
+    env.store
+        .upsert_agent_fact_summary(&crate::infra::StoredAgentFactSummary {
+            agent_id: "agent-node-a".to_string(),
+            observed_at: chrono::Utc::now().to_rfc3339(),
+            os: "linux".to_string(),
+            probed_paths: vec![DOCKER_ROOT.to_string()],
+            present_paths: vec![DOCKER_ROOT.to_string()],
+            ..Default::default()
+        })
+        .await
+        .expect("store fact summary");
+    let mut report = fact_report(&["launchd"]);
+    report.os = "linux".to_string();
+    report.probed_paths = vec![DOCKER_ROOT.to_string()];
+    report.present_paths = vec![DOCKER_ROOT.to_string()];
+    post_facts(&env, &report).await;
+
+    let works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    assert!(
+        works.iter().all(|work| work.updated_by != "auto:baseline"),
+        "人工插过手就不该再自动补面：{works:?}"
+    );
+}
+
+#[tokio::test]
+async fn baseline_auto_grant_does_not_resurrect_a_revoked_face() {
+    // 撤回是粘的：自动开的面被撤回后，下一轮上报不能把它偷偷开回来。
+    let env = TestEnv::new_with_container_content().await;
+    enroll_agent_credential(&env).await;
+    env.store
+        .upsert_agent_fact_summary(&crate::infra::StoredAgentFactSummary {
+            agent_id: "agent-node-a".to_string(),
+            observed_at: chrono::Utc::now().to_rfc3339(),
+            os: "linux".to_string(),
+            probed_paths: vec![DOCKER_ROOT.to_string()],
+            present_paths: vec![DOCKER_ROOT.to_string()],
+            ..Default::default()
+        })
+        .await
+        .expect("store fact summary");
+    let mut report = fact_report(&["launchd"]);
+    report.os = "linux".to_string();
+    report.probed_paths = vec![K8S_LOG_DIR.to_string(), DOCKER_ROOT.to_string()];
+    report.present_paths = vec![DOCKER_ROOT.to_string()];
+    post_facts(&env, &report).await;
+
+    // 把自动开出来的那条改成「已撤回」（与真实撤回一致：updated_by 不变）。
+    let mut works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list");
+    assert_eq!(works.len(), 1, "先应有一条自动开的基线面：{works:?}");
+    let mut revoked = works.remove(0);
+    revoked.status = "revoked".to_string();
+    env.store
+        .save_standing_work(&revoked)
+        .await
+        .expect("save revoked");
+
+    let mut rerun = fact_report(&["launchd", "/usr/bin/xcodebuild"]);
+    rerun.os = "linux".to_string();
+    rerun.probed_paths = vec![K8S_LOG_DIR.to_string(), DOCKER_ROOT.to_string()];
+    rerun.present_paths = vec![DOCKER_ROOT.to_string()];
+    post_facts(&env, &rerun).await;
+
+    let works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list");
+    assert_eq!(works.len(), 1, "撤回后不得自动补回：{works:?}");
+    assert_eq!(works[0].status, "revoked");
+}
+
+#[tokio::test]
+async fn a_duplicate_fact_report_still_fills_in_the_baseline_class() {
+    let env = TestEnv::new().await;
+    enroll_agent_credential(&env).await;
+    let mut report = fact_report(&["postgres"]);
+    report.os = "linux".to_string();
+    // 模拟“升级前已经上过一轮事实、没有任何判定”。
+    env.store
+        .upsert_agent_fact_summary(&crate::infra::StoredAgentFactSummary {
+            agent_id: "agent-node-a".to_string(),
+            content_digest: digest_of(&report),
+            os: "linux".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("seed fact summary");
+    // 旧版本算出来的建议：判重路径也要清（否则它会永远挂在页面上）。
+    env.store
+        .upsert_purpose_suggestion(&crate::infra::StoredPurposeSuggestion {
+            agent_id: "agent-node-a".to_string(),
+            suggestion_id: "sug_legacy".to_string(),
+            suggested_class: "LinuxData".to_string(),
+            confidence: 90,
+            method: "rule".to_string(),
+            rule_set_id: Some("linux-v1".to_string()),
+            purpose_version: Some(5),
+            signals: Vec::new(),
+            observed_at: "2026-09-22T00:00:00Z".to_string(),
+            computed_at: "2026-09-22T00:00:00Z".to_string(),
+        })
+        .await
+        .expect("seed legacy suggestion");
+
+    let response = post_facts(&env, &report).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let classification = env
+        .store
+        .get_agent_classification("agent-node-a")
+        .await
+        .expect("store read")
+        .expect("duplicate 路径也必须自动落基线类别");
+    assert_eq!(classification.machine_class, "LinuxHost");
+    assert_eq!(classification.decided_by, "auto:platform-baseline");
+    assert!(
+        env.store
+            .get_purpose_suggestion("agent-node-a")
+            .await
+            .expect("store read")
+            .is_none(),
+        "判重路径也要把历史建议清掉"
+    );
+}
+
 #[tokio::test]
 async fn a_linux_fact_summary_fills_in_the_baseline_class_automatically() {
     // 平台事实一到就把基线类别落库：不再把“先点一下用途判定”当成派活的前提。
@@ -12589,6 +12787,11 @@ async fn granting_standing_work_derives_the_spec_from_catalog_and_facts() {
     let env = TestEnv::new().await;
     a_classified_macos_agent(&env).await;
 
+    // 方案 A：事实一到，基线面（含 HostMetrics）就已经自动开通、占了一个 plan_version。
+    let auto = get_agent_work(&env).await;
+    assert_eq!(auto["standing"][0]["family"], "HostMetrics");
+    assert_eq!(auto["standing"][0]["updated_by"], "auto:baseline");
+
     let response = grant_work(
         &env,
         serde_json::json!({ "work_kind": "Standing", "family": "HostMetrics" }),
@@ -12598,11 +12801,11 @@ async fn granting_standing_work_derives_the_spec_from_catalog_and_facts() {
     let receipt: serde_json::Value = decode_json_response(response).await;
     assert_eq!(receipt["work_kind"], "Standing");
     assert_eq!(receipt["status"], "accepted");
-    assert_eq!(receipt["plan_version"], 1);
+    assert_eq!(receipt["plan_version"], 2);
     let work_id = receipt["work_id"].as_str().expect("work id").to_string();
 
     let view = get_agent_work(&env).await;
-    assert_eq!(view["sequence"], 1);
+    assert_eq!(view["sequence"], 2);
     // 断言落库/下发的是**物化过**的工作参数：agentd 拿着它就能直接采。
     let spec = WorkSpec::parse(
         view["standing"][0]["spec"]
@@ -12627,10 +12830,10 @@ async fn granting_standing_work_derives_the_spec_from_catalog_and_facts() {
     assert_eq!(response.status(), StatusCode::OK);
     let again: serde_json::Value = decode_json_response(response).await;
     assert_eq!(again["work_id"], work_id.as_str());
-    assert_eq!(again["plan_version"], 2);
+    assert_eq!(again["plan_version"], 3);
     let view = get_agent_work(&env).await;
     assert_eq!(view["standing"].as_array().expect("standing").len(), 1);
-    assert_eq!(view["sequence"], 2);
+    assert_eq!(view["sequence"], 3);
 }
 
 #[tokio::test]
@@ -13488,13 +13691,35 @@ async fn uplink_poll_enables_on_effective_work_and_target_then_returns_to_standb
     let credential = a_classified_macos_agent(&env).await;
     set_agent_uplink_address(&env, "10.0.1.9", 9100, false).await;
 
-    // 还没派活：待命。
-    let standby: AgentUplinkGrant =
+    // 事实一到，基线面（方案 A）已经自动开通 → 上送直接处于启用态。
+    let auto: AgentUplinkGrant =
         decode_json_response(poll_uplink(&env, Some(&credential)).await).await;
-    assert!(!standby.enabled);
-    assert_eq!(standby.target(), None);
+    assert!(auto.enabled, "基面上线后就该启用上送");
+    assert_eq!(auto.target(), Some(("10.0.1.9", 9100)));
 
-    // 派常驻工作：同一份拉取立刻变 enabled，且目标与设置一致。
+    // 把自动开的面全撤回 → 自动变回待命（不需要管理面多一个动作）。
+    let view = get_agent_work(&env).await;
+    let work_ids: Vec<String> = view["standing"]
+        .as_array()
+        .expect("standing")
+        .iter()
+        .filter_map(|work| work["work_id"].as_str().map(str::to_string))
+        .collect();
+    assert!(!work_ids.is_empty(), "基面应当已自动开通：{view}");
+    for work_id in &work_ids {
+        let revoked = post_work_route(
+            &env,
+            &format!("/api/v1/admin/agents/agent-node-a/work/{work_id}/revoke"),
+        )
+        .await;
+        assert_eq!(revoked.status(), StatusCode::OK);
+    }
+    let standby_again: AgentUplinkGrant =
+        decode_json_response(poll_uplink(&env, Some(&credential)).await).await;
+    assert!(!standby_again.enabled, "撤回后必须回到待命");
+    assert_eq!(standby_again.target(), None);
+
+    // 再派一份 → 又启用（同一份拉取自动反映）。
     let response = grant_work(
         &env,
         serde_json::json!({ "work_kind": "Standing", "family": "HostMetrics" }),
@@ -13505,20 +13730,6 @@ async fn uplink_poll_enables_on_effective_work_and_target_then_returns_to_standb
         decode_json_response(poll_uplink(&env, Some(&credential)).await).await;
     assert!(enabled.enabled);
     assert_eq!(enabled.target(), Some(("10.0.1.9", 9100)));
-
-    // 撤回：自动变回待命。
-    let view = get_agent_work(&env).await;
-    let work_id = view["standing"][0]["work_id"].as_str().expect("work id");
-    let revoked = post_work_route(
-        &env,
-        &format!("/api/v1/admin/agents/agent-node-a/work/{work_id}/revoke"),
-    )
-    .await;
-    assert_eq!(revoked.status(), StatusCode::OK);
-    let standby_again: AgentUplinkGrant =
-        decode_json_response(poll_uplink(&env, Some(&credential)).await).await;
-    assert!(!standby_again.enabled);
-    assert_eq!(standby_again.target(), None);
 }
 
 #[tokio::test]

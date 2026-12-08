@@ -1570,6 +1570,28 @@ impl ContentSet {
             .any(|unit| unit.platform == platform && unit.family == family && unit.collect_ready())
     }
 
+    /// 某平台**基线包**（`kind = Baseline`）覆盖的面集（已排序）。
+    ///
+    /// 用来回答“一台新机器开箱该采什么”：基线 = 策展已经认定的「主机普遍能力」。
+    ///
+    /// 服务面（`DatabaseMetrics` / `DatabaseService` / `MessageQueueMetrics` /
+    /// `NetworkService`）都在 Feature 包里，因此**不会**被自动开通 —— 这条边界由
+    /// 内容结构保证，不靠代码里的黑名单（策展要把某个面提成基线，那是有意的决定）。
+    pub fn baseline_families(&self, platform: &str) -> BTreeSet<String> {
+        let mut families = BTreeSet::new();
+        for pack in self
+            .packs()
+            .filter(|pack| pack.platform == platform && pack.kind == "Baseline")
+        {
+            for unit_id in &pack.unit_refs {
+                if let Some(unit) = self.units.get(unit_id) {
+                    families.insert(unit.family.clone());
+                }
+            }
+        }
+        families
+    }
+
     /// 按模板把一台机器展开成「一面一份」的常驻工作（**未落库**，纯计算）。
     ///
     /// 规则：
@@ -2979,6 +3001,64 @@ target = "/var/log/x.log"
         // 未知平台：没有基线就不编一个出来（调用方会如实报“没有模板”）。
         assert!(set.template_for("windows", None).is_none());
         assert!(baseline_machine_class("windows").is_none());
+    }
+
+    /// 基线面 = **`kind = Baseline` 的包**覆盖的面。方案 A 靠它决定“开箱就采什么”。
+    ///
+    /// 这条同时钉住：**服务面永不在基线里** —— `DatabaseMetrics` / `DatabaseService` /
+    /// `MessageQueueMetrics` / `NetworkService` 全在 Feature 包里，所以“读别人的库”
+    /// 不可能被自动打开。这条边界由内容结构保证，不靠代码黑名单。
+    #[test]
+    fn baseline_families_exclude_feature_packs_and_service_faces() {
+        let set = load_content(
+            &crate::test_support::knowledge_file("catalog.toml"),
+            &crate::test_support::knowledge_file("packs.toml"),
+            &crate::test_support::knowledge_file("templates.toml"),
+        )
+        .expect("load checked-in content");
+
+        let linux = set.baseline_families("linux");
+        for expected in [
+            "LoginSession",
+            "PrivilegeExecution",
+            "SoftwareChange",
+            "StorageHealth",
+            "HostMetrics",
+            "ContainerWorkload",
+        ] {
+            assert!(
+                linux.contains(expected),
+                "linux 基线应含 {expected}：{linux:?}"
+            );
+        }
+        for excluded in [
+            "DatabaseMetrics",
+            "DatabaseService",
+            "MessageQueueMetrics",
+            "NetworkService",
+            "NetworkFlow",
+            "TrafficInspection",
+            "ComputeWorkload",
+        ] {
+            assert!(
+                !linux.contains(excluded),
+                "{excluded} 在 Feature 包里，不该被自动开：{linux:?}"
+            );
+        }
+
+        let macos = set.baseline_families("macos");
+        assert!(macos.contains("HostMetrics"));
+        for excluded in [
+            "DatabaseMetrics",
+            "DatabaseService",
+            "StorageHealth",
+            "DevToolchain",
+        ] {
+            assert!(
+                !macos.contains(excluded),
+                "{excluded} 在 macos-dev（Feature）包里，不该被自动开：{macos:?}"
+            );
+        }
     }
 
     #[test]

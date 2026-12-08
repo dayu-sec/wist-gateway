@@ -1,3 +1,4 @@
+use super::admin_ops::{GrantWorkRequest, grant_standing_work_as};
 use super::codes;
 use axum::{
     Json,
@@ -1306,17 +1307,21 @@ pub(super) async fn ingest_fact_summary(
                     agent.agent_id
                 ),
             }
-            let suggestion_id = match state.store.get_purpose_suggestion(&agent.agent_id).await {
-                Ok(suggestion) => suggestion.map(|suggestion| suggestion.suggestion_id),
-                Err(err) => {
-                    // 建议读不出来不该让 agent 收到 500（它会一直重试）：当作“这次没建议”。
-                    log::warn!(
-                        "warn failed to load purpose suggestion agent_id={}: {err}",
-                        agent.agent_id
-                    );
-                    None
-                }
-            };
+            // **判重路径也要落基线类别**：升级现场就是这一条 —— 机器在旧网关上报过事实，
+            // 换版后内容没变，每次都走 duplicate；如果只在新内容路径上落类别，
+            // 存量机器就永远拿不到类别（页面会把它当成“没上报过事实”）。
+            ensure_baseline_classification(state, &agent.agent_id, &input.os, &received_at).await;
+            // 方案 A：开箱状态的机器直接拿基线面（判重路径也要 —— 存量机器只走这一条）。
+            ensure_baseline_work(state, &agent.agent_id, &input.os).await;
+            // 建议已停产：判重路径也清（与写入路径同一条口径）。
+            // 以前这里回带已存建议的 id —— 那个 id 现在只会指向一条该被清掉的旧建议。
+            if let Err(err) = state.store.clear_purpose_suggestion(&agent.agent_id).await {
+                log::warn!(
+                    "warn failed to clear purpose suggestion agent_id={}: {err}",
+                    agent.agent_id
+                );
+            }
+            let suggestion_id = None;
             return (
                 StatusCode::ACCEPTED,
                 Json(FactSummaryAccepted {
@@ -1382,56 +1387,11 @@ pub(super) async fn ingest_fact_summary(
         }
     };
 
-    // 平台事实到了：直接把基线类别落库（**两个平台都这样**）。
-    //
-    // 为什么要落一条而不是“让下游自己推”：类别仍然是工作模板的键（`linux-host` / `macos`），
-    // 页面也要靠它判断“这台机器该有哪些面”。平台已经由事实确定，再让人点一下
-    // 就是一道不产生信息的阀。macOS 的 Daily / Dev 也一样 —— 那几块面（开发工具链 /
-    // 本地库 / 存储健康）都有自己的事实门，不再需要人先贴一个“开发机”。
-    //
-    // 自动行**跟着事实走**：上一次是自动落的、而平台变了的（改了 os，或早期数据不一致），
-    // 就按当前平台重写。人工判定过的行永远不动 —— 那是人的决定。
-    if let Some(baseline) = crate::app::content::baseline_machine_class(&summary.os) {
-        match state
-            .store
-            .get_agent_classification(&summary.agent_id)
-            .await
-        {
-            // 人工判定：不动它（改判仍是人的事）。
-            Ok(Some(existing)) if !existing.decided_by.starts_with(AUTO_CLASSIFICATION_ACTOR) => {}
-            Ok(existing) => {
-                // 已经是当前平台的基线：不重写（否则每轮上报都刷一次 `decided_at`）。
-                if existing.as_ref().map(|row| row.machine_class.as_str()) == Some(baseline) {
-                    // 无需动作。
-                } else {
-                    let classification = crate::infra::StoredAgentClassification {
-                        agent_id: summary.agent_id.clone(),
-                        machine_class: baseline.to_string(),
-                        suggestion_id: None,
-                        note: Some("由平台事实自动归档".to_string()),
-                        decided_by: AUTO_CLASSIFICATION_ACTOR.to_string(),
-                        decided_at: received_at.clone(),
-                    };
-                    if let Err(err) = state
-                        .store
-                        .upsert_agent_classification(&classification)
-                        .await
-                    {
-                        // 失败不能连带把事实丢掉：退回到“没判定”也只是少个展示结论，
-                        // 派活那边本来就已经能按平台基线自己取模板。
-                        log::warn!(
-                            "warn auto classification failed agent_id={}: {err}",
-                            summary.agent_id
-                        );
-                    }
-                }
-            }
-            Err(err) => log::warn!(
-                "warn auto classification read failed agent_id={}: {err}",
-                summary.agent_id
-            ),
-        }
-    }
+    // 平台事实到了：直接把基线类别落库（**两个平台都这样**）。见
+    // [`ensure_baseline_classification`] —— 新内容路径与判重路径共用同一份实现。
+    ensure_baseline_classification(state, &summary.agent_id, &summary.os, &received_at).await;
+    // 方案 A：开箱状态的机器直接拿基线面。
+    ensure_baseline_work(state, &summary.agent_id, &summary.os).await;
 
     (
         StatusCode::ACCEPTED,
@@ -1578,6 +1538,129 @@ fn check_list(field: &str, values: &[String], max_len: usize) -> Result<(), Stri
 ///
 /// 它决定两件事：事实变了可以重写（自动行跟着事实走）；有人判过就不动。
 const AUTO_CLASSIFICATION_ACTOR: &str = "auto:platform-baseline";
+
+/// 平台事实到了就把平台基线类别落库（**两个平台都这样**）。
+///
+/// 为什么要落一条而不是“让下游自己推”：类别仍然是工作模板的键（`linux-host` / `macos`），
+/// 页面也要靠它判断“这台机器该有哪些面”。平台已经由事实确定，再让人点一下
+/// 就是一道不产生信息的阀。macOS 的 Daily / Dev 也一样 —— 那几块面（开发工具链 /
+/// 本地库 / 存储健康）都有自己的事实门。
+///
+/// 自动行**跟着事实走**：上一次是自动落的、而平台变了的（改了 os，或早期数据不一致），
+/// 就按当前平台重写。人工判定过的行永远不动 —— 那是人的决定。
+///
+/// 失败只记一行：退回到“没判定”也只是少个展示结论，派活那边本来就能按平台基线取模板。
+async fn ensure_baseline_classification(
+    state: &ApiState,
+    agent_id: &str,
+    os: &str,
+    decided_at: &str,
+) {
+    let Some(baseline) = crate::app::content::baseline_machine_class(os) else {
+        return;
+    };
+    match state.store.get_agent_classification(agent_id).await {
+        // 人工判定：不动它（改判仍是人的事）。
+        Ok(Some(existing)) if !existing.decided_by.starts_with(AUTO_CLASSIFICATION_ACTOR) => {}
+        Ok(existing) => {
+            // 已经是当前平台的基线：不重写（否则每轮上报都刷一次 `decided_at`）。
+            if existing.as_ref().map(|row| row.machine_class.as_str()) == Some(baseline) {
+                return;
+            }
+            let classification = crate::infra::StoredAgentClassification {
+                agent_id: agent_id.to_string(),
+                machine_class: baseline.to_string(),
+                suggestion_id: None,
+                note: Some("由平台事实自动归档".to_string()),
+                decided_by: AUTO_CLASSIFICATION_ACTOR.to_string(),
+                decided_at: decided_at.to_string(),
+            };
+            if let Err(err) = state
+                .store
+                .upsert_agent_classification(&classification)
+                .await
+            {
+                log::warn!("warn auto classification failed agent_id={agent_id}: {err}");
+            }
+        }
+        Err(err) => {
+            log::warn!("warn auto classification read failed agent_id={agent_id}: {err}")
+        }
+    }
+}
+
+/// 自动开通基线面的审计主体（方案 A）：与人工（`admin`）和关键服务（`key-service`）区分开。
+const AUTO_BASELINE_ACTOR: &str = "auto:baseline";
+
+/// 方案 A（保守版）：**开箱状态**的机器自动补上该平台基线面。
+///
+/// “开箱状态”的判据刻意窄：
+///   · 一条工作都没有；或
+///   · 已有的工作**全是自动开的**（`updated_by = auto:baseline`）且**一条都没被撤回**。
+///     第二条是为了让“第一次补到一半失败（如 DB 锁）”能在下一轮自愈；
+///     而只要有人工 / 关键服务插过手，或者有人撤回过任意一条，就**彻底停手** ——
+///     否则“撤回”会在 5 分钟后被下一轮上报静默复活。
+///
+/// 只补**基线包**里的面（服务面在 Feature 包里，天然不在此列）；只补**采集就绪**的；
+/// 已存在的面（任何状态）跳过。
+///
+/// 失败一律不上抛：它只是“开箱更顺”，不能让 agent 的事实上报收到 5xx（它会一直重试）。
+async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) {
+    let knowledge = state.knowledge();
+    let Some(content) = knowledge.content.as_deref() else {
+        return;
+    };
+    let works = match state.store.list_standing_work(agent_id).await {
+        Ok(works) => works,
+        Err(err) => {
+            log::warn!("warn baseline auto-grant skipped agent_id={agent_id}: {err}");
+            return;
+        }
+    };
+    let untouched = works
+        .iter()
+        .all(|work| work.updated_by == AUTO_BASELINE_ACTOR && work.status != "revoked");
+    if !works.is_empty() && !untouched {
+        return;
+    }
+    let existing: std::collections::BTreeSet<&str> =
+        works.iter().map(|work| work.family.as_str()).collect();
+    // 只补模板真的覆盖的面：基线包里可能留着未挂进模板的积木，
+    // 那种面派下去也会回 409（“模板不含此面”），不值得每轮白试一次。
+    let Some(template) = content.template_for(platform, None) else {
+        return;
+    };
+
+    for family in content.baseline_families(platform) {
+        if existing.contains(family.as_str())
+            || !template.family_scope.iter().any(|scope| scope == &family)
+            || !content.is_family_ready(platform, &family)
+        {
+            continue;
+        }
+        let response = grant_standing_work_as(
+            state,
+            agent_id,
+            &GrantWorkRequest {
+                work_kind: "Standing".to_string(),
+                family: Some(family.clone()),
+                action: None,
+                spec: String::new(),
+                plan_version: None,
+                scheduled_at: None,
+                deadline_at: None,
+                timeout_seconds: None,
+            },
+            AUTO_BASELINE_ACTOR,
+        )
+        .await;
+        // 只记一行结果：`409` 很常见（这台机器的事实裁不出该面的单元），不是故障。
+        log::info!(
+            "event=BaselineWorkAutoGrant agent_id={agent_id} family={family} status={}",
+            response.status()
+        );
+    }
+}
 
 /// 保证「用途建议」不残留。
 ///
