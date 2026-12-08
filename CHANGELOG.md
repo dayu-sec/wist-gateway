@@ -3,6 +3,34 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.73.0-alpha] - 2026-12-08
+
+**采什么不再由“人判机器用途”决定：平台取自事实，面由单元的事实门裁剪。**
+
+### 变更（取消用途判定作为派活前置）
+
+- 模板合并成**每平台一份**：知识库删掉 `linux-compute` / `linux-data` / `macos-daily` /
+  `macos-dev`，只剩 `linux-host` 与 `macos`（知识库 0.17.0）。面能不能采，由单元自己的
+  `match = path_exists:… | port:… | container:…` 回答。
+- **平台一律取自事实**（`fact_summary.os`）：以前从人判的类别反推，而类别是猜的、
+  事实是观测到的。无事实 → 报“还没事实摘要”（以前报“先归档用途判定”）。
+- 旧类别**不需要重新判定**：`template_for` 精确命中失败就回退到平台基线模板
+  （`LinuxHost` / `MacDaily`），所以已判成 `LinuxData` / `LinuxCompute` / `MacDev` 的机器
+  发版后照常派活（有用例钉住：旧类别授权、旧类别预检）。
+- 首份事实到达即**自动落基线类别**（`decided_by = auto:platform-baseline`）：类别仍是
+  模板键与页面展示依据，但不再需要人点一下。自动行**跟着事实改**，人工判定过的行永不动。
+- **用途建议停产**：规则表还在（下次一起删），但不再算建议；历史遗留的建议在上报与读取
+  两条路径上都会被清掉（否则页面会留着一个“建议类别”引子）。
+- `preflight` 的 `undetermined_reason` 去掉 `unclassified`：只剩
+  `no_content` / `no_template` / `no_facts` / `catalog_error`。
+
+### 兼容与顺序
+
+- **先升网关，再升知识库**（知识库 0.17.0 已声明 `requires.wist-gateway >=0.73.0`）：
+  旧网关找不到合并掉的模板时会把派活直接拒掉。
+- macOS 的 Daily / Dev 也不再需要人判：dev 包的库面本来就带门；`StorageHealth` 与 Linux
+  同姿态不设门（缺 `smartctl` 只是 `MISSING_TOOL` 警告，装上即恢复）。
+
 ## [0.72.1-alpha] - 2026-12-07
 
 **开通成功回执终于能把实例置为「已授权」（以前是一直静默失效）。**
