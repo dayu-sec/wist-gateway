@@ -3337,6 +3337,541 @@ async fn baseline_auto_grant_does_not_resurrect_a_revoked_face() {
     assert_eq!(works[0].status, "revoked");
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 方案 A：开箱基线面自动开通
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 方案 A 专用目录：两个**基线面** + 一个**服务面**。
+///
+/// 服务面（`DatabaseMetrics`）刻意做得“完全可派”（不带 `match` 门、单元 active、也挂进模板）：
+/// 一旦代码把 Feature 包的面也扫进来，用例一定会看到多余的行 —— 不留“碰巧派不出去”的假绿。
+const BASELINE_GRANT_CATALOG: &str = r#"
+catalog_version = 7
+origin = "Gateway"
+published_at = "2026-10-01T00:00:00Z"
+
+[[units]]
+unit_id = "linux-host-metrics"
+family = "HostMetrics"
+capability = "collect_metrics"
+platform = "linux"
+match = ""
+rule_ref = "agent_uplink"
+requires_privilege = "none"
+status = "active"
+
+[[units.sources]]
+kind = "MetricInterval"
+target = "15s"
+
+[[units]]
+unit_id = "linux-container-stdout"
+family = "ContainerWorkload"
+capability = "collect_logs"
+platform = "linux"
+match = "path_exists:/var/log/containers"
+rule_ref = ""
+requires_privilege = "root"
+status = "active"
+
+[[units.sources]]
+kind = "FileGlob"
+target = "/var/log/containers/*.log"
+
+[[units]]
+unit_id = "linux-pg-metrics"
+family = "DatabaseMetrics"
+capability = "collect_metrics"
+platform = "linux"
+match = ""
+rule_ref = "agent_uplink"
+requires_privilege = "root"
+status = "active"
+
+[[units.sources]]
+kind = "MetricInterval"
+target = "30s"
+
+# macOS 也要有一个基线包（内容不变式：每个平台恰好一个），
+# 否则整份目录装机失败，这一组用例会变成“什么都没开”的假绿。
+[[units]]
+unit_id = "mac-host-metrics"
+family = "HostMetrics"
+capability = "collect_metrics"
+platform = "macos"
+match = ""
+rule_ref = "agent_uplink"
+requires_privilege = "none"
+status = "active"
+
+[[units.sources]]
+kind = "MetricInterval"
+target = "15s"
+"#;
+
+const BASELINE_GRANT_PACKS: &str = r#"
+[[pack]]
+pack_id = "linux-base"
+platform = "linux"
+kind = "Baseline"
+families = ["HostMetrics", "ContainerWorkload"]
+unit_refs = ["linux-host-metrics", "linux-container-stdout"]
+catalog_version = 7
+status = "active"
+
+[[pack]]
+pack_id = "linux-datastore"
+platform = "linux"
+kind = "Feature"
+families = ["DatabaseMetrics"]
+unit_refs = ["linux-pg-metrics"]
+catalog_version = 7
+status = "active"
+
+[[pack]]
+pack_id = "macos-base"
+platform = "macos"
+kind = "Baseline"
+families = ["HostMetrics"]
+unit_refs = ["mac-host-metrics"]
+catalog_version = 7
+status = "active"
+"#;
+
+const BASELINE_GRANT_TEMPLATES: &str = r#"
+[[template]]
+template_id = "linux-host"
+machine_class = "LinuxHost"
+platform = "linux"
+pack_refs = ["linux-base", "linux-datastore"]
+catalog_version = 7
+template_version = 1
+status = "active"
+"#;
+
+/// 用上面那份目录起一个 env：服务面就在模板里，但不在基线包里。
+async fn env_with_baseline_grant_content() -> TestEnv {
+    let mut env = TestEnv::new().await;
+    let dir = env._root.join("baseline-content");
+    std::fs::create_dir_all(&dir).expect("create content dir");
+    let catalog = dir.join("catalog.toml");
+    std::fs::write(&catalog, BASELINE_GRANT_CATALOG).expect("write catalog");
+    let packs = dir.join("packs.toml");
+    std::fs::write(&packs, BASELINE_GRANT_PACKS).expect("write packs");
+    let templates = dir.join("templates.toml");
+    std::fs::write(&templates, BASELINE_GRANT_TEMPLATES).expect("write templates");
+    env.config.content_catalog_file = Some(catalog);
+    env.config.content_packs_file = Some(packs);
+    env.config.content_templates_file = Some(templates);
+    env
+}
+
+/// 一份 linux 事实：只有 `/var/log/containers` 存在（容器面能派生）。
+fn baseline_grant_report(processes: &[&str]) -> ReportAgentFactSummary {
+    let mut report = fact_report(processes);
+    report.os = "linux".to_string();
+    report.probed_paths = vec![K8S_LOG_DIR.to_string(), DOCKER_ROOT.to_string()];
+    report.present_paths = vec![K8S_LOG_DIR.to_string()];
+    report.content_digest = digest_of(&report);
+    report
+}
+
+fn standing_families(works: &[wist_contracts::work::StandingWork]) -> Vec<&str> {
+    works.iter().map(|work| work.family.as_str()).collect()
+}
+
+/// 升级现场就是这一条：事实早就在库里、内容没变 → 每次上报都走 `duplicate`。
+/// 0.73.0 只在新内容路径上落类别 / 开面，这类机器于是永远拿不到可派面（现场已撞）。
+#[tokio::test]
+async fn a_duplicate_fact_report_also_auto_grants_the_baseline_faces() {
+    let env = env_with_baseline_grant_content().await;
+    enroll_agent_credential(&env).await;
+    let report = baseline_grant_report(&["launchd"]);
+
+    // “升级前那一份”：内容摘要与这次上报完全一致。
+    // `process_executables` 只有**覆盖写**路径会改（判重分支只刷留痕），
+    // 所以故意塞一个不同的值，用它将“真的走了判重”钉住。
+    env.store
+        .upsert_agent_fact_summary(&crate::infra::StoredAgentFactSummary {
+            agent_id: "agent-node-a".to_string(),
+            content_digest: digest_of(&report),
+            os: "linux".to_string(),
+            process_executables: vec!["seeded-proc".to_string()],
+            probed_paths: report.probed_paths.clone(),
+            present_paths: report.present_paths.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("seed fact summary");
+
+    let response = post_facts(&env, &report).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let stored = env
+        .store
+        .get_agent_fact_summary("agent-node-a")
+        .await
+        .expect("store read")
+        .expect("fact summary");
+    assert_eq!(
+        stored.process_executables,
+        vec!["seeded-proc"],
+        "内容列没被覆盖 = 走的是判重分支（这条用例的前提）"
+    );
+
+    let classification = env
+        .store
+        .get_agent_classification("agent-node-a")
+        .await
+        .expect("store read")
+        .expect("判重路径也要落基线类别");
+    assert_eq!(classification.machine_class, "LinuxHost");
+    assert_eq!(classification.decided_by, "auto:platform-baseline");
+
+    let works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    assert_eq!(
+        standing_families(&works),
+        vec!["ContainerWorkload", "HostMetrics"],
+        "只开基线面；`DatabaseMetrics` 在 Feature 包里，不该被自动开：{works:?}"
+    );
+    assert!(
+        works
+            .iter()
+            .all(|work| work.updated_by == "auto:baseline" && work.status == "active"),
+        "审计主体是 auto:baseline、状态是 active：{works:?}"
+    );
+
+    // 服务面不是“派不出去”才没被自动开：人工能派（200），只是一定要人开口。
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "DatabaseMetrics" }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "这份夹具里的服务面是真正可派的，所以上面的“没被自动开”才有意义"
+    );
+}
+
+/// 每轮上报都会跑一遍自动补面：已经开过的面不能被重开。
+/// `plan_version` 每 5 分钟涨一次会把 agentd 一直打醒去重取工作。
+#[tokio::test]
+async fn repeated_fact_reports_do_not_rewrite_the_auto_granted_work() {
+    let env = env_with_baseline_grant_content().await;
+    enroll_agent_credential(&env).await;
+    let report = baseline_grant_report(&["launchd"]);
+    assert_eq!(
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let first = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    assert_eq!(first.len(), 2, "{first:?}");
+
+    // 一次新内容、一次判重：两条路径都不能改已经开出来的面。
+    let mut changed = baseline_grant_report(&["launchd", "dockerd"]);
+    changed.revision += 1;
+    post_facts(&env, &changed).await;
+    post_facts(&env, &changed).await;
+
+    let second = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    assert_eq!(second.len(), first.len(), "不得重开：{second:?}");
+    for (before, after) in first.iter().zip(second.iter()) {
+        assert_eq!(before.work_id, after.work_id);
+        assert_eq!(
+            after.plan_version, 1,
+            "自动开的面不该每轮上报都涨版本：{after:?}"
+        );
+        assert_eq!(after.updated_by, "auto:baseline");
+    }
+}
+
+/// “第一次补到一半失败”（比如 DB 锁）要在下一轮自愈：判据只认“全是自动开的、且没被撤回”。
+#[tokio::test]
+async fn an_incomplete_auto_granted_set_is_completed_on_the_next_report() {
+    let env = env_with_baseline_grant_content().await;
+    enroll_agent_credential(&env).await;
+    let report = baseline_grant_report(&["launchd"]);
+
+    // 上一轮只落下了 HostMetrics（容器面那一条没写成）。
+    env.store
+        .save_standing_work(&wist_contracts::work::StandingWork {
+            work_id: "work-agent-node-a-HostMetrics".to_string(),
+            agent_id: "agent-node-a".to_string(),
+            family: "HostMetrics".to_string(),
+            spec: r#"{"units":[]}"#.to_string(),
+            catalog_version: 7,
+            proposal_id: None,
+            plan_version: 1,
+            effective_from: "2026-10-01T00:00:00Z".to_string(),
+            status: "active".to_string(),
+            updated_by: "auto:baseline".to_string(),
+            updated_at: "2026-10-01T00:00:00Z".to_string(),
+        })
+        .await
+        .expect("seed partial work");
+
+    post_facts(&env, &report).await;
+
+    let works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    assert_eq!(
+        standing_families(&works),
+        vec!["ContainerWorkload", "HostMetrics"],
+        "缺的那一面要补上，且不多出一行：{works:?}"
+    );
+    // 已存在的那面**还是同一份工作**（work_id 不变）—— 补面不是“重建”。
+    // （它的 spec 会被“跟着事实改”重算，那是方案 A 的另一半，不在这条用例的断言范围里。）
+    let host = works
+        .iter()
+        .find(|work| work.family == "HostMetrics")
+        .expect("host work");
+    assert_eq!(host.work_id, "work-agent-node-a-HostMetrics");
+    assert_eq!(host.updated_by, "auto:baseline");
+}
+
+/// 已存在的面（任何状态）跳过：暂停的面不能被“自动补面”顺手恢复。
+#[tokio::test]
+async fn an_auto_granted_face_that_was_paused_stays_paused() {
+    let env = env_with_baseline_grant_content().await;
+    enroll_agent_credential(&env).await;
+    let report = baseline_grant_report(&["launchd"]);
+    post_facts(&env, &report).await;
+
+    let mut works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    let mut paused = works
+        .iter()
+        .find(|work| work.family == "ContainerWorkload")
+        .expect("container work")
+        .clone();
+    paused.status = "paused".to_string();
+    env.store
+        .save_standing_work(&paused)
+        .await
+        .expect("save paused");
+
+    let mut rerun = baseline_grant_report(&["launchd", "dockerd"]);
+    rerun.revision += 1;
+    post_facts(&env, &rerun).await;
+
+    works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    let container = works
+        .iter()
+        .find(|work| work.family == "ContainerWorkload")
+        .expect("container work");
+    assert_eq!(
+        container.status, "paused",
+        "暂停是人的决定，自动补面不能把它开回去：{works:?}"
+    );
+    assert_eq!(works.len(), 2, "不得因为暂停而多出一份：{works:?}");
+}
+
+/// 平台不受支持（不是 linux / macos）时什么都不做：不落类别、不开面。
+#[tokio::test]
+async fn an_unsupported_platform_gets_neither_a_class_nor_baseline_work() {
+    let env = env_with_baseline_grant_content().await;
+    enroll_agent_credential(&env).await;
+    let mut report = baseline_grant_report(&["launchd"]);
+    report.os = "freebsd".to_string();
+    report.content_digest = digest_of(&report);
+    assert_eq!(
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
+    );
+
+    assert!(
+        env.store
+            .get_agent_classification("agent-node-a")
+            .await
+            .expect("store read")
+            .is_none(),
+        "不认识的平台不编一个类别出来"
+    );
+    assert!(
+        env.store
+            .list_standing_work("agent-node-a")
+            .await
+            .expect("list standing work")
+            .is_empty(),
+        "不认识的平台没有可派的基线面"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 方案 A 的第二半：自动开的面跟着事实改
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 容器面的上报：只改“哪些路径在”，其余保持一致（`probed` 恒为两条）。
+fn container_report(processes: &[&str], present: &[&str]) -> ReportAgentFactSummary {
+    let mut report = fact_report(processes);
+    report.os = "linux".to_string();
+    report.probed_paths = vec![K8S_LOG_DIR.to_string(), DOCKER_ROOT.to_string()];
+    report.present_paths = present.iter().map(|path| path.to_string()).collect();
+    report.content_digest = digest_of(&report);
+    report
+}
+
+async fn only_standing_work(env: &TestEnv, family: &str) -> wist_contracts::work::StandingWork {
+    env.store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work")
+        .into_iter()
+        .find(|work| work.family == family)
+        .unwrap_or_else(|| panic!("missing standing work {family}"))
+}
+
+/// 机器后来换了布局（docker → k8s）：自动开的面必须跟着重算，否则那一面静默采不到东西
+/// （以前是人再点一次授权顺带重算，自动开之后没人会点）。
+#[tokio::test]
+async fn an_auto_granted_face_follows_the_facts_when_the_sources_change() {
+    let env = TestEnv::new_with_container_content().await;
+    enroll_agent_credential(&env).await;
+
+    // 第一次：只有 docker 目录。
+    assert_eq!(
+        post_facts(&env, &container_report(&["dockerd"], &[DOCKER_ROOT]))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let before = only_standing_work(&env, "ContainerWorkload").await;
+    assert_eq!(before.updated_by, "auto:baseline");
+    assert_eq!(before.plan_version, 1);
+    assert!(
+        before.spec.contains("linux-docker-container-stdout"),
+        "先指向 docker 单元：{}",
+        before.spec
+    );
+
+    // 后来 k8s 起来、docker 目录没了。
+    assert_eq!(
+        post_facts(&env, &container_report(&["kubelet"], &[K8S_LOG_DIR]))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let after = only_standing_work(&env, "ContainerWorkload").await;
+    assert!(
+        after.spec.contains("linux-container-stdout")
+            && !after.spec.contains("linux-docker-container-stdout"),
+        "spec 要跟着事实改成 k8s 单元：{}",
+        after.spec
+    );
+    assert_eq!(
+        after.plan_version, 2,
+        "spec 变了就必须抬版本，否则 agentd 不会重取"
+    );
+    assert_eq!(after.updated_by, "auto:baseline", "刷新不改审计主体");
+    assert_eq!(after.work_id, before.work_id, "同一个面还是同一份工作");
+}
+
+/// 事实变了但**裁出来的 spec 一样**：不落库、不抬版本（否则每轮上报都打醒 agentd）。
+#[tokio::test]
+async fn an_unchanged_spec_is_not_rewritten_every_report() {
+    let env = TestEnv::new_with_container_content().await;
+    enroll_agent_credential(&env).await;
+    assert_eq!(
+        post_facts(&env, &container_report(&["dockerd"], &[DOCKER_ROOT]))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+
+    // 内容真的变了（进程列表不同 → 摘要不同 → 走新内容路径），但路径没变。
+    assert_eq!(
+        post_facts(
+            &env,
+            &container_report(&["dockerd", "/usr/bin/unrelated"], &[DOCKER_ROOT])
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+
+    let work = only_standing_work(&env, "ContainerWorkload").await;
+    assert_eq!(
+        work.plan_version, 1,
+        "spec 没变就不该抬版本：{:?}",
+        work.plan_version
+    );
+    assert!(work.spec.contains("linux-docker-container-stdout"));
+}
+
+/// 人工开的面不跟着事实改：那是人的决定（要换内容，人自己再授一次）。
+#[tokio::test]
+async fn a_human_granted_face_is_not_refreshed() {
+    let env = TestEnv::new_with_container_content().await;
+    enroll_agent_credential(&env).await;
+    assert_eq!(
+        post_facts(&env, &container_report(&["dockerd"], &[DOCKER_ROOT]))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    // 人工再授一次：同一份工作，但审计主体变成 admin。
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "ContainerWorkload" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let human = only_standing_work(&env, "ContainerWorkload").await;
+    assert_eq!(human.updated_by, "admin");
+    assert_eq!(human.plan_version, 2);
+
+    // 事实换了布局：人工那份不能被自动重算。
+    post_facts(&env, &container_report(&["kubelet"], &[K8S_LOG_DIR])).await;
+    let after = only_standing_work(&env, "ContainerWorkload").await;
+    assert_eq!(after.updated_by, "admin");
+    assert_eq!(after.plan_version, 2, "人工那份不该被刷新");
+    assert!(after.spec.contains("linux-docker-container-stdout"));
+}
+
+/// 暂停的面不跟着事实改：暂停就是“先别采”，刷新它等于绕过人的决定。
+#[tokio::test]
+async fn a_paused_auto_face_is_not_refreshed() {
+    let env = TestEnv::new_with_container_content().await;
+    enroll_agent_credential(&env).await;
+    post_facts(&env, &container_report(&["dockerd"], &[DOCKER_ROOT])).await;
+
+    let mut paused = only_standing_work(&env, "ContainerWorkload").await;
+    paused.status = "paused".to_string();
+    env.store
+        .save_standing_work(&paused)
+        .await
+        .expect("save paused");
+
+    post_facts(&env, &container_report(&["kubelet"], &[K8S_LOG_DIR])).await;
+    let after = only_standing_work(&env, "ContainerWorkload").await;
+    assert_eq!(after.status, "paused");
+    assert_eq!(after.plan_version, 1);
+    assert!(after.spec.contains("linux-docker-container-stdout"));
+}
+
 #[tokio::test]
 async fn a_duplicate_fact_report_still_fills_in_the_baseline_class() {
     let env = TestEnv::new().await;
@@ -17778,7 +18313,8 @@ async fn collection_preflight_undetermined_reasons_are_machine_readable() {
     let view = get_preflight(&no_facts, "agent-node-a").await;
     assert_eq!(view["verdict"], "undetermined");
     assert_eq!(view["undetermined_reason"], "no_facts");
-    // 没事实也照样给探测白名单：点一下就能探，不用登录。
+    // 没事实时不给「没探到」的名单（`source = none`）：没有事实就不知道平台，
+    // 也就谈不到“本平台该探哪些路径”——探测命令同理入不了队（见 `enqueue_probe`）。
     assert_eq!(
         view["probe"]["not_probed_paths"],
         serde_json::Value::Null,

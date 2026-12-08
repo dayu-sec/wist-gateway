@@ -81,6 +81,13 @@ const MAX_PROBE_PATHS: usize = 512;
 /// 之后每次 GET 都把它读出来。真实容器/日志路径远低于这个值。
 const MAX_PROBE_PATH_LEN: usize = 1024;
 
+/// 「这台机器还没上报过事实」时给人看的那一句。
+///
+/// 刻意**不**写“点『预检』即可”：探测的路径名单按已上报事实里的平台取，没有事实就入不了队，
+/// 那个按钮点了不会发生任何事（0.73.0 起平台取自事实，这句提示随之作废）。
+const NO_FACTS_SUMMARY: &str =
+    "这台机器还没上报过事实：确认 agentd 在运行（它注册后会自动上报，不需要人操作）";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 线格式：Agent → 网关
 // ─────────────────────────────────────────────────────────────────────────────
@@ -490,7 +497,9 @@ fn build_view(
     };
     let Some(platform) = platform else {
         view.undetermined_reason = Some("no_facts".to_string());
-        view.summary = "这台机器还没上报过事实，先探一次（点『预检』即可，不用登录）".to_string();
+        // 不要在这里叫人点『预检』：探测的路径名单只能按**已上报事实**里的平台取
+        // （`probe_paths_for_platform`），没有事实就入不了队。那个按钮点了不会发生任何事。
+        view.summary = NO_FACTS_SUMMARY.to_string();
         return view;
     };
     // 生效类别：linux 的类别已合并成一份模板，判定只对 macOS（Daily / Dev）有意义。
@@ -519,7 +528,7 @@ fn build_view(
     // 平台解析出来了也不代表能评：没有事实就无从裁剪，展开出来只会全是「没采到」。
     if !has_facts {
         view.undetermined_reason = Some("no_facts".to_string());
-        view.summary = "这台机器还没上报过事实，先探一次（点『预检』即可，不用登录）".to_string();
+        view.summary = NO_FACTS_SUMMARY.to_string();
         return view;
     }
 

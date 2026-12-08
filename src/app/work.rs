@@ -11,7 +11,7 @@
 //!   * 一次性工作只有「可中断 + 正在跑」才允许暂停 —— 不可中断的**拒绝**，
 //!     而不是「尽力暂停」（挂起半个升级进程比不暂停更危险）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::app::content::ContentSet;
 use crate::infra::{StoredAgentFactSummary, StoredCustomLogSource, StoredOneShotWork};
@@ -157,6 +157,71 @@ pub fn derive_spec(
         log_sources,
     )
     .map(|spec| (spec, work.catalog_version))
+}
+
+/// 批量重算的结果：`(面 -> (spec, catalog_version), 面 -> 裁不出来的原因)`。
+///
+/// 单独起名是为了让 [`derive_family_specs`] 的签名能读（也不再触发 `type_complexity`）。
+pub(crate) type FamilySpecs = (BTreeMap<String, (String, i64)>, BTreeMap<String, String>);
+
+/// 一次展开，算出**指定几个面**的 spec（给「自动开的面跟着事实改」用）。
+///
+/// 为什么必须成批：[`derive_spec`] 每次都要把整份模板展开一遍。一台机器十几个基线面，
+/// 逐个调用就是十几次展开 + 十几套取数 —— 而展开结果本来就按面分好了组。
+///
+/// 返回 `(specs, skipped)`：
+///   * `specs`：`面 -> (spec, catalog_version)`，只有**选中集非空**的面在里面；
+///   * `skipped`：`面 -> 原因`，给排障看（这台机器的事实现在裁不出这个面 / 单元不存在）。
+///
+/// 只有「取不到模板」或「展开失败」才整体 `Err`：单个面裁不出来不该连坐其它面 ——
+/// 一个面的日志目录没了，不该让别的面也停止跟着事实改。
+pub(crate) fn derive_family_specs(
+    content: &ContentSet,
+    machine_class: &str,
+    platform: &str,
+    families: &BTreeSet<String>,
+    facts: &StoredAgentFactSummary,
+    capabilities: Option<&LogsCapabilities>,
+    log_sources: crate::app::log_source::SourceContext<'_>,
+) -> Result<FamilySpecs, WorkRejection> {
+    let Some(template) = content.template_for(platform, Some(machine_class)) else {
+        return Err(WorkRejection::Conflict(format!(
+            "no work template for machine class {machine_class}"
+        )));
+    };
+    if template.platform != platform {
+        return Err(WorkRejection::Conflict(format!(
+            "template {} is for {}, but the agent is {platform}",
+            template.template_id, template.platform
+        )));
+    }
+    let expansion = content
+        .expand(&template.template_id, facts, log_sources)
+        .map_err(WorkRejection::Conflict)?;
+
+    let mut specs = BTreeMap::new();
+    let mut skipped = BTreeMap::new();
+    for family in families {
+        let Some(work) = expansion.works.iter().find(|work| &work.family == family) else {
+            skipped.insert(family.clone(), "no unit selected".to_string());
+            continue;
+        };
+        match materialize_spec(
+            content,
+            &work.selected_units,
+            Some(facts),
+            capabilities,
+            log_sources,
+        ) {
+            Ok(spec) => {
+                specs.insert(family.clone(), (spec, work.catalog_version));
+            }
+            Err(rejection) => {
+                skipped.insert(family.clone(), rejection.message().to_string());
+            }
+        }
+    }
+    Ok((specs, skipped))
 }
 
 /// 容器过滤器的**减法维度**：缺能力时去掉该维度是安全的（只会多采，不会少采）。

@@ -1392,6 +1392,8 @@ pub(super) async fn ingest_fact_summary(
     ensure_baseline_classification(state, &summary.agent_id, &summary.os, &received_at).await;
     // 方案 A：开箱状态的机器直接拿基线面。
     ensure_baseline_work(state, &summary.agent_id, &summary.os).await;
+    // 事实内容变了：已经自动开的面跟着重算 spec（判重路径不必 —— 内容没变，spec 也变不了）。
+    refresh_baseline_specs(state, &summary.agent_id, &summary.os).await;
 
     (
         StatusCode::ACCEPTED,
@@ -1604,6 +1606,11 @@ const AUTO_BASELINE_ACTOR: &str = "auto:baseline";
 /// 只补**基线包**里的面（服务面在 Feature 包里，天然不在此列）；只补**采集就绪**的；
 /// 已存在的面（任何状态）跳过。
 ///
+/// 派不出去（`409`）时**不在这里发探测命令**：这条路径每 5 分钟就跑一次，在这里发命令的
+/// 爆炸半径是整张机队（队列抖动、预检的 `pending` 被污染）。而缺证据这件事本身是可自解释的：
+/// 页面把该面标成「不可授权 + 原因」，旁边就有『预检』入口。让“缺证据”走人的入口，
+/// 不让周期上报去猜测。
+///
 /// 失败一律不上抛：它只是“开箱更顺”，不能让 agent 的事实上报收到 5xx（它会一直重试）。
 async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) {
     let knowledge = state.knowledge();
@@ -1631,6 +1638,7 @@ async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) 
         return;
     };
 
+    let mut granted = 0usize;
     for family in content.baseline_families(platform) {
         if existing.contains(family.as_str())
             || !template.family_scope.iter().any(|scope| scope == &family)
@@ -1654,11 +1662,166 @@ async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) 
             AUTO_BASELINE_ACTOR,
         )
         .await;
-        // 只记一行结果：`409` 很常见（这台机器的事实裁不出该面的单元），不是故障。
+        match response.status() {
+            StatusCode::OK => granted += 1,
+            // `409` 很常见（这台机器的事实裁不出该面的单元，比如没装 docker），不是故障；
+            // 但它**每轮上报都会重来一次**，用 `info` 会在日志里堆成噪音 —— 降到 debug，
+            // 真正“开通了什么”由下面那条汇总行交代。
+            StatusCode::CONFLICT => log::debug!(
+                "event=BaselineWorkAutoGrantSkipped agent_id={agent_id} family={family}"
+            ),
+            status => log::warn!(
+                "warn baseline auto-grant failed agent_id={agent_id} family={family} status={status}"
+            ),
+        }
+    }
+    if granted > 0 {
         log::info!(
-            "event=BaselineWorkAutoGrant agent_id={agent_id} family={family} status={}",
-            response.status()
+            "event=BaselineWorkAutoGranted agent_id={agent_id} platform={platform} families={granted}"
         );
+    }
+}
+
+/// 方案 A 的另一半：**自动开的面跟着事实改**。
+///
+/// [`ensure_baseline_work`] 只补“缺的面”。已经开出来的那一面，spec 是**第一次授权那一刻**
+/// 的事实快照：机器后来装了 k8s（`/var/log/containers` 出现）而 spec 还指着 docker 目录，
+/// 这一面就会静默采不到东西 —— 以前是人再点一次授权顺带重算，自动开之后没人会点。
+///
+/// 边界：
+///   * 只碰 `updated_by = auto:baseline` **且** `status = active` 的行。人工 / 关键服务开的、
+///     以及被暂停 / 撤回的一律不动 —— 那是人的决定，不是事实的推导结果。
+///   * spec（与 catalog_version）没变就**不落库、不 bump 序列**：`plan_version` 每轮上报都涨
+///     会把 agentd 一直打醒重取工作。
+///   * 只在**事实内容变了**的那条路径上调用（判重路径的内容没变，spec 不可能变）。
+///   * 某个面现在裁不出来（日志目录没了、单元不适用于这台机器）就**保持原来的 spec**：
+///     “这个面现在采不到东西”与“取消这个面的授权”不是一回事，后者得人来。
+///
+/// 失败一律不上抛（理由同 `ensure_baseline_work`：不能把事实上报打成 5xx）。
+async fn refresh_baseline_specs(state: &ApiState, agent_id: &str, platform: &str) {
+    let knowledge = state.knowledge();
+    let Some(content) = knowledge.content.as_deref() else {
+        return;
+    };
+    let works = match state.store.list_standing_work(agent_id).await {
+        Ok(works) => works,
+        Err(err) => {
+            log::warn!("warn baseline spec refresh skipped agent_id={agent_id}: {err}");
+            return;
+        }
+    };
+    let targets: Vec<&wist_contracts::work::StandingWork> = works
+        .iter()
+        .filter(|work| work.updated_by == AUTO_BASELINE_ACTOR && work.status == "active")
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let families: std::collections::BTreeSet<String> =
+        targets.iter().map(|work| work.family.clone()).collect();
+
+    let facts = match crate::api::preflight::evaluation_facts(state, agent_id).await {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return,
+        Err(err) => {
+            log::warn!("warn baseline spec refresh skipped agent_id={agent_id}: {err}");
+            return;
+        }
+    };
+    let classification = state
+        .store
+        .get_agent_classification(agent_id)
+        .await
+        .ok()
+        .flatten();
+    let Some(machine_class) = content.effective_machine_class(
+        platform,
+        classification
+            .as_ref()
+            .map(|item| item.machine_class.as_str()),
+    ) else {
+        return;
+    };
+    let (capabilities, agent_version) = match state.store.get_agent(agent_id).await {
+        Ok(Some(agent)) => (agent.logs_capabilities, agent.version),
+        Ok(None) => (None, String::new()),
+        Err(err) => {
+            log::warn!("warn baseline spec refresh skipped agent_id={agent_id}: {err}");
+            return;
+        }
+    };
+    let log_sources = match state.store.list_agent_log_sources(agent_id).await {
+        Ok(sources) => sources,
+        Err(err) => {
+            log::warn!("warn baseline spec refresh skipped agent_id={agent_id}: {err}");
+            return;
+        }
+    };
+    let source_context = crate::app::log_source::SourceContext {
+        log_sources: &log_sources,
+        roots: &state.config.allowed_source_roots,
+        agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
+    };
+    let (specs, skipped) = match crate::app::work::derive_family_specs(
+        content,
+        &machine_class,
+        platform,
+        &families,
+        &facts,
+        capabilities.as_ref(),
+        source_context,
+    ) {
+        Ok(pair) => pair,
+        Err(rejection) => {
+            log::debug!(
+                "event=BaselineSpecRefreshSkipped agent_id={agent_id} reason={}",
+                rejection.message()
+            );
+            return;
+        }
+    };
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut changed = 0usize;
+    for work in targets {
+        let Some((spec, catalog_version)) = specs.get(&work.family) else {
+            if let Some(reason) = skipped.get(&work.family) {
+                log::debug!(
+                    "event=BaselineSpecRefreshSkipped agent_id={agent_id} family={} reason={reason}",
+                    work.family
+                );
+            }
+            continue;
+        };
+        if spec == &work.spec && *catalog_version == work.catalog_version {
+            continue;
+        }
+        // `effective_from` 刻意不动：那是“这份授权从什么时候开始生效”，不是“最后一次改”。
+        let updated = wist_contracts::work::StandingWork {
+            spec: spec.clone(),
+            catalog_version: *catalog_version,
+            plan_version: work.plan_version + 1,
+            updated_at: now.clone(),
+            ..work.clone()
+        };
+        if let Err(err) = state.store.save_standing_work(&updated).await {
+            log::warn!(
+                "warn baseline spec refresh failed agent_id={agent_id} family={}: {err}",
+                work.family
+            );
+            continue;
+        }
+        log::info!(
+            "event=BaselineSpecRefreshed agent_id={agent_id} family={} plan_version={}",
+            work.family,
+            updated.plan_version
+        );
+        changed += 1;
+    }
+    if changed > 0
+        && let Err(err) = state.store.next_work_sequence(agent_id, &now).await
+    {
+        log::warn!("warn baseline spec refresh sequence bump failed agent_id={agent_id}: {err}");
     }
 }
 
