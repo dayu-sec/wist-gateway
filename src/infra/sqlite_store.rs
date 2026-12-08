@@ -22,7 +22,7 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
     SqliteRow, SqliteSynchronous,
 };
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::{QueryBuilder, Row, Sqlite, Transaction};
 use wist_api::status::command_outcome;
 use wist_error::StoreReason;
 
@@ -199,6 +199,38 @@ impl SqliteStore {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// 开一个**写事务**（`BEGIN IMMEDIATE`）。
+    ///
+    /// 为什么不能用默认的 `BEGIN`（deferred）：一个**先读后写**的延迟事务在 WAL 下要把
+    /// 读快照升级成写事务，期间只要别的连接提交过，SQLite 就**立刻**返回
+    /// `SQLITE_BUSY_SNAPSHOT`（错误码 517），而且**不调用 busy handler** —— 也就是说
+    /// `busy_timeout` 对这种失败**无效**（等多久都没用，那个快照已经过期了）。
+    ///
+    /// 现场就是这个形状：`record_agent_status` 先 `SELECT` 再 `UPSERT`，7 台 agentd
+    /// 每 30s 各报一次，累计刷了 **19,977 条** `database is locked`（全是 517）。
+    ///
+    /// `BEGIN IMMEDIATE` 在**开头**就拿写锁：拿不到时走 busy handler（最多等
+    /// `busy_timeout`），于是并发从“瞬间失败”变成“排队”。代价是写锁从 BEGIN 就持有，
+    /// 所以只给**短事务**用它。
+    async fn begin_write(&self) -> StoreResult<Transaction<'static, Sqlite>> {
+        // 等锁超过 1s 记一行：以前只有“失败”才看得到（517 / 500），看不到“在等”。
+        // 这条是运维侧的早期信号（谁在持锁、锁压力什么时候起来），不是故障日志。
+        let started = std::time::Instant::now();
+        let tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| sql_error(err, "begin write transaction"))?;
+        let waited = started.elapsed();
+        if waited >= Duration::from_secs(1) {
+            log::warn!(
+                "event=SqliteWriteLockWaited waited_ms={}",
+                waited.as_millis()
+            );
+        }
+        Ok(tx)
     }
 
     /// 一次性导入旧版单文件 JSON 存储。
@@ -2742,11 +2774,9 @@ impl Store for SqliteStore {
     }
 
     async fn record_agent_status(&self, update: &AgentStatusUpdate<'_>) -> StoreResult<bool> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|err| sql_error(err, "begin record agent status"))?;
+        // 写事务：见 [`SqliteStore::begin_write`] —— 默认 `BEGIN` 在这里会撞 517（快照失效），
+        // 而 `busy_timeout` 对 517 不生效，于是一条正常的状态上报变成 500。
+        let mut tx = self.begin_write().await?;
         if !agent_exists_tx(&mut tx, update.agent_id).await? {
             // 不再静默丢弃：调用方据此返回 404/409。
             return Ok(false);
@@ -6899,6 +6929,342 @@ mod tests {
             source: source.to_string(),
             output_write_failing,
         }
+    }
+
+    /// 文件库（并发用例必须用它：内存库是“每连接一个库”，池被强制成 1 条连接，永远不争）。
+    async fn file_store(name: &str) -> (SqliteStore, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "wist-gateway-lock-{name}-{}-{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let store = SqliteStore::connect_path(&path)
+            .await
+            .expect("open file store");
+        (store, path)
+    }
+
+    fn drop_file_db(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+        }
+    }
+
+    /// `517` 的根因：**先读后写**的延迟事务要把读快照升级成写事务，期间只要别人提交过就
+    /// 立刻 `SQLITE_BUSY_SNAPSHOT`（517），而 busy handler 不参与。`begin_write` 把写锁
+    /// 提到 BEGIN，矛盾就从“失败”变成“排队”。
+    ///
+    /// 这条用例钉的就是“写锁提前拿到了”：事务开着时，另一个连接的写**必须**被挡。
+    #[tokio::test]
+    async fn begin_write_takes_the_write_lock_up_front() {
+        let (store, path) = file_store("immediate").await;
+        register(&store, "hash-l", "agent-1", "inst-1").await;
+
+        let mut tx = store.begin_write().await.expect("begin write");
+        // 先读（正是 `record_agent_status` 的形状）：延迟事务要到这一步才拿读快照。
+        sqlx::query_scalar::<_, String>("SELECT agent_id FROM agents WHERE agent_id = ?1")
+            .bind("agent-1")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read inside tx");
+
+        // 另一个连接：busy_timeout 压到 100ms，让它“稍等就报 BUSY”而不是阻塞很久。
+        let other = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))
+                    .expect("dsn")
+                    .busy_timeout(Duration::from_millis(100)),
+            )
+            .await
+            .expect("second pool");
+        let blocked = sqlx::query("UPDATE agents SET hostname = 'x' WHERE agent_id = 'agent-1'")
+            .execute(&other)
+            .await;
+        assert!(
+            blocked.is_err(),
+            "begin_write 必须已经持有写锁；这里被放行就说明还是延迟事务（= 517 的前提）"
+        );
+
+        tx.commit().await.expect("commit");
+        sqlx::query("UPDATE agents SET hostname = 'x' WHERE agent_id = 'agent-1'")
+            .execute(&other)
+            .await
+            .expect("事务结束后另一个连接应该能写");
+
+        other.close().await;
+        store.pool().close().await;
+        drop_file_db(&path);
+    }
+
+    /// 并发状态上报全部成功（改之前会间歇性 517，返回 500 给 agentd）。
+    #[tokio::test]
+    async fn concurrent_status_reports_all_succeed() {
+        let (store, path) = file_store("concurrent").await;
+        register(&store, "hash-c", "agent-1", "inst-1").await;
+
+        let mut tasks = Vec::new();
+        for task in 0..8u32 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                for round in 0..25u32 {
+                    store
+                        .record_agent_status(&AgentStatusUpdate {
+                            logs_capabilities: None,
+                            investigation_capabilities: None,
+                            exec_capabilities: None,
+                            agent_id: "agent-1",
+                            instance_id: "inst-1",
+                            boot_id: "boot-1",
+                            version: "0.1.0",
+                            last_seen_at: "2026-01-02T00:00:00+00:00",
+                            memory_bytes: None,
+                            cpu_percent: None,
+                            cpu_cores: None,
+                            admin_latency_ms: None,
+                            discovery_policy_version: None,
+                            work_state_changes: None,
+                            local_work: None,
+                            uplink_state: None,
+                        })
+                        .await
+                        .unwrap_or_else(|err| panic!("task {task} round {round}: {err}"));
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.expect("join status task");
+        }
+
+        let agent = store.get_agent("agent-1").await.unwrap().expect("agent");
+        assert_eq!(agent.last_seen_at, "2026-01-02T00:00:00+00:00");
+
+        store.pool().close().await;
+        drop_file_db(&path);
+    }
+
+    /// 另开一个连接池（同一个库文件）：用来从“另一个连接”角度验证锁行为。
+    ///
+    /// `busy` 特意可以压得很短：需要“稍等就报 BUSY”的用例不必等满 10s。
+    async fn write_pool(path: &Path, busy: Duration) -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))
+                    .expect("dsn")
+                    .busy_timeout(busy),
+            )
+            .await
+            .expect("second pool")
+    }
+
+    fn status_update() -> AgentStatusUpdate<'static> {
+        AgentStatusUpdate {
+            logs_capabilities: None,
+            investigation_capabilities: None,
+            exec_capabilities: None,
+            agent_id: "agent-1",
+            instance_id: "inst-1",
+            boot_id: "boot-1",
+            version: "0.1.0",
+            last_seen_at: "2026-01-02T00:00:00+00:00",
+            memory_bytes: None,
+            cpu_percent: None,
+            cpu_cores: None,
+            admin_latency_ms: None,
+            discovery_policy_version: None,
+            work_state_changes: None,
+            local_work: None,
+            uplink_state: None,
+        }
+    }
+
+    /// `517` 的机制本身留一条“文档用例”。
+    ///
+    /// 延迟事务（默认 `BEGIN`）先读后写，中间别人提交过 → SQLite 必须让这个写失败，
+    /// 否则它会基于过期快照写入。这条用例把机制钉在测试里：将来谁把 `begin_write`
+    /// 改回 `pool.begin()`，除了并发用例，这里也会直接告诉你为什么错。
+    #[tokio::test]
+    async fn a_deferred_read_then_write_transaction_fails_when_someone_commits() {
+        let (store, path) = file_store("deferred").await;
+        register(&store, "hash-d", "agent-1", "inst-1").await;
+        let other = write_pool(&path, Duration::from_millis(200)).await;
+
+        let mut tx = store.pool().begin().await.expect("begin deferred");
+        sqlx::query_scalar::<_, String>("SELECT agent_id FROM agents WHERE agent_id = ?1")
+            .bind("agent-1")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read inside tx");
+        // 别人提交一次 → 上面那个读快照就过期了。
+        sqlx::query("UPDATE agents SET hostname = 'y' WHERE agent_id = 'agent-1'")
+            .execute(&other)
+            .await
+            .expect("concurrent commit");
+
+        let failed = sqlx::query("UPDATE agents SET hostname = 'z' WHERE agent_id = 'agent-1'")
+            .execute(&mut *tx)
+            .await;
+        let err = failed.expect_err("延迟事务升级快照必须失败（这正是 517）");
+        assert!(
+            err.to_string().contains("locked"),
+            "期望 database is locked：{err}"
+        );
+
+        drop(tx);
+        other.close().await;
+        store.pool().close().await;
+        drop_file_db(&path);
+    }
+
+    /// 未知 agent 提前返回时不能把写锁带走（否则后面所有写都要等 10s 才失败）。
+    #[tokio::test]
+    async fn an_unknown_agent_report_releases_the_write_lock() {
+        let (store, path) = file_store("unknown").await;
+        // 故意不 register：`record_agent_status` 会 `Ok(false)` 提前返回。
+        assert!(
+            !store
+                .record_agent_status(&status_update())
+                .await
+                .expect("no error"),
+            "未知 agent 返回 false"
+        );
+
+        // 另一个连接立刻能写：事务 drop 就该回滚并释放写锁，不用等 busy_timeout。
+        let other = write_pool(&path, Duration::from_millis(200)).await;
+        sqlx::query("UPDATE agents SET hostname = 'x' WHERE agent_id = 'nobody'")
+            .execute(&other)
+            .await
+            .expect("提前返回必须已经释放写锁");
+
+        other.close().await;
+        store.pool().close().await;
+        drop_file_db(&path);
+    }
+
+    /// WAL 下读快照不妨碍写者提交（把 `journal_mode = WAL` 这个前提也钉住）。
+    #[tokio::test]
+    async fn an_open_read_snapshot_does_not_block_the_status_write() {
+        let (store, path) = file_store("reader").await;
+        register(&store, "hash-r", "agent-1", "inst-1").await;
+
+        let reader = write_pool(&path, Duration::from_millis(200)).await;
+        let mut read_tx = reader.begin().await.expect("reader txn");
+        sqlx::query_scalar::<_, String>("SELECT agent_id FROM agents WHERE agent_id = 'agent-1'")
+            .fetch_one(&mut *read_tx)
+            .await
+            .expect("read");
+
+        store
+            .record_agent_status(&status_update())
+            .await
+            .expect("WAL 下读快照不该挡住写者");
+
+        read_tx.rollback().await.ok();
+        reader.close().await;
+        store.pool().close().await;
+        drop_file_db(&path);
+    }
+
+    /// 第二个写者**排队**而不是失败：这是 `BEGIN IMMEDIATE` 相对延迟事务的核心差别。
+    #[tokio::test]
+    async fn a_second_writer_queues_instead_of_failing() {
+        let (store, path) = file_store("queue").await;
+        register(&store, "hash-q", "agent-1", "inst-1").await;
+
+        let first = store.begin_write().await.expect("first writer");
+        let waiter = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut tx = store.begin_write().await?;
+                sqlx::query("UPDATE agents SET hostname = 'w' WHERE agent_id = 'agent-1'")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| sql_error(err, "queue write"))?;
+                tx.commit()
+                    .await
+                    .map_err(|err| sql_error(err, "queue commit"))?;
+                Ok::<(), StoreError>(())
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !waiter.is_finished(),
+            "第二个写者必须还在排队（已结束说明写锁没被提前拿住）"
+        );
+
+        first.commit().await.expect("release write lock");
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("排队后应该在 busy_timeout 内完成")
+            .expect("join")
+            .expect("write");
+
+        store.pool().close().await;
+        drop_file_db(&path);
+    }
+
+    /// 一次状态上报会按顺序写 4 类表（状态 / 画像 / 证书 / 命令）。多台并发时不能任何一个失败。
+    #[tokio::test]
+    async fn a_status_report_writing_several_tables_concurrently_all_succeed() {
+        let (store, path) = file_store("mixed").await;
+        register(&store, "hash-m", "agent-1", "inst-1").await;
+
+        let mut tasks = Vec::new();
+        for task in 0..6u32 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                for round in 0..15u32 {
+                    let step = format!("{task}/{round}");
+                    store
+                        .record_agent_status(&status_update())
+                        .await
+                        .unwrap_or_else(|err| panic!("status {step}: {err}"));
+                    store
+                        .record_agent_machine_profile(&AgentMachineProfileUpdate {
+                            agent_id: "agent-1",
+                            node_id: "node-1",
+                            hostname: "host-1",
+                            machine_id: "machine-1",
+                            ip_addresses: None,
+                            updated_at: "2026-01-02T00:00:00+00:00",
+                        })
+                        .await
+                        .unwrap_or_else(|err| panic!("profile {step}: {err}"));
+                    store
+                        .upsert_agent_certificate_status(&StoredAgentCertificateStatus {
+                            agent_id: "agent-1".to_string(),
+                            not_after: "2026-06-01T00:00:00Z".to_string(),
+                            remaining_seconds: 3600,
+                            state: "valid".to_string(),
+                            last_renewal: None,
+                            reported_at: "2026-01-02T00:00:00+00:00".to_string(),
+                        })
+                        .await
+                        .unwrap_or_else(|err| panic!("certificate {step}: {err}"));
+                    store
+                        .ack_agent_command(
+                            "agent-1",
+                            "cmd-missing",
+                            "2026-01-02T00:00:00+00:00",
+                            "succeeded",
+                            "",
+                        )
+                        .await
+                        .unwrap_or_else(|err| panic!("ack {step}: {err}"));
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.expect("join mixed task");
+        }
+
+        let agent = store.get_agent("agent-1").await.unwrap().expect("agent");
+        assert_eq!(agent.version, "0.1.0");
+
+        store.pool().close().await;
+        drop_file_db(&path);
     }
 
     #[tokio::test]
