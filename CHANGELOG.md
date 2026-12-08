@@ -3,6 +3,51 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.73.3-alpha] - 2026-12-08
+
+**修复：状态心跳被 SQLite 的 `SQLITE_BUSY_SNAPSHOT`（错误码 517）打成 500。**
+
+### 修复（先读后写的延迟事务在 WAL 下会瞬间失败）
+
+- `record_agent_status` 用默认 `BEGIN`（deferred）先 `SELECT` 再 `UPSERT`。WAL 下这要把
+  读快照升级成写事务，期间只要别的连接提交过，SQLite **立刻**返回
+  `SQLITE_BUSY_SNAPSHOT`（517），**且不调用 busy handler** —— `busy_timeout(10s)` 对它无效。
+- 现场 7 台 agentd 每 30s 上报一次，累计刷了 **19,977 条** `database is locked`（517），
+  每条都把一次正常心跳变成 500（agentd 会重试，不丢数据，但告警被淡掉）。
+- 现在短的**写事务**统一走 `begin_write()`（`BEGIN IMMEDIATE`）：开头就拿写锁，
+  拿不到时走 busy handler 排队，而不是瞬间失败。
+- 只动日志里实际报错的入口（`record_agent_status`）。其余 `.begin()` 站点是同样的形状但
+  未在日志中出现 —— 留待有证据时再改，不顺手扩大战线。
+
+### 测试
+
+- `begin_write_takes_the_write_lock_up_front`：事务开着时另一个连接的写必须被挡住
+  （钉住“写锁提前拿到”）。
+- `concurrent_status_reports_all_succeed`：8 任务 × 25 轮并发 `record_agent_status`
+  全部成功。**这条对旧代码可复现**：改回延迟事务后立即跑出 `code: 517 / code: 5`
+  （与现场签名一致），改后连跑 5 次全绿。
+- `a_second_writer_queues_instead_of_failing`：第二个写者**阻塞**，第一个提交后才完成。
+  对旧代码同样失败（“已结束说明写锁没被提前拿住”）。
+- `an_unknown_agent_report_releases_the_write_lock`：提前返回（未知 agent）不把写锁带走。
+- `an_open_read_snapshot_does_not_block_the_status_write`：WAL 下读快照不阻碍写 ——
+  同时钉住 `journal_mode = WAL` 这个前提没被改掉。
+- `a_status_report_writing_several_tables_concurrently_all_succeed`：一次上报实际会写
+  4 类表（状态 / 画像 / 证书 / 命令 ack），并发下不能任何一个失败。
+- `a_deferred_read_then_write_transaction_fails_when_someone_commits`：把 517 的**机制**
+  本身写成用例（以后有人把 `begin_write` 改回 `pool.begin()`，这里会直接告诉你为什么错）。
+
+### 可观测性
+
+- 新增 `event=SqliteWriteLockWaited waited_ms=...`（等锁 ≥1s）：以前只有“失败”才看得到
+  （517 / 500），看不到“在等”。这条是运维侧的早期信号，不是故障日志。
+
+### 已知未覆盖
+
+- 其余 ~300 条 `database is locked`（`code: 5`）来自**单语句写**（自观测采样、
+  gwlinkd 心跳、快照配置等）。它们会走 busy handler，是真等满 10s 才失败 —— 说明当时
+  有别的写事务长时间持锁，与 517 不是同一个根因。下一步的“运行时态进内存”会把这些
+  高频写整体消掉。
+
 ## [0.73.2-alpha] - 2026-12-08
 
 **补丁：让自动开的面真的“跟着事实改”，并把两处会误导人的地方修正。**
