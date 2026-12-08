@@ -102,7 +102,7 @@ pub fn derive_spec(
     capabilities: Option<&wist_contracts::capability_report::LogsCapabilities>,
     log_sources: crate::app::log_source::SourceContext<'_>,
 ) -> Result<(String, i64), WorkRejection> {
-    let Some(template) = content.template_for_machine_class(machine_class) else {
+    let Some(template) = content.template_for(platform, Some(machine_class)) else {
         return Err(WorkRejection::Conflict(format!(
             "no work template for machine class {machine_class}"
         )));
@@ -1900,7 +1900,7 @@ status = "active"
             &["/var/log/containers"],
         );
         let expansion = content
-            .expand("linux-compute", &facts, Default::default())
+            .expand("linux-host", &facts, Default::default())
             .expect("expand");
         let containers = expansion
             .works

@@ -1382,6 +1382,57 @@ pub(super) async fn ingest_fact_summary(
         }
     };
 
+    // 平台事实到了：直接把基线类别落库（**两个平台都这样**）。
+    //
+    // 为什么要落一条而不是“让下游自己推”：类别仍然是工作模板的键（`linux-host` / `macos`），
+    // 页面也要靠它判断“这台机器该有哪些面”。平台已经由事实确定，再让人点一下
+    // 就是一道不产生信息的阀。macOS 的 Daily / Dev 也一样 —— 那几块面（开发工具链 /
+    // 本地库 / 存储健康）都有自己的事实门，不再需要人先贴一个“开发机”。
+    //
+    // 自动行**跟着事实走**：上一次是自动落的、而平台变了的（改了 os，或早期数据不一致），
+    // 就按当前平台重写。人工判定过的行永远不动 —— 那是人的决定。
+    if let Some(baseline) = crate::app::content::baseline_machine_class(&summary.os) {
+        match state
+            .store
+            .get_agent_classification(&summary.agent_id)
+            .await
+        {
+            // 人工判定：不动它（改判仍是人的事）。
+            Ok(Some(existing)) if !existing.decided_by.starts_with(AUTO_CLASSIFICATION_ACTOR) => {}
+            Ok(existing) => {
+                // 已经是当前平台的基线：不重写（否则每轮上报都刷一次 `decided_at`）。
+                if existing.as_ref().map(|row| row.machine_class.as_str()) == Some(baseline) {
+                    // 无需动作。
+                } else {
+                    let classification = crate::infra::StoredAgentClassification {
+                        agent_id: summary.agent_id.clone(),
+                        machine_class: baseline.to_string(),
+                        suggestion_id: None,
+                        note: Some("由平台事实自动归档".to_string()),
+                        decided_by: AUTO_CLASSIFICATION_ACTOR.to_string(),
+                        decided_at: received_at.clone(),
+                    };
+                    if let Err(err) = state
+                        .store
+                        .upsert_agent_classification(&classification)
+                        .await
+                    {
+                        // 失败不能连带把事实丢掉：退回到“没判定”也只是少个展示结论，
+                        // 派活那边本来就已经能按平台基线自己取模板。
+                        log::warn!(
+                            "warn auto classification failed agent_id={}: {err}",
+                            summary.agent_id
+                        );
+                    }
+                }
+            }
+            Err(err) => log::warn!(
+                "warn auto classification read failed agent_id={}: {err}",
+                summary.agent_id
+            ),
+        }
+    }
+
     (
         StatusCode::ACCEPTED,
         Json(FactSummaryAccepted {
@@ -1523,62 +1574,33 @@ fn check_list(field: &str, values: &[String], max_len: usize) -> Result<(), Stri
     Ok(())
 }
 
-/// 按规则表算建议并落库，返回生效的建议。
+/// 自动归档的行标记：`decided_by` 以它开头 = 这条是**平台事实推出来的**，不是人判的。
 ///
-/// `current` 传 `None` = 「新内容一律重算」（收到新事实）；传已存建议 = 「仅当过期才重算」
-/// （读取路径）。两种调用共用同一份判据，避免两处逻辑漂移。
+/// 它决定两件事：事实变了可以重写（自动行跟着事实走）；有人判过就不动。
+const AUTO_CLASSIFICATION_ACTOR: &str = "auto:platform-baseline";
+
+/// 保证「用途建议」不残留。
 ///
-/// 三种情况要分清：
-///   - 没配规则表：不推断，也**不动**已有建议 —— 页面能看到它的 `computed_at`，人自己判；
-///   - 算出建议：覆盖写入（建议可变可过期）；
-///   - 确实不该有建议（平台无规则册，或既无命中又无基线）：**清掉旧建议** ——
-///     旧结论是照着旧事实算的，留着比没有更误导。
+/// **用途判定已经整体取消**：两个平台的模板各只有一份，面能不能采由单元的事实门回答。
+/// 没有“要判的事”，也就没有可建议的类别 —— 这里只负责把历史遗留的建议清掉，
+/// 否则页面会继续展示一个“建议类别”，把人引去做一件不再影响采集的判定。
+///
+/// 规则表（`purpose-rules.toml`）与 `purpose::infer` 现已无消费者，随
+/// “删除用途判定体系”一起下线（Phase 3）；本函数保留签名是为了不再改调用点。
 pub(super) async fn ensure_fresh_suggestion(
     state: &ApiState,
     summary: &StoredAgentFactSummary,
-    current: Option<StoredPurposeSuggestion>,
-    computed_at: &str,
+    _current: Option<StoredPurposeSuggestion>,
+    _computed_at: &str,
 ) -> Result<Option<StoredPurposeSuggestion>, String> {
-    let knowledge = state.knowledge();
-    let Some(table) = knowledge.purpose_rules.as_deref() else {
-        return Ok(current);
-    };
-    // 过期判据：**规则册换了版本**。两个锚都要看：
-    //   - `rule_set_id`（如 `macos-v1`）= 分册 id；
-    //   - `purpose_version` = 整表版本。
-    // 只看前者，策展侧"改了内容却忘了改分册 id"就会让读取路径看不出过期、把旧结论当现役；
-    // 只看后者，分册更换又感知不到。两者任一变了就重算（设计 §8.2）。
-    // 迁移前的老行 `purpose_version` 为 NULL → 这里会判成过期、重算一次并把版本补上
-    // （只发生一次，是为了把锚补齐，不是 bug）。
-    let expected = table
-        .for_platform(&summary.os)
-        .map(|set| set.rule_set_id.clone());
-    let expected_version = Some(i64::from(table.purpose_version));
-    if let Some(suggestion) = current.as_ref()
-        && suggestion.rule_set_id.as_deref() == expected.as_deref()
-        && suggestion.purpose_version == expected_version
-    {
-        return Ok(current);
-    }
-    let suggestion_id = new_secret_token("sug")?;
-    match crate::app::purpose::infer(summary, table, &suggestion_id, computed_at) {
-        Some(suggestion) => {
-            state
-                .store
-                .upsert_purpose_suggestion(&suggestion)
-                .await
-                .map_err(|err| format!("store purpose suggestion: {err}"))?;
-            Ok(Some(suggestion))
-        }
-        None => {
-            state
-                .store
-                .clear_purpose_suggestion(&summary.agent_id)
-                .await
-                .map_err(|err| format!("clear purpose suggestion: {err}"))?;
-            Ok(None)
-        }
-    }
+    // **无条件清**（不搞“有才清”）：上报路径传的 `current` 恒为 `None`，
+    // 按 `current.is_some()` 做条件清扫会让历史建议在那一侧永远清不掉。
+    state
+        .store
+        .clear_purpose_suggestion(&summary.agent_id)
+        .await
+        .map_err(|err| format!("clear purpose suggestion: {err}"))?;
+    Ok(None)
 }
 
 /// 鉴权：**只有一条凭据路径 —— 客户端证书（mTLS，§5.2）**。

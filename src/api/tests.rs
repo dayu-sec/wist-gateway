@@ -3159,7 +3159,7 @@ async fn fact_summary_ingest_rejects_present_paths_that_were_not_probed() {
 }
 
 #[tokio::test]
-async fn fact_summary_ingest_stores_the_summary_and_produces_a_suggestion() {
+async fn fact_summary_ingest_stores_the_summary_and_auto_classifies() {
     let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
     enroll_agent_credential(&env).await;
     let report = fact_report(&["/usr/bin/xcodebuild", "launchd"]);
@@ -3183,31 +3183,92 @@ async fn fact_summary_ingest_stores_the_summary_and_produces_a_suggestion() {
 
     let view = get_purpose_view(&env, "agent-node-a").await;
     assert_eq!(view["agent_id"], "agent-node-a");
-    // 建议确实**落库**了（不再看回执里带不带 suggestion_id：
-    // 数据面的回执只报“这批记录处理结果”，不带业务字段）。
+    assert_eq!(view["fact_summary"]["content_digest"], digest_of(&report));
+    // 用途判定已整体取消：不再产出建议，直接落平台基线类别（macOS 也一样）。
+    assert!(view["suggestion"].is_null(), "{view}");
+    assert_eq!(view["classification"]["machine_class"], "MacDaily");
+    assert_eq!(
+        view["classification"]["decided_by"],
+        "auto:platform-baseline"
+    );
+}
+
+#[tokio::test]
+async fn a_linux_fact_summary_fills_in_the_baseline_class_automatically() {
+    // 平台事实一到就把基线类别落库：不再把“先点一下用途判定”当成派活的前提。
+    let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
+    enroll_agent_credential(&env).await;
+
+    let mut report = fact_report(&["postgres"]);
+    report.os = "linux".to_string();
+    assert_eq!(
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
+    );
+
+    let classification = env
+        .store
+        .get_agent_classification("agent-node-a")
+        .await
+        .expect("store read")
+        .expect("auto classification");
+    assert_eq!(classification.machine_class, "LinuxHost");
+    assert_eq!(classification.decided_by, "auto:platform-baseline");
+    // 也不再有“建议”：模板只有一份，建议只会把人引去做无意义的判定。
     assert!(
         env.store
             .get_purpose_suggestion("agent-node-a")
             .await
             .expect("store read")
-            .is_some()
+            .is_none()
     );
-    assert_eq!(view["fact_summary"]["content_digest"], digest_of(&report));
-    assert_eq!(view["suggestion"]["suggested_class"], "MacDev");
-    // 单类命中（无次高分）→ 100；40 >= weak_score(20) 不打折。
-    assert_eq!(view["suggestion"]["confidence"], 100);
-    assert_eq!(view["suggestion"]["method"], "rule");
-    assert_eq!(view["suggestion"]["rule_set_id"], "macos-v1");
+
+    // 人工改判过的行不被动：重报事实也不覆盖它。
+    env.store
+        .upsert_agent_classification(&crate::infra::StoredAgentClassification {
+            agent_id: "agent-node-a".to_string(),
+            machine_class: "LinuxHost".to_string(),
+            suggestion_id: None,
+            note: Some("人工".to_string()),
+            decided_by: "admin".to_string(),
+            decided_at: "2026-12-08T00:00:00Z".to_string(),
+        })
+        .await
+        .expect("store human classification");
+    let mut report = fact_report(&["postgres", "redis"]);
+    report.os = "linux".to_string();
     assert_eq!(
-        view["suggestion"]["signals"][0]["rule_id"],
-        "mac-dev-xcodebuild"
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
     );
+    let classification = env
+        .store
+        .get_agent_classification("agent-node-a")
+        .await
+        .expect("store read")
+        .expect("classification");
+    assert_eq!(classification.decided_by, "admin");
+}
+
+#[tokio::test]
+async fn a_macos_fact_summary_also_auto_classifies() {
+    // macOS 也不再需要人判：Daily / Dev 那几块面（开发工具链 / 本地库 / 存储健康）
+    // 都有自己的事实门，由实际装了什么决定。
+    let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
+    enroll_agent_credential(&env).await;
+    let report = fact_report(&["/usr/bin/xcodebuild"]);
     assert_eq!(
-        view["suggestion"]["signals"][0]["value"],
-        "/usr/bin/xcodebuild"
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
     );
-    // 没写过判定 → classification 为空（页面看到的是「还没人定」，不是默认值）。
-    assert!(view["classification"].is_null());
+    let classification = env
+        .store
+        .get_agent_classification("agent-node-a")
+        .await
+        .expect("store read")
+        .expect("auto classification");
+    assert_eq!(classification.machine_class, "MacDaily");
+    assert_eq!(classification.decided_by, "auto:platform-baseline");
 }
 
 #[tokio::test]
@@ -3222,23 +3283,24 @@ async fn fact_summary_ingest_is_idempotent_on_the_content_digest() {
     );
     let first = env
         .store
-        .get_purpose_suggestion("agent-node-a")
+        .get_agent_fact_summary("agent-node-a")
         .await
         .expect("store read")
-        .expect("suggestion");
+        .expect("fact summary");
 
-    // 重发同一份内容：不重写、不重算，建议 id 不变（而不是被重新算成新 id）。
+    // 重发同一份内容：不重写内容列（只在 duplicate 路径刷留痕）。
     assert_eq!(
         post_facts(&env, &report).await.status(),
         StatusCode::ACCEPTED
     );
     let second = env
         .store
-        .get_purpose_suggestion("agent-node-a")
+        .get_agent_fact_summary("agent-node-a")
         .await
         .expect("store read")
-        .expect("suggestion");
-    assert_eq!(second.suggestion_id, first.suggestion_id);
+        .expect("fact summary");
+    assert_eq!(second.content_digest, first.content_digest);
+    assert_eq!(second.process_executables, first.process_executables);
 }
 
 #[tokio::test]
@@ -3281,7 +3343,7 @@ async fn fact_summary_ingest_dedupes_on_its_own_digest_not_the_declaration() {
 #[tokio::test]
 async fn fact_summary_ingest_refreshes_only_marks_on_duplicate() {
     // 内容没变、只是又采了一轮：只刷留痕（revision/observed_at/process_count/received_at），
-    // 内容列与幂等键不动，也不重算建议。
+    // 内容列与幂等键不动。
     let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
     enroll_agent_credential(&env).await;
     let report = fact_report(&["/usr/bin/xcodebuild"]);
@@ -3290,12 +3352,6 @@ async fn fact_summary_ingest_refreshes_only_marks_on_duplicate() {
         post_facts(&env, &report).await.status(),
         StatusCode::ACCEPTED
     );
-    let first_suggestion = env
-        .store
-        .get_purpose_suggestion("agent-node-a")
-        .await
-        .expect("store read")
-        .expect("suggestion");
     let digest = digest_of(&report);
 
     let mut rerun = report.clone();
@@ -3306,16 +3362,6 @@ async fn fact_summary_ingest_refreshes_only_marks_on_duplicate() {
     assert_eq!(
         post_facts(&env, &rerun).await.status(),
         StatusCode::ACCEPTED
-    );
-    // 建议不重算（id 不变）。
-    assert_eq!(
-        env.store
-            .get_purpose_suggestion("agent-node-a")
-            .await
-            .expect("store read")
-            .expect("suggestion")
-            .suggestion_id,
-        first_suggestion.suggestion_id
     );
 
     let stored = env
@@ -3482,9 +3528,9 @@ async fn ingest_endpoint_stores_fact_summary_forwarded_by_the_data_plane() {
     assert_eq!(stored.content_digest, digest_of(&report));
     assert_eq!(stored.process_count, 2);
 
-    // 入库后用途推断照常跑（与直报路径同一个核心）——这才算链路通了。
+    // 入库后平台基线类别照常落库（与直报路径同一个核心）——这才算链路通了。
     let view = get_purpose_view(&env, "agent-node-a").await;
-    assert_eq!(view["suggestion"]["suggested_class"], "MacDev");
+    assert_eq!(view["classification"]["machine_class"], "MacDaily");
 }
 
 #[tokio::test]
@@ -4158,13 +4204,6 @@ async fn fact_summary_ingest_refreshes_display_fields_on_duplicate() {
         post_facts(&env, &first).await.status(),
         StatusCode::ACCEPTED
     );
-    let first_suggestion = env
-        .store
-        .get_purpose_suggestion("agent-node-a")
-        .await
-        .expect("store read")
-        .expect("suggestion");
-
     let renamed = first.with_display(
         "machine-id-abc123".to_string(),
         "macbook-pro-renamed".to_string(),
@@ -4173,16 +4212,6 @@ async fn fact_summary_ingest_refreshes_display_fields_on_duplicate() {
     assert_eq!(
         post_facts(&env, &renamed).await.status(),
         StatusCode::ACCEPTED
-    );
-    // 只有留痕刷新：建议不重算。
-    assert_eq!(
-        env.store
-            .get_purpose_suggestion("agent-node-a")
-            .await
-            .expect("store read")
-            .expect("suggestion")
-            .suggestion_id,
-        first_suggestion.suggestion_id
     );
 
     let stored = env
@@ -4196,48 +4225,6 @@ async fn fact_summary_ingest_refreshes_display_fields_on_duplicate() {
     // 内容列与幂等键一格不动。
     assert_eq!(stored.content_digest, digest);
     assert_eq!(stored.process_executables, vec!["/usr/bin/xcodebuild"]);
-}
-
-#[tokio::test]
-async fn fact_summary_ingest_recomputes_when_the_content_changes() {
-    let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
-    enroll_agent_credential(&env).await;
-
-    assert_eq!(
-        post_facts(&env, &fact_report(&["launchd"])).await.status(),
-        StatusCode::ACCEPTED
-    );
-    // 只有 launchd：没命中规则 → 回落到基线 MacDaily。
-    let view = get_purpose_view(&env, "agent-node-a").await;
-    assert_eq!(view["suggestion"]["suggested_class"], "MacDaily");
-    assert_eq!(view["suggestion"]["confidence"], 0);
-    let first_suggestion = env
-        .store
-        .get_purpose_suggestion("agent-node-a")
-        .await
-        .expect("store read")
-        .expect("suggestion");
-
-    // 内容变了：覆盖式入库并重算，建议 id 也应是新的。
-    let changed = fact_report(&["xcodebuild"]);
-    assert_eq!(
-        post_facts(&env, &changed).await.status(),
-        StatusCode::ACCEPTED
-    );
-    let second_suggestion = env
-        .store
-        .get_purpose_suggestion("agent-node-a")
-        .await
-        .expect("store read")
-        .expect("suggestion");
-    assert_ne!(
-        second_suggestion.suggestion_id,
-        first_suggestion.suggestion_id
-    );
-
-    let view = get_purpose_view(&env, "agent-node-a").await;
-    assert_eq!(view["fact_summary"]["content_digest"], digest_of(&changed));
-    assert_eq!(view["suggestion"]["suggested_class"], "MacDev");
 }
 
 #[tokio::test]
@@ -4331,12 +4318,13 @@ async fn fact_summary_ingest_stores_facts_even_without_a_rule_table() {
 }
 
 #[tokio::test]
-async fn agent_purpose_route_clears_a_stale_suggestion_when_nothing_should_be_suggested() {
-    // 平台没有规则册 → 这次确实不该有建议；旧建议是照着旧事实算的，必须清掉。
+async fn agent_purpose_route_clears_a_legacy_suggestion() {
+    // 用途判定已整体取消：建议不再产出，而且**历史遗留的必须清掉** ——
+    // 否则页面会继续展示一个“建议类别”，把人引去做一件不再影响采集的判定。
     let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
     enroll_agent_credential(&env).await;
     post_facts(&env, &fact_report(&["xcodebuild"])).await;
-    assert!(get_purpose_view(&env, "agent-node-a").await["suggestion"].is_object());
+    assert!(get_purpose_view(&env, "agent-node-a").await["suggestion"].is_null());
 
     let mut linux_report = fact_report(&["postgres"]);
     linux_report.os = "linux".to_string();
@@ -4344,7 +4332,6 @@ async fn agent_purpose_route_clears_a_stale_suggestion_when_nothing_should_be_su
         post_facts(&env, &linux_report).await.status(),
         StatusCode::ACCEPTED
     );
-    // 平台无规则册 → 确实不该有建议，库里必须是空的（旧建议不清掉才是错的）。
     assert!(
         env.store
             .get_purpose_suggestion("agent-node-a")
@@ -4359,6 +4346,7 @@ async fn agent_purpose_route_clears_a_stale_suggestion_when_nothing_should_be_su
         digest_of(&linux_report)
     );
     assert!(view["suggestion"].is_null());
+    assert_eq!(view["classification"]["machine_class"], "LinuxHost");
 }
 
 #[tokio::test]
@@ -4399,59 +4387,6 @@ async fn agent_purpose_route_returns_404_for_an_unknown_agent() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-/// 用**真实策展规则表**跑通全链：上报 → 入库 → 按规则打一分 → 页面读得到依据。
-///
-/// 这是“用夹具数据验证计算”的那份证据；数据来自知识库仓 `wist-knowledge`（缺则失败）。
-#[tokio::test]
-async fn fact_summary_ingest_infers_with_the_checked_in_rule_table() {
-    let rules = std::fs::read_to_string(crate::test_support::knowledge_file("purpose-rules.toml"))
-        .expect("read checked-in rule table");
-
-    let env = TestEnv::new_with_purpose_rules(Some(&rules)).await;
-    enroll_agent_credential(&env).await;
-    // 一台真开发机上的典型进程（含一条 Electron 应用自带的 node_modules，应当被排除）。
-    let processes = [
-        "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild",
-        "/opt/homebrew/bin/mise",
-        "/Applications/OrbStack.app/Contents/MacOS/OrbStack",
-        "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/node_modules/x",
-    ];
-    assert_eq!(
-        post_facts(&env, &fact_report(&processes)).await.status(),
-        StatusCode::ACCEPTED
-    );
-
-    let view = get_purpose_view(&env, "agent-node-a").await;
-    assert_eq!(view["suggestion"]["suggested_class"], "MacDev");
-    assert_eq!(view["suggestion"]["rule_set_id"], "macos-v1");
-    assert_eq!(view["suggestion"]["method"], "rule");
-    // Xcode(40) + homebrew(30) + OrbStack(25) = 95，无次高分 → 100。
-    assert_eq!(view["suggestion"]["confidence"], 100);
-
-    let rule_ids: Vec<&str> = view["suggestion"]["signals"]
-        .as_array()
-        .expect("signals array")
-        .iter()
-        .map(|signal| signal["rule_id"].as_str().expect("rule_id"))
-        .collect();
-    assert!(rule_ids.contains(&"mac-dev-xcodebuild"));
-    assert!(rule_ids.contains(&"mac-dev-homebrew-arm"));
-    assert!(rule_ids.contains(&"mac-dev-orbstack"));
-    // 排除规则在真实数据上生效：App bundle 里的 node_modules 不算开发特征。
-    assert!(!rule_ids.contains(&"mac-dev-node_modules"));
-}
-
-// ── 审查发现的缺陷对应的回归测试 ──────────────────────────────────────
-
-/// 建一份带规则表的配置副本（同一个库），用来模拟“规则表后来才配上 / 换了版本”。
-fn config_with_purpose_rules(env: &TestEnv, rules: &str) -> AdminConfig {
-    let path = std::env::temp_dir().join(format!("wist-gateway-purpose-{}.toml", unique_suffix()));
-    std::fs::write(&path, rules).expect("write purpose rules");
-    let mut config = env.config.clone();
-    config.purpose_rules_file = Some(path);
-    config
 }
 
 // ── 发现方向策略表（装载校验 + 下发 + 管理视图）──────────────────────
@@ -5541,71 +5476,6 @@ async fn agent_facts_route_rejects_oversized_and_invalid_input() {
             .expect("read")
             .is_none()
     );
-}
-
-#[tokio::test]
-async fn agent_purpose_route_recomputes_a_missing_suggestion() {
-    // 首次上报时还没配规则表：只入库、无建议。
-    let env = TestEnv::new().await;
-    enroll_agent_credential(&env).await;
-    assert_eq!(
-        post_facts(&env, &fact_report(&["xcodebuild"]))
-            .await
-            .status(),
-        StatusCode::ACCEPTED
-    );
-    // 首次上报时还没配规则表：只入库、无建议。
-    assert!(
-        env.store
-            .get_purpose_suggestion("agent-node-a")
-            .await
-            .expect("store read")
-            .is_none()
-    );
-
-    // 之后配上规则表（重启生效）。事实没变、agentd 不会再报 ——
-    // 读取路径必须自愈，否则「有事实、无建议」会无限期留着。
-    let with_rules = config_with_purpose_rules(&env, TEST_PURPOSE_RULES);
-    let response = get_to_router(
-        &with_rules,
-        &env.store_handle,
-        "/api/v1/admin/agents/agent-node-a/purpose",
-        Some(TEST_ADMIN_API_TOKEN),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let view: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(view["suggestion"]["suggested_class"], "MacDev");
-    assert_eq!(view["suggestion"]["rule_set_id"], "macos-v1");
-
-    // 自愈是**落库**的，不只影响这一响；而且未配规则表的那份配置读它时
-    // 不该把它清掉（不推断 ≠ 清空）。
-    let view = get_purpose_view(&env, "agent-node-a").await;
-    assert_eq!(view["suggestion"]["rule_set_id"], "macos-v1");
-}
-
-#[tokio::test]
-async fn agent_purpose_route_recomputes_when_the_rule_set_version_changes() {
-    let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
-    enroll_agent_credential(&env).await;
-    post_facts(&env, &fact_report(&["xcodebuild"])).await;
-    assert_eq!(
-        get_purpose_view(&env, "agent-node-a").await["suggestion"]["rule_set_id"],
-        "macos-v1"
-    );
-
-    // 规则册换版本：同一份事实、agentd 不会再报，只能靠读取路径看出来并重算。
-    let v2 = TEST_PURPOSE_RULES.replace("macos-v1", "macos-v2");
-    let with_v2 = config_with_purpose_rules(&env, &v2);
-    let response = get_to_router(
-        &with_v2,
-        &env.store_handle,
-        "/api/v1/admin/agents/agent-node-a/purpose",
-        Some(TEST_ADMIN_API_TOKEN),
-    )
-    .await;
-    let view: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(view["suggestion"]["rule_set_id"], "macos-v2");
 }
 
 #[tokio::test]
@@ -12505,19 +12375,212 @@ async fn ack_work(
     .await
 }
 
-/// 没有用途判定就没法派活：判定决定取哪份模板，跳过它就是跳过采集范围的审定。
+/// 没有用途判定也能派活：平台取自事实，模板落**平台基线**（Linux 只有一份）。
+///
+/// 旧行为是“没判定就一律拒绝”，而判定现在已经没有信息量（两个平台的模板各只有一份）。
 #[tokio::test]
-async fn granting_work_without_a_classification_is_rejected() {
-    let env = TestEnv::new().await;
+async fn granting_work_without_a_classification_uses_the_platform_baseline() {
+    let env = TestEnv::new_with_container_content().await;
     enroll_agent_credential(&env).await;
+
+    // 连事实都没有：无从裁剪，报的是**事实缺失**，而不是“缺用途判定”。
     let response = grant_work(
         &env,
-        serde_json::json!({ "work_kind": "Standing", "family": "HostMetrics" }),
+        serde_json::json!({ "work_kind": "Standing", "family": "ContainerWorkload" }),
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let message = decode_text_response(response).await;
-    assert!(message.contains("先归档用途判定"), "{message}");
+    assert!(message.contains("事实摘要"), "{message}");
+
+    // 有事实、没判定：按 Linux 基线模板派下去（spec 里就是 docker 容器根）。
+    env.store
+        .upsert_agent_fact_summary(&crate::infra::StoredAgentFactSummary {
+            agent_id: "agent-node-a".to_string(),
+            observed_at: chrono::Utc::now().to_rfc3339(),
+            os: "linux".to_string(),
+            probed_paths: vec![K8S_LOG_DIR.to_string(), DOCKER_ROOT.to_string()],
+            present_paths: vec![DOCKER_ROOT.to_string()],
+            ..Default::default()
+        })
+        .await
+        .expect("store fact summary");
+
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "ContainerWorkload" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    assert!(
+        works[0].spec.contains("linux-docker-container-stdout"),
+        "{}",
+        works[0].spec
+    );
+}
+
+/// 迁移路径：机器被判成 `LinuxData` / `LinuxCompute`（模板已合并掉）也必须照常派活。
+///
+/// 这是合并那一天**是否断采**的开关：旧类别没模板 → `template_for` 回退到平台基线。
+#[tokio::test]
+async fn legacy_linux_class_still_grants_through_the_platform_template() {
+    let env = TestEnv::new_with_container_content().await;
+    linux_agent_classified(&env, "LinuxData").await;
+    seed_path_probe(
+        &env,
+        "2026-12-08T00:00:00Z",
+        &[K8S_LOG_DIR, DOCKER_ROOT],
+        &[DOCKER_ROOT],
+    )
+    .await;
+
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "ContainerWorkload" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let works = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work");
+    assert!(
+        works[0].spec.contains("linux-docker-container-stdout"),
+        "{}",
+        works[0].spec
+    );
+}
+
+/// 预检同理：旧类别不能报成“没模板”，否则页面会把一台能采的机器画成待判定。
+#[tokio::test]
+async fn legacy_class_preflight_uses_the_platform_template() {
+    let env = TestEnv::new_with_container_content().await;
+    linux_agent_classified(&env, "LinuxCompute").await;
+    seed_path_probe(&env, "2026-12-08T00:00:00Z", &[DOCKER_ROOT], &[DOCKER_ROOT]).await;
+
+    let view = get_preflight(&env, "agent-node-a").await;
+    assert!(view["undetermined_reason"].is_null(), "{view}");
+    assert_eq!(view["machine_class"], "LinuxHost", "{view}");
+    assert_eq!(view["platform"], "linux", "{view}");
+    assert!(!view["families"].as_array().expect("families").is_empty());
+}
+
+/// 自动落的类别**跟着事实走**：库里是自动推的 MacDaily、而事实是 linux → 改正。
+#[tokio::test]
+async fn an_auto_classification_follows_the_platform_facts() {
+    let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
+    enroll_agent_credential(&env).await;
+    env.store
+        .upsert_agent_classification(&crate::infra::StoredAgentClassification {
+            agent_id: "agent-node-a".to_string(),
+            machine_class: "MacDaily".to_string(),
+            suggestion_id: None,
+            note: None,
+            decided_by: "auto:platform-baseline".to_string(),
+            decided_at: "2026-09-22T00:00:00Z".to_string(),
+        })
+        .await
+        .expect("seed auto classification");
+
+    let mut report = fact_report(&["postgres"]);
+    report.os = "linux".to_string();
+    assert_eq!(
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
+    );
+
+    let classification = env
+        .store
+        .get_agent_classification("agent-node-a")
+        .await
+        .expect("store read")
+        .expect("classification");
+    assert_eq!(classification.machine_class, "LinuxHost");
+    assert_eq!(classification.decided_by, "auto:platform-baseline");
+}
+
+/// 上报路径也要清：不能指望“有人打开页面”才清扫（旧行会一直挂在列表里）。
+#[tokio::test]
+async fn a_fact_report_clears_a_legacy_suggestion() {
+    let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
+    enroll_agent_credential(&env).await;
+    // 先让 agent / 事实摘要存在（建议表有外键），再埋一条历史建议。
+    assert_eq!(
+        post_facts(&env, &fact_report(&["/usr/bin/xcodebuild"]))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    env.store
+        .upsert_purpose_suggestion(&crate::infra::StoredPurposeSuggestion {
+            agent_id: "agent-node-a".to_string(),
+            suggestion_id: "sug_legacy".to_string(),
+            suggested_class: "MacDev".to_string(),
+            confidence: 100,
+            method: "rule".to_string(),
+            rule_set_id: Some("macos-v1".to_string()),
+            purpose_version: Some(5),
+            signals: Vec::new(),
+            observed_at: "2026-09-22T00:00:00Z".to_string(),
+            computed_at: "2026-09-22T00:00:00Z".to_string(),
+        })
+        .await
+        .expect("seed legacy suggestion");
+
+    // 内容变了才会走完整入库路径（同内容走 duplicate 短路，不碰建议）。
+    assert_eq!(
+        post_facts(&env, &fact_report(&["/usr/bin/xcodebuild", "launchd"]))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    assert!(
+        env.store
+            .get_purpose_suggestion("agent-node-a")
+            .await
+            .expect("store read")
+            .is_none(),
+        "上报路径必须把历史建议清掉"
+    );
+}
+
+/// 读取路径也要清历史建议：旧版本算出来的那个“建议类别”不能继续挂在页面上。
+#[tokio::test]
+async fn the_purpose_view_clears_a_legacy_suggestion() {
+    let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
+    enroll_agent_credential(&env).await;
+    post_facts(&env, &fact_report(&["/usr/bin/xcodebuild"])).await;
+    env.store
+        .upsert_purpose_suggestion(&crate::infra::StoredPurposeSuggestion {
+            agent_id: "agent-node-a".to_string(),
+            suggestion_id: "sug_legacy".to_string(),
+            suggested_class: "MacDev".to_string(),
+            confidence: 100,
+            method: "rule".to_string(),
+            rule_set_id: Some("macos-v1".to_string()),
+            purpose_version: Some(5),
+            signals: Vec::new(),
+            observed_at: "2026-09-22T00:00:00Z".to_string(),
+            computed_at: "2026-09-22T00:00:00Z".to_string(),
+        })
+        .await
+        .expect("seed legacy suggestion");
+
+    let view = get_purpose_view(&env, "agent-node-a").await;
+    assert!(view["suggestion"].is_null(), "{view}");
+    assert!(
+        env.store
+            .get_purpose_suggestion("agent-node-a")
+            .await
+            .expect("store read")
+            .is_none()
+    );
 }
 
 /// 常驻工作留空的 spec 由网关**按事实从采集目录展开** —— 这就是「网关决定采什么」。
@@ -16390,50 +16453,6 @@ async fn knowledge_endpoints_report_actionable_error_codes() {
 
 /// 只抬**整表版本**、分册 id 一字不改 —— 这正是"改了内容却忘了改分册 id"那条路。
 /// 断言落库的建议真的重算了（而不是靠时间戳之类的旁证）。
-#[tokio::test]
-async fn agent_purpose_route_recomputes_when_only_the_purpose_version_changes() {
-    let env = TestEnv::new_with_purpose_rules(Some(TEST_PURPOSE_RULES)).await;
-    enroll_agent_credential(&env).await;
-    post_facts(&env, &fact_report(&["xcodebuild"])).await;
-    assert_eq!(
-        get_purpose_view(&env, "agent-node-a").await["suggestion"]["rule_set_id"],
-        "macos-v1"
-    );
-    let recorded = env
-        .store_handle
-        .get_purpose_suggestion("agent-node-a")
-        .await
-        .expect("read suggestion")
-        .expect("suggestion");
-    assert_eq!(recorded.purpose_version, Some(1));
-
-    // 内容改了、版本抬了、分册 id 没动：旧行必须被判成过期并重算。
-    let v2 = TEST_PURPOSE_RULES.replace("purpose_version = 1", "purpose_version = 2");
-    assert_ne!(v2, TEST_PURPOSE_RULES, "夹具里应当有 purpose_version");
-    let with_v2 = config_with_purpose_rules(&env, &v2);
-    let response = get_to_router(
-        &with_v2,
-        &env.store_handle,
-        "/api/v1/admin/agents/agent-node-a/purpose",
-        Some(TEST_ADMIN_API_TOKEN),
-    )
-    .await;
-    let view: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(view["suggestion"]["rule_set_id"], "macos-v1");
-
-    let recomputed = env
-        .store_handle
-        .get_purpose_suggestion("agent-node-a")
-        .await
-        .expect("read suggestion")
-        .expect("suggestion");
-    assert_eq!(
-        recomputed.purpose_version,
-        Some(2),
-        "版本抬了就必须重算并把新版本记下来"
-    );
-}
-
 /// 接入请求通道：admin 提交 → gwlinkd 环回拉取 → 回报结果 → 终态；环回限定。
 #[tokio::test]
 async fn gateway_link_request_flow_round_trips() {
@@ -17524,11 +17543,12 @@ async fn collection_preflight_undetermined_reasons_are_machine_readable() {
     assert_eq!(view["verdict"], "undetermined");
     assert_eq!(view["undetermined_reason"], "no_content");
 
-    let unclassified = TestEnv::new_with_container_content().await;
-    enroll_agent_credential(&unclassified).await;
-    let view = get_preflight(&unclassified, "agent-node-a").await;
+    // 没有事实：不是“没判定用途”，而是“这台机器还没上报过事实”。
+    let without_facts = TestEnv::new_with_container_content().await;
+    enroll_agent_credential(&without_facts).await;
+    let view = get_preflight(&without_facts, "agent-node-a").await;
     assert_eq!(view["verdict"], "undetermined");
-    assert_eq!(view["undetermined_reason"], "unclassified");
+    assert_eq!(view["undetermined_reason"], "no_facts");
 
     let no_facts = TestEnv::new_with_container_content().await;
     enroll_agent_credential(&no_facts).await;
@@ -18061,15 +18081,16 @@ async fn a_preflight_on_a_host_with_no_path_conditions_enqueues_nothing() {
 }
 
 #[tokio::test]
-async fn running_a_preflight_for_an_unclassified_agent_enqueues_nothing() {
-    // 没判定就没有「当前面」可谈：探完也还是 `unclassified`，不该发命令。
+async fn running_a_preflight_without_facts_enqueues_nothing() {
+    // 没有事实 = 不知道平台 = 没有“本平台路径名单”可探：不发命令。
+    // （“没判定用途”已经不是一个停摆原因：平台取自事实、每个平台只有一份模板。）
     let env = TestEnv::new_with_container_content().await;
     enroll_agent_credential(&env).await;
 
     let view = run_preflight(&env, "agent-node-a").await;
 
     assert_eq!(view["verdict"], "undetermined", "{view}");
-    assert_eq!(view["undetermined_reason"], "unclassified", "{view}");
+    assert_eq!(view["undetermined_reason"], "no_facts", "{view}");
     assert_eq!(view["probe"]["pending"], false, "{view}");
     let pending = env
         .store
@@ -19995,7 +20016,8 @@ async fn key_collection_executor_surfaces_the_gateway_reason() {
     };
 
     let env = metrics_content_env().await;
-    // 故意不归档分类：自动开面必须被网关拒绝，并把原因带出来（不能只报一个状态码）。
+    // 故意不归档分类、也不上报事实：自动开面必须被网关拒绝，并把原因带出来
+    // （不能只报一个状态码）。没判用途已经不再是拒绝理由，**没事实**才是。
     let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
     let executor = super::KeyCollectionExecutor::new(state);
     let error = executor
@@ -20005,10 +20027,10 @@ async fn key_collection_executor_surfaces_the_gateway_reason() {
             action: CollectionAction::Ensure,
         })
         .await
-        .expect_err("unclassified agent must not be granted");
+        .expect_err("an agent without facts must not be granted");
     assert!(error.contains("HTTP 400"), "{error}");
     assert!(
-        error.contains("AgentClassification") || error.contains("classification"),
+        error.contains("事实摘要"),
         "需要带出网关的具体原因：{error}"
     );
 }

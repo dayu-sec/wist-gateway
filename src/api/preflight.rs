@@ -133,7 +133,10 @@ pub struct PreflightView {
     /// `grantable` | `partial` | `blocked` | `undetermined`
     pub verdict: String,
     /// 只在 `undetermined` 时给：
-    /// `no_content` | `unclassified` | `no_template` | `no_facts` | `catalog_error`
+    /// `no_content` | `no_template` | `no_facts` | `catalog_error`
+    ///
+    /// 旧的 `unclassified` 已不存在：平台取自事实、模板按平台取（linux 只有一份），
+    /// “还没归档用途判定”不再是一个停摆原因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undetermined_reason: Option<String>,
     /// 一句中文结论（可直接贴进工单）。细节在各面的 `reason` 与证据里。
@@ -477,18 +480,22 @@ fn build_view(
         view.summary = "网关还没有装载采集目录，无法判断".to_string();
         return view;
     };
-
-    let Some(machine_class) = machine_class else {
-        view.undetermined_reason = Some("unclassified".to_string());
-        view.summary = "这台机器还没判定用途，先判定机器类型".to_string();
+    // **平台取自事实**（`fact_summary.os`）：没有事实就真的不知道是什么机器，
+    // 而不是“还不知道人给它判了什么用途”。异常 / 老上报里没带 os 时退回判定里的平台（兼容）。
+    let platform = match facts.os.as_str() {
+        "" => machine_class
+            .as_deref()
+            .and_then(platform_for_machine_class),
+        os => Some(os),
+    };
+    let Some(platform) = platform else {
+        view.undetermined_reason = Some("no_facts".to_string());
+        view.summary = "这台机器还没上报过事实，先探一次（点『预检』即可，不用登录）".to_string();
         return view;
     };
-    view.machine_class = Some(machine_class.clone());
-    let Some(platform) = platform_for_machine_class(&machine_class) else {
-        view.undetermined_reason = Some("unclassified".to_string());
-        view.summary = format!("机器类型 {machine_class} 不认识");
-        return view;
-    };
+    // 生效类别：linux 的类别已合并成一份模板，判定只对 macOS（Daily / Dev）有意义。
+    let machine_class = content.effective_machine_class(platform, machine_class.as_deref());
+    view.machine_class = machine_class.clone();
     view.platform = Some(platform.to_string());
     // 目录变了（新增了路径）而实测结果还是旧的：如实标出来，别假装探过。
     // 只比**本平台**的路径：拿全平台名单比会永远非空（Linux 机器不该去探 macOS 的路径），
@@ -503,12 +510,13 @@ fn build_view(
             })
             .collect();
     }
-    let Some(template) = content.template_for_machine_class(&machine_class) else {
+    let Some(template) = content.template_for(platform, machine_class.as_deref()) else {
         view.undetermined_reason = Some("no_template".to_string());
-        view.summary = format!("机器类型 {machine_class} 没有对应的采集模板");
+        view.summary = format!("平台 {platform} 没有对应的采集模板");
         return view;
     };
     view.catalog_version = Some(template.catalog_version);
+    // 平台解析出来了也不代表能评：没有事实就无从裁剪，展开出来只会全是「没采到」。
     if !has_facts {
         view.undetermined_reason = Some("no_facts".to_string());
         view.summary = "这台机器还没上报过事实，先探一次（点『预检』即可，不用登录）".to_string();
@@ -1083,19 +1091,20 @@ async fn enqueue_probe(state: &ApiState, agent_id: &str) -> Result<(), ApiError>
     {
         return Ok(());
     }
-    // 只探**这台机器所在平台**的路径（见 `probe_paths_for_platform`）。没判定就没有
-    // 可回答的问题 —— 探了也不会改变 `unclassified` 那个结论。
+    // 只探**这台机器所在平台**的路径（见 `probe_paths_for_platform`）。平台取自
+    // 已上报的事实：没有事实就没有“本平台路径名单”，探也没意义。
     let platform = state
         .store
-        .get_agent_classification(agent_id)
+        .get_agent_fact_summary(agent_id)
         .await
         .ok()
         .flatten()
-        .and_then(|classification| platform_for_machine_class(&classification.machine_class));
+        .map(|summary| summary.os)
+        .filter(|os| !os.is_empty());
     let Some(platform) = platform else {
         return Ok(());
     };
-    let paths = content.probe_paths_for_platform(platform);
+    let paths = content.probe_paths_for_platform(&platform);
     if paths.is_empty() {
         return Ok(());
     }

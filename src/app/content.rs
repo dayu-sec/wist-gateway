@@ -1351,6 +1351,24 @@ pub fn platform_for_machine_class(machine_class: &str) -> Option<&'static str> {
     }
 }
 
+/// 平台 → **基线类别**（该平台最小集模板的键）。
+///
+/// 没有人工判定、或判定指向的类别已经没有模板时，就落到它上。“没有判定”因此
+/// **不再等于“不知道该派什么”** —— 基线模板本身就是最小集，也是该平台**唯一**的模板。
+///
+/// 它与 `purpose-rules.toml` 里每册的 `baseline_class` 是同一个概念：
+/// Linux = `LinuxHost`，macOS = `MacDaily`。
+///
+/// 注：两个平台的模板都已合成一份，“类别”只剩下这个键的作用 —— 它随
+/// “删除用途判定体系”一起下线（Phase 3）。
+pub fn baseline_machine_class(platform: &str) -> Option<&'static str> {
+    match platform {
+        "linux" => Some("LinuxHost"),
+        "macos" => Some("MacDaily"),
+        _ => None,
+    }
+}
+
 /// 词表**追加式**校验：新词表不得删除旧面。
 ///
 /// 改名在值集上等同于「删旧名 + 加新名」，因此只能验「删」——但这已经能挡住两类真实错误：
@@ -1481,6 +1499,42 @@ impl ContentSet {
         self.templates
             .values()
             .find(|template| template.machine_class == machine_class)
+    }
+
+    /// 按**平台**取模板：先看这个类别有没有专属模板，没有就落到平台基线模板。
+    ///
+    /// 为什么要这条：Linux 已经把 compute / data / host 三份模板合成了 **一份**
+    /// （面由单元的事实门裁剪，见 `templates.toml`），而历史数据里还有大量机器被判定成
+    /// `LinuxData` / `LinuxCompute`。没有回退，这些机器会因为“类别没有模板”而**一个面都派不出去**。
+    ///
+    /// macOS 的 Daily / Dev 仍是真差异（多出提权执行 / 开发工具链 / 本地库健康），所以
+    /// 类别命中优先。
+    pub fn template_for(&self, platform: &str, machine_class: Option<&str>) -> Option<&Template> {
+        machine_class
+            .and_then(|machine_class| self.template_for_machine_class(machine_class))
+            .filter(|template| template.platform == platform)
+            .or_else(|| {
+                let baseline = baseline_machine_class(platform)?;
+                self.template_for_machine_class(baseline)
+            })
+    }
+
+    /// 这台机器**实际生效**的类别：判定优先，否则（或该类别已无模板）落平台基线。
+    ///
+    /// 返回 `None` = 这个平台没有基线模板（内容缺配），调用方应如实报“没有模板”，
+    /// 而不是编一个类别出来。
+    pub fn effective_machine_class(
+        &self,
+        platform: &str,
+        classified: Option<&str>,
+    ) -> Option<String> {
+        let usable = classified.filter(|machine_class| {
+            platform_for_machine_class(machine_class) == Some(platform)
+                && self.template_for_machine_class(machine_class).is_some()
+        });
+        usable
+            .map(str::to_string)
+            .or_else(|| baseline_machine_class(platform).map(str::to_string))
     }
 
     /// 某平台所有（出现过的）面的就绪度（采集轴 + 解析轴）。
@@ -2754,14 +2808,9 @@ target = "/var/log/x.log"
             set.catalog_version,
             crate::test_support::real_catalog_version()
         );
-        assert_eq!(set.templates().count(), 5);
-        assert_eq!(
-            set.template("macos-daily")
-                .expect("macos-daily")
-                .family_scope
-                .len(),
-            10
-        );
+        // 2 个模板：macOS **一份** + Linux **一份**（都按平台统一，面由事实门裁剪）。
+        assert_eq!(set.templates().count(), 2);
+        assert_eq!(set.template("macos").expect("macos").family_scope.len(), 15);
         // 采集就绪与解析就绪是**两个轴**，分开看：
         //   采集就绪（显式单路径 / 指标周期）：SoftwareChange / NetworkFirewall /
         //     ServiceLifecycle / RebootPower / HostMetrics —— 注意 NetworkFirewall 与
@@ -2852,23 +2901,24 @@ target = "/var/log/x.log"
     }
 
     #[test]
-    fn every_machine_class_can_be_classified_and_dispatched() {
-        // 不变量：一个机器类别若没有平台映射、没有模板，或模板展开后一个可派面都没有，
-        // 「归档判定」过后就**一定派不出工作**（能判用途却不产采集任务）。
-        // 加了类别却漏配模板/映射、或单元没开采集就绪，靠这条当场挡住 ——
-        // `LinuxHost` 与 `linux-host-metrics` 就是为此。
+    fn every_platform_has_a_baseline_template_that_can_dispatch() {
+        // 不变量（Linux 合并成一份模板后的口径）：
+        //   1. 每个平台都有一个基线模板，**没判定也能派活**；
+        //   2. 历史类别（LinuxCompute / LinuxData）即使没有专属模板，也能回退到基线，
+        //      而不是“类别存在却派不出工作”。
         let set = load_content(
             &crate::test_support::knowledge_file("catalog.toml"),
             &crate::test_support::knowledge_file("packs.toml"),
             &crate::test_support::knowledge_file("templates.toml"),
         )
         .expect("load checked-in content");
-        for class in MACHINE_CLASSES {
-            let platform = platform_for_machine_class(class)
-                .unwrap_or_else(|| panic!("机器类别 {class} 没有平台映射"));
-            let template = set.template_for_machine_class(class).unwrap_or_else(|| {
-                panic!("机器类别 {class} 没有模板：派活会在 derive_spec 处被拒")
-            });
+        for platform in PLATFORMS.iter().copied() {
+            let baseline = baseline_machine_class(platform)
+                .unwrap_or_else(|| panic!("平台 {platform} 没有基线类别"));
+            let template = set
+                .template_for(platform, None)
+                .unwrap_or_else(|| panic!("平台 {platform} 的基线类别 {baseline} 没有模板"));
+            assert_eq!(template.platform, platform);
             // 空事实下也要**至少有一个面能派**：模板存在但每个面都「采集未就绪」，
             // 等于给运维一个能归档、却什么都派不出去的类别。
             let expansion = set
@@ -2880,8 +2930,104 @@ target = "/var/log/x.log"
                 .expect("expand");
             assert!(
                 !expansion.works.is_empty(),
-                "机器类别 {class} 的模板 {} 展开后 0 个可派面（单元没有 status = active？）",
+                "平台 {platform} 的基线模板 {} 展开后 0 个可派面（单元没有 status = active？）",
                 template.template_id
+            );
+        }
+        // 历史类别一个也不掉：它们的模板已不存在，但**必须**能回退到平台基线。
+        for legacy in ["LinuxCompute", "LinuxData"] {
+            let platform = platform_for_machine_class(legacy).expect("legacy class has a platform");
+            let template = set
+                .template_for(platform, Some(legacy))
+                .unwrap_or_else(|| panic!("历史类别 {legacy} 回退不到基线模板"));
+            assert_eq!(template.template_id, "linux-host");
+        }
+        // macOS 的 Daily / Dev 已合并：两者都落到同一个平台模板，**不再有按类别分叉**。
+        assert_eq!(
+            set.template_for("macos", Some("MacDev"))
+                .map(|t| t.template_id.as_str()),
+            Some("macos")
+        );
+        assert_eq!(
+            set.template_for("macos", None)
+                .map(|t| t.template_id.as_str()),
+            Some("macos")
+        );
+    }
+
+    #[test]
+    fn template_for_ignores_a_class_from_another_platform() {
+        // 类别 → 平台的对应是闭合的：拿 macOS 类别去查 Linux 模板时必须落回 Linux 基线，
+        // 而不是“随便命中了某个模板”。这是 `filter(template.platform == platform)` 的存在理由。
+        let set = load_content(
+            &crate::test_support::knowledge_file("catalog.toml"),
+            &crate::test_support::knowledge_file("packs.toml"),
+            &crate::test_support::knowledge_file("templates.toml"),
+        )
+        .expect("load checked-in content");
+
+        assert_eq!(
+            set.template_for("linux", Some("MacDaily"))
+                .map(|t| t.template_id.as_str()),
+            Some("linux-host")
+        );
+        assert_eq!(
+            set.template_for("macos", Some("LinuxHost"))
+                .map(|t| t.template_id.as_str()),
+            Some("macos")
+        );
+        // 未知平台：没有基线就不编一个出来（调用方会如实报“没有模板”）。
+        assert!(set.template_for("windows", None).is_none());
+        assert!(baseline_machine_class("windows").is_none());
+    }
+
+    #[test]
+    fn effective_class_falls_back_to_the_platform_baseline() {
+        // 生效类别 = 判定优先，但**只在它还有模板时**；否则落平台基线。
+        // 这是“删掉 Linux 的三个类别”之后，已判定的历史机器仍能正常派活的唯一依靠。
+        let set = load_content(
+            &crate::test_support::knowledge_file("catalog.toml"),
+            &crate::test_support::knowledge_file("packs.toml"),
+            &crate::test_support::knowledge_file("templates.toml"),
+        )
+        .expect("load checked-in content");
+
+        let cases = [
+            // (平台, 已判定, 期望生效类别, 理由)
+            ("linux", None, Some("LinuxHost"), "没判定 → 基线"),
+            ("linux", Some("LinuxHost"), Some("LinuxHost"), "判定即基线"),
+            (
+                "linux",
+                Some("LinuxData"),
+                Some("LinuxHost"),
+                "该类别已无模板 → 回退",
+            ),
+            (
+                "linux",
+                Some("LinuxCompute"),
+                Some("LinuxHost"),
+                "该类别已无模板 → 回退",
+            ),
+            ("macos", None, Some("MacDaily"), "没判定 → 基线"),
+            (
+                "macos",
+                Some("MacDev"),
+                Some("MacDaily"),
+                "macOS 已合并成一份模板 → 回退",
+            ),
+            (
+                "macos",
+                Some("LinuxData"),
+                Some("MacDaily"),
+                "平台对不上 → 回退",
+            ),
+            ("windows", None, None, "未知平台不编类别"),
+        ];
+        for (platform, classified, expected, why) in cases {
+            assert_eq!(
+                set.effective_machine_class(platform, classified).as_deref(),
+                expected,
+                "{platform} / {classified:?}：{why}"
             );
         }
     }
@@ -2895,10 +3041,10 @@ target = "/var/log/x.log"
         )
         .expect("load checked-in content");
         let expansion = set
-            .expand("macos-daily", &facts("macos", &[]), Default::default())
+            .expand("macos", &facts("macos", &[]), Default::default())
             .expect("expand");
-        // 采集就绪的面按包内行序展开（macos-base 的 unit_refs 顺序）；
-        // 剩下 5 个面的单元留痕 —— 事件型（`.ips`）、目录型、或来源类型未实现。
+        // 采集就绪的面按包内行序展开（macos-base 的 unit_refs 顺序，再接 dev 包）；
+        // 其余面要么是 draft，要么被事实门挡住（库/容器相关）。
         assert_eq!(
             expansion
                 .works
@@ -2910,7 +3056,9 @@ target = "/var/log/x.log"
                 "NetworkFirewall",
                 "ServiceLifecycle",
                 "RebootPower",
-                "HostMetrics"
+                "HostMetrics",
+                // dev 包里唯一不设门的面：缺 smartctl 只是 MISSING_TOOL 警告（与 Linux 一致）。
+                "StorageHealth"
             ]
         );
         assert_eq!(
@@ -2930,15 +3078,20 @@ target = "/var/log/x.log"
                 "mac-crash-panic",
                 "mac-privacy-tcc",
                 "mac-gatekeeper",
-                "mac-misc-system"
+                "mac-misc-system",
+                // dev 包里的单元：draft 的、或等事实（库日志目录 / 端口 / 容器名）的。
+                "mac-privilege-exec",
+                "mac-dev-toolchain",
+                "mac-db-service",
+                "mac-doris-metrics",
+                "mac-mysql-metrics",
+                "mac-postgres-metrics"
             ]
         );
-        assert!(
-            expansion
-                .excluded_units
-                .iter()
-                .all(|unit| unit.reason_code == "collect_not_ready")
-        );
+        assert!(expansion.excluded_units.iter().all(|unit| matches!(
+            unit.reason_code.as_str(),
+            "collect_not_ready" | "fact_not_collected" | "match_unsatisfied" | "agent_too_old"
+        )));
     }
 
     #[test]
@@ -2982,7 +3135,9 @@ target = "/var/log/x.log"
                 "KernelSystem",
                 "StorageHealth",
                 "HostMetrics",
-                // 知识库 0.15.0 起 `linux-flow` 翻 active：主机流记录（eBPF 五元组）也是可授权面
+                // 合并后：外部系统指标面在所有 Linux 机器上展开（目标驱动，没 target 就待就绪）。
+                "DatabaseMetrics",
+                "MessageQueueMetrics",
                 "NetworkFlow",
             ]
         );
@@ -3008,6 +3163,11 @@ target = "/var/log/x.log"
             vec![
                 ("linux-container-stdout", "fact_not_collected"),
                 ("linux-docker-container-stdout", "fact_not_collected"),
+                // 合并后新增的包带进来的单元：作业面 / 备份面 / 运维杂项面还没到可采（draft），
+                // db 日志面等路径/端口事实（本夹具没探）—— 都不展开，也就不会空转。
+                ("linux-compute-workload", "collect_not_ready"),
+                ("linux-db-service", "fact_not_collected"),
+                ("linux-backup-job", "collect_not_ready"),
                 ("linux-keyproc-kafka", "agent_too_old"),
                 ("linux-keyproc-nginx", "agent_too_old"),
                 ("linux-keyproc-postgres", "agent_too_old"),
@@ -3016,6 +3176,9 @@ target = "/var/log/x.log"
                 // 本夹具没上报 agentd 版本 → 在派下之前就被裁掉。够版本的机器若没容器运行时，
                 // 会以 `match_unsatisfied` 排除（面不适用，不是失败）。
                 ("linux-container-metrics", "agent_too_old"),
+                // 运维杂项面（`linux-ops-extra`）的两个单元还是 draft：不展开。
+                ("linux-misc-system", "collect_not_ready"),
+                ("linux-network-service", "collect_not_ready"),
                 ("linux-suricata-eve", "fact_not_collected"),
                 // `linux-flow`（`linux-host-flow`）自知识库 0.15.0 起是 active：不再出现在排除名单里，
                 // 它已经作为 `NetworkFlow` 面展开（见上面 `works` 的期望）。
@@ -3072,9 +3235,10 @@ target = "/var/log/x.log"
     }
 
     #[test]
-    fn linux_data_expands_database_and_message_queue_metrics() {
-        // 外部系统指标跟着**目的**走：只有 `linux-data`（`linux-datastore` +
-        // `linux-messaging`）才展开。这是把四个指标单元从 `linux-base` 移出的直接后果。
+    fn linux_template_expands_database_and_message_queue_metrics() {
+        // 合并成一份 Linux 模板后，外部系统指标面跑在**所有** Linux 机器上：
+        // 它们不按“用途”授权，而是**目标驱动** —— 没有 target 的机器上只是
+        // 「待就绪（等目标）」，不产生探测、也不构成采集故障。
         let set = load_content(
             &crate::test_support::knowledge_file("catalog.toml"),
             &crate::test_support::knowledge_file("packs.toml"),
@@ -3082,7 +3246,7 @@ target = "/var/log/x.log"
         )
         .expect("load checked-in content");
         let expansion = set
-            .expand("linux-data", &facts("linux", &[]), Default::default())
+            .expand("linux-host", &facts("linux", &[]), Default::default())
             .expect("expand");
 
         // Kafka 单元是 active，`target = auto` + `match` 空 → 直接展开。
@@ -3091,7 +3255,7 @@ target = "/var/log/x.log"
                 .works
                 .iter()
                 .any(|work| work.family == "MessageQueueMetrics"),
-            "linux-data 应展开 MessageQueueMetrics；实际：{:?}",
+            "linux-host 应展开 MessageQueueMetrics；实际：{:?}",
             expansion
                 .works
                 .iter()
@@ -3227,32 +3391,30 @@ target = "/var/log/x.log"
         );
     }
 
-    /// macOS 开发机：本地数据库与存储健康有采集单元 —— 但**只在 `macos-dev` 包里**。
+    /// macOS 单模板：本地数据库 / 存储健康**按事实展开**（以前靠“开发机”这个人工类别）。
     ///
-    /// 这条测试同时钉住两件事：
-    /// 1. 面与平台的对应（`DatabaseService` / `StorageHealth` 现在对 macOS 适用），
-    /// 2. **不会**把这些采集推到 MacDaily 个人机上（包边界，不是 unit 自己的判断）。
+    /// 这条同时钉住两件事：
+    /// 1. 装了 Homebrew 的库（日志目录在）→ `DatabaseService` 面真的展开，并选中 `mac-db-service`；
+    /// 2. 什么都没装的 Mac → 库面**不展开**（事实门），而存储健康与 Linux 同姿态 ——
+    ///    不设门、一直展开（缺 `smartctl` 只是 MISSING_TOOL 警告，装上即恢复）。
     #[test]
-    fn macdev_expands_local_database_and_storage_units() {
+    fn macos_expands_local_database_and_storage_by_facts() {
         let set = load_content(
             &crate::test_support::knowledge_file("catalog.toml"),
             &crate::test_support::knowledge_file("packs.toml"),
             &crate::test_support::knowledge_file("templates.toml"),
         )
         .expect("load checked-in content");
-        let mut mac_facts = facts("macos", &[]);
-        // Apple Silicon 的 Homebrew 日志目录在；fsck 日志也在。
-        mac_facts.probed_paths = vec![
-            "/opt/homebrew/var/log".to_string(),
-            "/var/log/fsck_apfs.log".to_string(),
-        ];
-        mac_facts.present_paths = mac_facts.probed_paths.clone();
 
+        // 1) Apple Silicon + Homebrew 的库目录在。
+        let mut mac_facts = facts("macos", &[]);
+        mac_facts.probed_paths = vec![("/opt/homebrew/var/log").to_string()];
+        mac_facts.present_paths = mac_facts.probed_paths.clone();
         let expansion = set
-            .expand("macos-dev", &mac_facts, Default::default())
+            .expand("macos", &mac_facts, Default::default())
             .expect("expand");
         let family = |name: &str| expansion.works.iter().find(|work| work.family == name);
-        let db = family("DatabaseService").expect("macOS 开发机应当有数据库面");
+        let db = family("DatabaseService").expect("装了库的 macOS 应当有数据库面");
         assert!(
             db.selected_units
                 .iter()
@@ -3260,7 +3422,7 @@ target = "/var/log/x.log"
             "{:?}",
             db.selected_units
         );
-        let storage = family("StorageHealth").expect("macOS 开发机应当有存储健康面");
+        let storage = family("StorageHealth").expect("StorageHealth 是无门面，应该展开");
         assert!(
             storage
                 .selected_units
@@ -3270,25 +3432,37 @@ target = "/var/log/x.log"
             storage.selected_units
         );
 
-        // 个人机不买这两个面：包边界保证不会把开发机的采集推到普通机器上。
-        let daily = set
-            .expand("macos-daily", &mac_facts, Default::default())
+        // 2) 什么都没装的 Mac：库面不展开（这正是取消“开发机”类别后的保障）。
+        let bare = facts("macos", &[]);
+        let expansion = set
+            .expand("macos", &bare, Default::default())
             .expect("expand");
         assert!(
-            daily
+            expansion
                 .works
                 .iter()
-                .all(|work| work.family != "DatabaseService" && work.family != "StorageHealth"),
-            "MacDaily 不应带上数据库/存储健康面：{:?}",
-            daily.works.iter().map(|w| &w.family).collect::<Vec<_>>()
+                .all(|work| work.family != "DatabaseService"),
+            "没装库的 Mac 不该被派数据库面：{:?}",
+            expansion
+                .works
+                .iter()
+                .map(|work| &work.family)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            expansion
+                .works
+                .iter()
+                .any(|work| work.family == "StorageHealth"),
+            "存储健康与 Linux 一样不设门，应一直展开"
         );
     }
 
     /// macOS 数据库指标：**只在该机真的有库时**才展开。
     ///
-    /// 三个单元都靠 `match` 门控（`port:<默认端口>` 或 Homebrew 数据目录）——
-    /// `macos-dev` 是开发机大包，不门控会把“没装库”的机器也派上活，
-    /// 采集结果就会恒为「没有目标」。
+    /// 三个单元都靠 `match` 门控（`port:<默认端口>` / Homebrew 数据目录 / 容器名）——
+    /// 合并成单模板后，这就是“开发机 vs 个人机”的唯一判据：没库就不派，
+    /// 否则采到的永远是「没有目标」。
     #[test]
     fn macos_database_metrics_expand_only_when_the_host_has_one() {
         let set = load_content(
@@ -3304,7 +3478,7 @@ target = "/var/log/x.log"
                 agent_version: Some("0.30.0"),
                 ..Default::default()
             };
-            let expansion = set.expand("macos-dev", facts, sources).expect("expand");
+            let expansion = set.expand("macos", facts, sources).expect("expand");
             expansion
                 .works
                 .iter()
@@ -3340,25 +3514,6 @@ target = "/var/log/x.log"
             metrics_units(&docker),
             vec!["mac-postgres-metrics".to_string()],
             "容器名里有 pg 就该选中（否则 Docker 里的库永远被门控挡掉）"
-        );
-
-        // 个人机（MacDaily）不带这个面：包边界保证不会把开发机的采集推到普通机器上。
-        let daily = set
-            .expand(
-                "macos-daily",
-                &mysql,
-                crate::app::log_source::SourceContext {
-                    agent_version: Some("0.30.0"),
-                    ..Default::default()
-                },
-            )
-            .expect("expand");
-        assert!(
-            daily
-                .works
-                .iter()
-                .all(|work| work.family != "DatabaseMetrics"),
-            "MacDaily 不应带上数据库指标面"
         );
 
         // 路径白名单：新增单元的 `path_exists` 必须进探测名单（否则事实永远无法判定），

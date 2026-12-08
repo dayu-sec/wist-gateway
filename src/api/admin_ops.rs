@@ -975,22 +975,55 @@ pub(crate) async fn grant_standing_work_as(
             .into_response();
         }
     };
-    let Some(classification) = classification else {
+    // **平台取自已观测事实**（`fact_summary.os`），不取自“人判的用途”：
+    // 事实是真的，用途是猜的；而且 Linux 已经不需要用途判定（模板按平台一份，面由事实门裁剪）。
+    // 没有事实 = 不知道是哪类机器，也就无从裁剪 —— 如实说清楚要先去探一次。
+    let facts = match crate::api::preflight::evaluation_facts(state, agent_id).await {
+        Ok(facts) => facts,
+        Err(err) => {
+            return ApiError::internal(
+                codes::AGENT_FACT_SUMMARY_UNAVAILABLE,
+                "failed to load agent fact summary",
+                err,
+            )
+            .into_response();
+        }
+    };
+    let Some(facts) = facts else {
         return ApiError::bad_request(
-            codes::WORK_AGENT_UNCLASSIFIED,
+            codes::WORK_SPEC_UNDERIVABLE,
+            format!("cannot grant work to {agent_id}: 还没有事实摘要（无事实就无从裁剪）"),
+        )
+        .into_response();
+    };
+    // 平台取自事实（`fact_summary.os`）；异常 / 老上报里没有 os 时退回判定里的平台
+    // （兼容路径，不改变正常链路：正常 agentd 一定带 os）。
+    let platform = match facts.os.as_str() {
+        "" => classification
+            .as_ref()
+            .and_then(|item| platform_for_machine_class(&item.machine_class))
+            .map(str::to_string),
+        os => Some(os.to_string()),
+    };
+    let Some(platform) = platform else {
+        return ApiError::bad_request(
+            codes::WORK_SPEC_UNDERIVABLE,
             format!(
-                "cannot grant work to {agent_id}: 先归档用途判定（AgentClassification）—— 它决定取哪份模板"
+                "cannot grant work to {agent_id}: 事实摘要里没有操作系统，平台未知就取不到模板"
             ),
         )
         .into_response();
     };
-    let Some(platform) = platform_for_machine_class(&classification.machine_class) else {
+    let platform = platform.as_str();
+    let Some(machine_class) = content.effective_machine_class(
+        platform,
+        classification
+            .as_ref()
+            .map(|item| item.machine_class.as_str()),
+    ) else {
         return ApiError::bad_request(
             codes::MACHINE_CLASS_NO_PLATFORM,
-            format!(
-                "machine class {:?} maps to no platform",
-                classification.machine_class
-            ),
+            format!("平台 {platform} 没有基线模板（内容缺配）"),
         )
         .into_response();
     };
@@ -1079,31 +1112,10 @@ pub(crate) async fn grant_standing_work_as(
             )
         })
     } else if requested_spec.is_empty() {
-        // 与预检**同一份**事实：摘要 + 路径维度被本机实测覆盖。两边不同源就会出现
-        // 「预检说可以、授权却拒绝」。
-        let facts = match crate::api::preflight::evaluation_facts(state, agent_id).await {
-            Ok(facts) => facts,
-            Err(err) => {
-                return ApiError::internal(
-                    codes::AGENT_FACT_SUMMARY_UNAVAILABLE,
-                    "failed to load agent fact summary",
-                    err,
-                )
-                .into_response();
-            }
-        };
-        let Some(facts) = facts else {
-            return ApiError::bad_request(
-                codes::WORK_SPEC_UNDERIVABLE,
-                format!(
-                    "cannot derive the work spec for {agent_id}: 还没有事实摘要（无事实就无从裁剪）"
-                ),
-            )
-            .into_response();
-        };
+        // 与预检**同一份**事实（已在上面取好）：摘要 + 路径维度被本机实测覆盖。
         work_rules::derive_spec(
             content,
-            &classification.machine_class,
+            &machine_class,
             platform,
             family,
             &facts,
