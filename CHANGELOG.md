@@ -3,6 +3,24 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.75.1-alpha] - 2026-12-09
+
+**总览/调查页多一个题目 `diagnose`：把 `agentd diagnose` 搬到网关上跑。**
+
+以前回答「这台机器为什么没有数据」必须 SSH 上去跑 `agentd diagnose`（`flows.status` 更是只落本机文件）。现在走已有的调查通道：选面 → 下发 → 报告回到网关。
+
+### 变更
+
+- 调查题目词表新增 `diagnose`（`[investigations] allowed_topics` 不配 = 全开放，与其它题一致）。
+- 与采集能力同源：题目能不能用取决于 agent 自报的 `capabilities.surfaces` ——
+  **agentd < 0.59.1 不会报这个面**，页面会如实说「这台 Agent 不支持这个调查面」，而不是假装可点。
+- 报告的 finding id 为 `diagnose.<类别>`（`diagnose.flows` / `diagnose.uplink` / `diagnose.log_inputs` …），
+  每项检查是该章节的一行证据。
+
+### 测试
+
+- 题目词表用例补上 `diagnose`（跳改这里、只改 agentd 的话，页面选得到但下发 400）。
+
 ## [0.75.0-alpha] - 2026-12-09
 
 **总览页能看见「流量数据缺了多少」了。**

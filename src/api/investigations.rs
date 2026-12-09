@@ -82,6 +82,9 @@ const TOPICS: &[&str] = &[
     "persistence",
     "exposure",
     "telemetry-health",
+    // 全量本机诊断（`wist-agentd diagnose` 的检查搬成调查）：本机文件才看得见的东西
+    // （服务定义 / spool 积压 / 流采集计数）在这里一次性看全。
+    "diagnose",
 ];
 
 /// 报告目录的**缺省**位置（与 `business.d/agent_ivsrep.toml` 的 `base` 对齐）。
@@ -1726,6 +1729,7 @@ mod tests {
             "persistence",
             "exposure",
             "telemetry-health",
+            "diagnose",
         ] {
             assert!(TOPICS.contains(&topic), "缺 {topic}: {TOPICS:?}");
         }
