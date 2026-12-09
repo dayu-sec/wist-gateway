@@ -41,7 +41,7 @@ wist-config = { version = "0.1" }
 wist-shared = { version = "0.2" }
 #wist-shared = { version = "0.2", path = "../wist-shared" }
 # 规范指标名 / label 键 / 单位换算的唯一来源（与 agentd 写入侧、center 读侧共用）。
-wist-metrics = { version = "0.22" }
+wist-metrics = { version = "0.24.1" }
 # 审批前先过一遍契约形状校验：把一份形状坏的计划批了再签发，审批就白做了。
 wist-validate = { version = "0.15" }
 # 本地联调：切 path（整条链一起切）
@@ -123,6 +123,8 @@ tower = { version = "0.5", features = ["util"] }
 # `patch location ... does not contain packages`）。
 # 2026-12-07：统一凭据身份（`wist_contracts::credential`）—— contracts **0.17.4 已发布**，
 # patch 已切回 registry（保留注释，否则 CI 报 `patch location ... does not contain packages`）。
+# 2026-12-09：FLOW 投递账要读 `agent_flow_*` 的新名字，metrics 下限抬到 **0.24.1**；
+# 0.24.1 发布前本机联调解开下一行（并 `cargo update -p wist-metrics`），发布后注回。
 # wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }
 # wist-metrics = { path = "../wist-metrics" }

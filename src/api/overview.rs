@@ -90,6 +90,51 @@ pub struct AgentSelfObservation {
     pub collect_targets: Vec<AgentCollectTargetCount>,
     /// 本机**实际生效**的发现方向策略版本。
     pub discovery_policy_version: Option<i64>,
+    /// FLOW（主机流记录）投递账。`None` = 这台 agent 没在采流（没授权 / 不是 tcp 输出 /
+    /// 老版本 agentd），也可能是网关连不上 VM —— 两者都只能显示「不知道」。
+    #[serde(default)]
+    pub flow_delivery: Option<AgentFlowDelivery>,
+}
+
+/// FLOW 记录的投递账：采集 / 送达 / 在途 / 最终丢弃。
+///
+/// 为什么四个数缺一不可：只有「丢了多少」没有分母时，没人能判断这算不算事故。
+/// 不变量（同一时刻）：`collected = sent + pending + dropped`；重发只在 `pending → sent`
+/// 移动，**不进** `collected` —— 所以 `sent` 可能大于「本窗口写入下游的条数」，
+/// 但绝不会把「丢了多少」算成负值。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ::jumo_derive::Jumo)]
+#[serde(rename_all = "camelCase")]
+#[jumo(kind = "struct", domain = "Control", module = "Control.Agent.Status")]
+pub struct AgentFlowDelivery {
+    /// 最近 1 小时采集到的记录条数（增量）。
+    pub collected_increase: u64,
+    /// 最近 1 小时真正送出去的条数（含重发成功）。
+    pub sent_increase: u64,
+    /// 其中有多少是靠**重发**救回来的。
+    pub retried_increase: u64,
+    /// 最近 1 小时**最终丢弃**的条数（溢出 + 过期 + 写了一半）。
+    pub dropped_increase: u64,
+    /// 此刻待发队列里还积了多少条（`Some(0)` = 已排空，`None` = 没有这条序列）。
+    pub pending_records: Option<u64>,
+    /// 此刻待发队列占用的字节数。
+    pub pending_bytes: Option<u64>,
+    /// 待发队列里最老一条的年龄（`s`）：它逼近下游回看窗口时，重发已经没有意义。
+    pub pending_oldest_age_seconds: Option<u64>,
+}
+
+impl AgentFlowDelivery {
+    /// 有没有一条**有意义**的读数。
+    ///
+    /// 为什么不能只看「序列存在没有」：新 agentd 对四个计数器与三个 gauge 都是**0 也发**
+    /// （0 本身就是有意义的历史值 / 「队列空了」），所以一个根本没采过流的 agent 也会
+    /// 报一堆 0。全 0 且在队也是空的，就不该在页面上冒出一个「采集 0、丢弃 0」的空块。
+    pub fn is_empty(&self) -> bool {
+        self.collected_increase == 0
+            && self.sent_increase == 0
+            && self.retried_increase == 0
+            && self.dropped_increase == 0
+            && self.pending_records.unwrap_or(0) == 0
+    }
 }
 
 /// 采集记账的一项：`target_kind`（host / process / container）× `outcome`
@@ -225,6 +270,8 @@ pub async fn agent_overview(state: &ApiState) -> AgentOverview {
     // range 查询会把 100 台机队的响应放大到十万级样本点，而它只需要「现在是多少」。
     let collect_targets =
         agent_collect_targets(&state.config.victoria_metrics_url, &agent_ids).await;
+    // 待发队列是**状态量**：只要「此刻」，走 instant query（与采集记账同一个理由）。
+    let flow_pending = agent_flow_pending(&state.config.victoria_metrics_url, &agent_ids).await;
     for agent in &mut recent_online_agents {
         if let Some(history) = histories.samples.get(&agent.agent_id) {
             agent.metrics_history = history.clone();
@@ -235,6 +282,20 @@ pub async fn agent_overview(state: &ApiState) -> AgentOverview {
         }
         if let Some(targets) = collect_targets.get(&agent.agent_id) {
             agent.self_observation.collect_targets = targets.clone();
+        }
+        let increase = histories.flow_delivery.get(&agent.agent_id);
+        let pending = flow_pending.get(&agent.agent_id);
+        let delivery = AgentFlowDelivery {
+            collected_increase: increase.map_or(0, |value| value.collected),
+            sent_increase: increase.map_or(0, |value| value.sent),
+            retried_increase: increase.map_or(0, |value| value.retried),
+            dropped_increase: increase.map_or(0, |value| value.dropped),
+            pending_records: pending.and_then(|value| value.records),
+            pending_bytes: pending.and_then(|value| value.bytes),
+            pending_oldest_age_seconds: pending.and_then(|value| value.oldest_age_seconds),
+        };
+        if !delivery.is_empty() {
+            agent.self_observation.flow_delivery = Some(delivery);
         }
     }
 
@@ -374,7 +435,8 @@ pub(super) fn agent_is_online(last_seen_at: &str, now: &DateTime) -> bool {
 #[derive(Debug, Default)]
 struct AgentMetricHistories {
     samples: HashMap<String, Vec<AgentStatusMetricSample>>,
-    uplink_failures: HashMap<String, UplinkMetricsFailure>,
+    uplink_failures: HashMap<String, CounterReading>,
+    flow_delivery: HashMap<String, FlowDeliveryIncreases>,
 }
 
 async fn agent_metrics_histories(
@@ -394,6 +456,13 @@ async fn agent_metrics_histories(
     // 这里拼，漏了就是又一次「写侧有、读侧没有」的静默空白。
     let mut names: Vec<&str> = agent_metric::HISTORY.to_vec();
     names.push(agent_metric::UPLINK_METRICS_FAILED_TOTAL);
+    // FLOW 投递账：四个计数器一起拉，页面才能同时给出「采了多少 / 发出去多少 / 丢了多少」。
+    names.extend([
+        agent_metric::FLOW_RECORDS_COLLECTED_TOTAL,
+        agent_metric::FLOW_RECORDS_SENT_TOTAL,
+        agent_metric::FLOW_UPLINK_RETRIED_RECORDS_TOTAL,
+        agent_metric::FLOW_UPLINK_DROPPED_RECORDS_TOTAL,
+    ]);
     let query = format!("{{__name__=~\"{}\"}}", names.join("|"));
     let now = chrono::Utc::now().timestamp();
     let start = (now - HISTORY_WINDOW_SECONDS).to_string();
@@ -419,12 +488,13 @@ async fn agent_metrics_histories(
     AgentMetricHistories {
         samples: merge_agent_metric_range(&range, &wanted),
         uplink_failures: merge_uplink_failure_range(&range, &wanted, quiet),
+        flow_delivery: merge_flow_delivery_range(&range, &wanted, quiet),
     }
 }
 
-/// 「指标帧上送失败」计数器的两个读数。
+/// 一个计数器在查询窗口内的两个读数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct UplinkMetricsFailure {
+pub(super) struct CounterReading {
     /// 窗口内最后一个采样点的累计值。
     pub total: u64,
     /// 窗口内的增量（计数器回退 = agentd 重启，重启后的全部计数都算增量）。
@@ -442,7 +512,25 @@ pub(super) fn merge_uplink_failure_range(
     range: &serde_json::Value,
     wanted: &HashSet<&str>,
     quiet: Option<(i64, i64)>,
-) -> HashMap<String, UplinkMetricsFailure> {
+) -> HashMap<String, CounterReading> {
+    merge_counter_range(
+        range,
+        agent_metric::UPLINK_METRICS_FAILED_TOTAL,
+        wanted,
+        quiet,
+    )
+}
+
+/// 从 range 响应里抽出**某一个**计数器的序列，派生「累计 + 窗口内增量」。
+///
+/// 「回退算新增」的规则见 [`merge_uplink_failure_range`]：agentd 重启后计数器归零，
+/// 如果按「归零后从头算」处理，重启前的失败会永远消失；按「全部算新增」则宁可多报。
+fn merge_counter_range(
+    range: &serde_json::Value,
+    name: &str,
+    wanted: &HashSet<&str>,
+    quiet: Option<(i64, i64)>,
+) -> HashMap<String, CounterReading> {
     let mut per_agent: HashMap<String, BTreeMap<i64, u64>> = HashMap::new();
 
     for item in range["data"]["result"]
@@ -450,9 +538,7 @@ pub(super) fn merge_uplink_failure_range(
         .cloned()
         .unwrap_or_default()
     {
-        if item["metric"]["__name__"].as_str().unwrap_or("")
-            != agent_metric::UPLINK_METRICS_FAILED_TOTAL
-        {
+        if item["metric"]["__name__"].as_str().unwrap_or("") != name {
             continue;
         }
         let agent = item["metric"][metric_label::AGENT].as_str().unwrap_or("");
@@ -519,9 +605,63 @@ pub(super) fn merge_uplink_failure_range(
                 previous = Some(*value);
                 total = *value;
             }
-            (agent, UplinkMetricsFailure { total, increase })
+            (agent, CounterReading { total, increase })
         })
         .collect()
+}
+
+/// FLOW 投递的四个计数器在窗口内的增量。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FlowDeliveryIncreases {
+    pub collected: u64,
+    pub sent: u64,
+    pub retried: u64,
+    pub dropped: u64,
+}
+
+/// 从同一份 range 响应里抽出 FLOW 投递的四个计数器。
+///
+/// 四个数分开计才能回答「到底缺了多少」：`collected - sent - dropped` 就是还在队列里的那部分，
+/// 单看任何一个都分不清「没采到」与「采到了没发出去」。
+pub(super) fn merge_flow_delivery_range(
+    range: &serde_json::Value,
+    wanted: &HashSet<&str>,
+    quiet: Option<(i64, i64)>,
+) -> HashMap<String, FlowDeliveryIncreases> {
+    let collected = merge_counter_range(
+        range,
+        agent_metric::FLOW_RECORDS_COLLECTED_TOTAL,
+        wanted,
+        quiet,
+    );
+    let sent = merge_counter_range(range, agent_metric::FLOW_RECORDS_SENT_TOTAL, wanted, quiet);
+    let retried = merge_counter_range(
+        range,
+        agent_metric::FLOW_UPLINK_RETRIED_RECORDS_TOTAL,
+        wanted,
+        quiet,
+    );
+    let dropped = merge_counter_range(
+        range,
+        agent_metric::FLOW_UPLINK_DROPPED_RECORDS_TOTAL,
+        wanted,
+        quiet,
+    );
+
+    let mut out: HashMap<String, FlowDeliveryIncreases> = HashMap::new();
+    for (agent, reading) in &collected {
+        out.entry(agent.clone()).or_default().collected = reading.increase;
+    }
+    for (agent, reading) in &sent {
+        out.entry(agent.clone()).or_default().sent = reading.increase;
+    }
+    for (agent, reading) in &retried {
+        out.entry(agent.clone()).or_default().retried = reading.increase;
+    }
+    for (agent, reading) in &dropped {
+        out.entry(agent.clone()).or_default().dropped = reading.increase;
+    }
+    out
 }
 
 /// 采集记账（`agent_collect_targets`）的最新一批读数，按 agent 分组。
@@ -599,6 +739,83 @@ pub(super) fn merge_collect_targets(
             (&left.target_kind, &left.outcome).cmp(&(&right.target_kind, &right.outcome))
         });
     }
+    per_agent
+}
+
+/// FLOW 待发队列的三个状态量。
+///
+/// 三个都是 `Option`：`None` = VM 里没有这条序列（老版本 agentd / 没配 VM），
+/// `Some(0)` = 队列真的空了 —— 两者在页面上必须区分（「—」 vs 「0」）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FlowPending {
+    pub records: Option<u64>,
+    pub bytes: Option<u64>,
+    pub oldest_age_seconds: Option<u64>,
+}
+
+/// 待发队列是**状态量**：只要「此刻」。
+///
+/// 为什么不用 range：一条记录可以在队列里待很多拍，把 gauge 当真值累加会把 1 条读成 N 条；
+/// 而 instant query 只取最后一个点，正好是它要表达的东西。
+async fn agent_flow_pending(vm_url: &str, agent_ids: &[String]) -> HashMap<String, FlowPending> {
+    if agent_ids.is_empty() {
+        return HashMap::new();
+    }
+    let query = format!(
+        "{{__name__=~\"{}\"}}",
+        [
+            agent_metric::FLOW_PENDING_RECORDS,
+            agent_metric::FLOW_PENDING_BYTES,
+            agent_metric::FLOW_PENDING_OLDEST_AGE_SECONDS,
+        ]
+        .join("|")
+    );
+    let Ok(response) = query_json(vm_url, "/api/v1/query", &[("query", query.as_str())]).await
+    else {
+        return HashMap::new();
+    };
+
+    let wanted: HashSet<&str> = agent_ids.iter().map(String::as_str).collect();
+    merge_flow_pending(&response, &wanted)
+}
+
+/// 把 VM instant 响应合并成「每 agent 的三个队列状态量」。
+pub(super) fn merge_flow_pending(
+    response: &serde_json::Value,
+    wanted: &HashSet<&str>,
+) -> HashMap<String, FlowPending> {
+    let mut per_agent: HashMap<String, FlowPending> = HashMap::new();
+
+    for item in response["data"]["result"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let agent = item["metric"][metric_label::AGENT].as_str().unwrap_or("");
+        if agent.is_empty() || !wanted.contains(agent) {
+            continue;
+        }
+        let name = item["metric"]["__name__"].as_str().unwrap_or("");
+        let Some(value) = item["value"]
+            .as_array()
+            .and_then(|pair| pair.get(1))
+            .and_then(|value| value.as_str())
+        else {
+            continue;
+        };
+        let Ok(parsed) = value.parse::<f64>() else {
+            continue;
+        };
+        let value = parsed.max(0.0).round() as u64;
+        let entry = per_agent.entry(agent.to_string()).or_default();
+        match name {
+            agent_metric::FLOW_PENDING_RECORDS => entry.records = Some(value),
+            agent_metric::FLOW_PENDING_BYTES => entry.bytes = Some(value),
+            agent_metric::FLOW_PENDING_OLDEST_AGE_SECONDS => entry.oldest_age_seconds = Some(value),
+            _ => {}
+        }
+    }
+
     per_agent
 }
 

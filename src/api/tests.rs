@@ -26512,3 +26512,119 @@ async fn exporter_policy_poll_requires_the_agent_identity() {
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+/// FLOW 投递账：四个计数器各自算增量，重启回退同样按「重启后全算新增」。
+///
+/// 只给出 `dropped` 没有分母时，现场没法判断「丢了 3 条」算不算事故（可能是 3/100，
+/// 也可能是 3/3）。四个数必须一起给。
+#[test]
+fn flow_delivery_range_derives_four_increases() {
+    let t0 = 1_700_000_000i64;
+    let range = serde_json::json!({
+        "data": {"result": [
+            {"metric": {"__name__": "agent_flow_records_collected_total", "agent": "agent-a"},
+             "values": [[t0 as f64, "10"], [(t0 + 60) as f64, "40"]]},
+            {"metric": {"__name__": "agent_flow_records_sent_total", "agent": "agent-a"},
+             "values": [[t0 as f64, "8"], [(t0 + 60) as f64, "36"]]},
+            {"metric": {"__name__": "agent_flow_uplink_retried_records_total", "agent": "agent-a"},
+             "values": [[t0 as f64, "0"], [(t0 + 60) as f64, "5"]]},
+            {"metric": {"__name__": "agent_flow_uplink_dropped_records_total", "agent": "agent-a"},
+             "values": [[t0 as f64, "2"], [(t0 + 60) as f64, "4"]]},
+            // agentd 重启：计数器归零，重启后的全部计数都算新增。
+            {"metric": {"__name__": "agent_flow_records_collected_total", "agent": "agent-b"},
+             "values": [[t0 as f64, "100"], [(t0 + 60) as f64, "7"]]},
+            // 同类但不是投递账的名字（BPF 丢包）不参与，否则「丢包」会被当成「丢记录」。
+            {"metric": {"__name__": "agent_flow_kernel_dropped_packets_total", "agent": "agent-a"},
+             "values": [[t0 as f64, "1"], [(t0 + 60) as f64, "99"]]},
+            // 没被问到的 agent 不进结果。
+            {"metric": {"__name__": "agent_flow_records_collected_total", "agent": "agent-z"},
+             "values": [[t0 as f64, "1"], [(t0 + 60) as f64, "2"]]},
+        ]}
+    });
+    let wanted: std::collections::HashSet<&str> = ["agent-a", "agent-b"].into_iter().collect();
+
+    let delivery = super::overview::merge_flow_delivery_range(&range, &wanted, None);
+    assert_eq!(delivery.len(), 2, "只收被问到的 agent");
+
+    let a = delivery.get("agent-a").expect("agent-a");
+    assert_eq!(a.collected, 30);
+    assert_eq!(a.sent, 28);
+    assert_eq!(a.retried, 5, "重发救回的量单独给，不进采集量");
+    assert_eq!(a.dropped, 2, "BPF 丢包不计入「丢记录」");
+
+    let b = delivery.get("agent-b").expect("agent-b");
+    assert_eq!(b.collected, 7, "回退后的全部计数都算窗口内新增");
+    assert_eq!(b.sent, 0);
+    assert_eq!(b.dropped, 0);
+}
+
+/// 待发队列是状态量：`Some(0)`（队列空了）与 `None`（没有这条序列）必须区分 ——
+/// 页面要把后者显示成「—」，而不是「0 条待发」。
+#[test]
+fn flow_pending_keeps_zero_and_missing_distinct() {
+    let t0 = 1_700_000_000.0;
+    let response = serde_json::json!({
+        "data": {"result": [
+            {"metric": {"__name__": "agent_flow_pending_records", "agent": "agent-a"},
+             "value": [t0, "0"]},
+            {"metric": {"__name__": "agent_flow_pending_bytes", "agent": "agent-a"},
+             "value": [t0, "0"]},
+            {"metric": {"__name__": "agent_flow_pending_oldest_age_seconds", "agent": "agent-a"},
+             "value": [t0, "0"]},
+            {"metric": {"__name__": "agent_flow_pending_records", "agent": "agent-b"},
+             "value": [t0, "12"]},
+            // VM 可能把整数写成 "4096.0"。
+            {"metric": {"__name__": "agent_flow_pending_bytes", "agent": "agent-b"},
+             "value": [t0, "4096.0"]},
+            {"metric": {"__name__": "agent_flow_pending_records", "agent": "agent-z"},
+             "value": [t0, "5"]},
+        ]}
+    });
+    let wanted: std::collections::HashSet<&str> = ["agent-a", "agent-b"].into_iter().collect();
+
+    let pending = super::overview::merge_flow_pending(&response, &wanted);
+    assert_eq!(pending.len(), 2, "没被问到的 agent 不进结果");
+
+    let a = pending.get("agent-a").expect("agent-a");
+    assert_eq!(a.records, Some(0), "0 = 队列真的空了，不是「不知道」");
+    assert_eq!(a.bytes, Some(0));
+    assert_eq!(a.oldest_age_seconds, Some(0));
+
+    let b = pending.get("agent-b").expect("agent-b");
+    assert_eq!(b.records, Some(12));
+    assert_eq!(b.bytes, Some(4096));
+    assert_eq!(b.oldest_age_seconds, None, "缺哪条就留 None，不凭空补 0");
+}
+
+/// 什么都没读到的时候不能凭空冒出一个「空块」：`is_empty` 决定页面渲不渲这段。
+#[test]
+fn empty_flow_delivery_is_not_rendered() {
+    // 新 agentd 对计数器与 gauge 都是「0 也发」，所以「序列存在」不等于「在采流」。
+    let all_zero = super::overview::AgentFlowDelivery {
+        pending_records: Some(0),
+        pending_bytes: Some(0),
+        pending_oldest_age_seconds: Some(0),
+        ..Default::default()
+    };
+    assert!(
+        all_zero.is_empty(),
+        "全 0 且在队也空：不该在页面上冒出一个「采集 0、丢弃 0」的空块"
+    );
+
+    let with_backlog = super::overview::AgentFlowDelivery {
+        pending_records: Some(3),
+        ..Default::default()
+    };
+    assert!(!with_backlog.is_empty(), "有积压就一定要渲染");
+
+    let with_traffic = super::overview::AgentFlowDelivery {
+        collected_increase: 10,
+        sent_increase: 10,
+        pending_records: Some(0),
+        ..Default::default()
+    };
+    assert!(
+        !with_traffic.is_empty(),
+        "有采集量就必须渲染（哪怕此刻队列是空的）"
+    );
+}

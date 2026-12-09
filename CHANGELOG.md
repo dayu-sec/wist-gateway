@@ -3,6 +3,37 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.75.0-alpha] - 2026-12-09
+
+**总览页能看见「流量数据缺了多少」了。**
+
+现场问题：agentd 采集正常、下游却缺流量。以前只有「丢了几条」一个数字，没有分母，
+无法判断算不算事故。现在读侧把 agentd 的 FLOW 投递账拼进总览。
+
+### 新增（Agent 总览：FLOW 投递账）
+
+- `GET /api/v1/admin/agents/overview` 的每台 agent 多一个 `selfObservation.flowDelivery`：
+  - `collectedIncrease` / `sentIncrease` / `retriedIncrease` / `droppedIncrease`：最近 1 小时增量；
+  - `pendingRecords` / `pendingBytes` / `pendingOldestAgeSeconds`：**此刻**的待发队列（instant query）。
+- 不变量（同一时刻）：`collected = sent + pending + dropped`。重发只在 `pending → sent` 移动，
+  **不进** `collected` —— 所以重发不会把「丢了多少」算成负值。
+- 缺省含义：`flowDelivery` 为 `null` = 没有任何有意义的读数——没在采流、没有流量，或连不上 VM
+  （agentd 对计数器与 gauge 都是「0 也发」，所以不能靠「序列存在」判断在不在采流）；
+  `pending*` 为 `null` = 没有这条序列，`0` = 队列真的空了 —— 两者在页面上必须区分（「—」 vs 「0」）。
+- 名字从 `wist-metrics` 常量取（依赖 `wist-metrics` **0.24.1**），不在这里手写字符串。
+
+### 顺带
+
+- 计数器合并（累计 + 窗口内增量、回退算重启）从「只给上送失败」抽成通用 `merge_counter_range`，
+  FLOW 四个计数器复用它；语义不变，原有用例不改。
+
+### 测试
+
+- `merge_flow_delivery_range`：四个增量各自正确、重启回退全算新增、BPF 丢包不混进「丢记录」、
+  非本批 agent 不入结果。
+- `merge_flow_pending`：`Some(0)`（队列空）与 `None`（没这条序列）不混淆、`"4096.0"` 能解析。
+- `AgentFlowDelivery::is_empty`：没有任何读数时不渲染空块，但「队列空了」不算没读数。
+
 ## [0.74.0-alpha] - 2026-12-08
 
 **高频运行态搬进内存：状态心跳不再写 SQLite。**
