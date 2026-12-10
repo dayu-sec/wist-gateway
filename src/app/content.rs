@@ -4626,6 +4626,30 @@ target = "/var/log/x.log"
         assert!(err.to_string().contains("unknown source kind"), "{err}");
     }
 
+    /// 来源词表**来自契约**：契约新增一个 kind 后，网关只升依赖就认它。
+    ///
+    /// 钉住「网关零代码改动」这个承诺：只升 `Cargo.lock` 也能接受
+    /// `InterfaceFlow:iface:<name>`；而 target 语法仍由契约的 `accepts_target` 把关
+    /// （`auto` 不是网卡名、空值也不行），网关不另抄一份规则。
+    #[test]
+    fn accepts_the_interface_flow_plane_from_the_contracts_vocabulary() {
+        use wist_contracts::work::capability::COLLECT_LOGS;
+
+        assert!(is_known_source_kind("InterfaceFlow"));
+        assert!(is_collectable_source(
+            COLLECT_LOGS,
+            "InterfaceFlow",
+            "iface:wt0"
+        ));
+        // 两种非法 target 都要拒：`auto` 属于公网面，`iface:` 后面没名字。
+        for target in ["auto", "iface:", "eth0"] {
+            assert!(
+                !is_collectable_source(COLLECT_LOGS, "InterfaceFlow", target),
+                "{target} 不该被当作可执行来源"
+            );
+        }
+    }
+
     #[test]
     fn loads_a_sources_read_mode_and_defaults_it_to_single_line() {
         let set = parse_with(CATALOG, PACKS, TEMPLATES).expect("fixture parses");

@@ -3,6 +3,30 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.75.2-alpha] - 2026-12-10
+
+**认一个新采集面：`InterfaceFlow`（网卡全流量）。**
+
+agentd 0.61.0 起可以按网卡采「不做地址过滤」的全流量记录（正文 `record_schema` 是
+`wist.nic_flow/v1`）。网关的采集目录校验**不手抄词表**：来源闭集与 target 语法都交给
+`wist-contracts`（`is_executable_source` / `accepts_target`），所以这一版的本质是
+**依赖变化**：`wist-contracts` 0.17.4 → 0.17.5。
+
+### 变更
+
+- `wist-contracts` 升到 0.17.5：来源闭集新增 `InterfaceFlow`，target 只认 `iface:<name>`
+  （`auto` / 空 / 非法网卡名一律拒，与 `HostFlow` 的 `auto` 正交）。
+- 新增一条守门用例：只升依赖就接受 `iface:wt0`，同时仍拒 `auto` / `iface:` / `eth0` ——
+  防止有人日后把词表手抄回网关。
+
+### 兼容性
+
+- 报文与现网行为**零变化**：没下发 `InterfaceFlow` 来源的站点不受影响。
+- 顺序要求：**网关先升，再让知识库目录里出现这个 kind**。目录在装载期校验来源词表，
+  旧网关拿到带 `InterfaceFlow` 的目录会整份装载失败（报 unknown source kind），
+  而不是静默丢掉那一条来源。
+- 旧网关 + 新 agentd 不丢数据（agentd 有降级重发），但会报「采集目录不认识这个来源」。
+
 ## [0.75.1-alpha] - 2026-12-09
 
 **总览/调查页多一个题目 `diagnose`：把 `agentd diagnose` 搬到网关上跑。**
