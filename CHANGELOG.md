@@ -3,6 +3,36 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.76.1-alpha] - 2026-12-11
+
+**修复：改「指定网卡」不会重算已授权工作的 spec，全流量面永远派不下去。**
+
+2026-12-11 现场：页面上把网卡配成 `wt0`（`ifname=wt0`、已 `ack`），但 `standing_work`
+的 spec 从 11-28 那次授权起就没变过（`pv=1, cv=28`，只有 `linux-host-flow`），
+agentd 从来没收到过要在 `wt0` 上采的活。
+
+根因：`flow-interface` 写入只排了 `refresh(facts)`，而重算入口
+`refresh_baseline_specs` 只碰 `updated_by = auto:baseline` 的行 —— 管理面授权的行
+（`admin`）永远不会被重算；事实内容又没变，判重路径也直接跳过。
+
+### 修复
+
+- 新增 `reconcile_family_specs(agent_id, family)`：平台输入变了就重算**这一面**，
+  不看 `updated_by`；碰 `status ∈ {active, paused}`（暂停的活仍随计划下发，不重算会在恢复后
+  继续指着旧网卡）；spec/目录版本没变则不落库、不 bump 序列。
+- `PUT /api/v1/admin/agents/{id}/flow-interface` 与 `DELETE` 在写库之后**当场重算**
+  `NetworkFlow`，再排 `refresh(facts)`（作为拿不到事实时的第二道保险）。
+  - 配上网卡 → spec 出现 `InterfaceFlow: iface:<name>`；撤掉 → 该单元从 spec 消失。
+- 目录换版**仍然不追改**已授权工作（那是模型里的稳定性保证），只有这种「输入变了」才重算。
+
+### 测试
+
+- `flow_interface_write_reconciles_the_standing_work_spec`：写网卡后 `plan_version` 前进、
+  spec 含 `"target":"iface:wt0"`、`catalog_version` 跟上；删掉后单元消失。
+- `flow_interface_reconcile_is_idempotent_and_scoped`：重复保存同一张卡不 bump；换卡后旧网卡
+  不残留；别的面的 spec / 版本一动不动。
+- `flow_interface_reconcile_covers_paused_work`：暂停期间改网卡也会重算，且不会把 status 改回 active。
+
 ## [0.76.0-alpha] - 2026-12-11
 
 **采集面的「指定网卡」现在能**按主机**配了（不再由目录写死一个名字）。**

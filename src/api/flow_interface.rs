@@ -14,8 +14,9 @@
 //!
 //! 非法名字直接 400，**什么都不写**：半套配置会让「页面说有、派下去没有」难以排查。
 //!
-//! 写入/删除成功后给该 agent 排一条 `refresh`（`what=["facts"]`）：工作参数是在**事实上报**
-//! 之后重新物化的，不排这条就要等下一轮周期上报 —— 那五分钟会被误判成“没改上”。
+//! 写入/删除成功后：先**直接重算**该 agent 的 `NetworkFlow` 工作参数（网卡是平台输入，
+//! 不等事实上报），再排一条 `refresh(facts)`。只排刷新是不够的 —— 事实内容没变时
+//! `refresh_baseline_specs` 会走判重路径，而它只碰 `auto:baseline` 的行。
 
 use axum::{
     Json,
@@ -127,6 +128,8 @@ pub async fn put_agent_flow_interface(
         )
         .into_response();
     }
+    // 先让工作参数跟上（否则页面显示当前 wt0、agent 却还在采上一张卡 / 根本没这个面）。
+    crate::api::agent_ops::reconcile_family_specs(&state, &agent_id, "NetworkFlow").await;
     enqueue_facts_refresh(&state, &agent_id).await;
     view(&state, &agent_id).await
 }
@@ -149,8 +152,9 @@ pub async fn delete_agent_flow_interface(
 
 /// 给该 agent 排一条 `refresh`（只刷 `facts`）。
 ///
-/// 为什么需要它：网卡名变了要**重新物化工作参数**才能生效，而物化发生在事实上报之后
-/// （`refresh_baseline_specs`）。不排这条就得等下一次周期上报，运维会以为没生效而反复点。
+/// 工作参数已经在写库之后**当场重算**过了（见 [`SetAgentFlowInterfaceRequest`] 上的说明）。
+/// 这条刷新只保证下一拍的状态上报带上新配置（页面与预检同一份事实），
+/// **不要**指望它去重算工作参数：事实上报路径上的重算只覆盖 `auto:baseline` 的行。
 ///
 /// 排不进队列**不是**请求失败：值已经落库，下一轮上报照样会重建 spec；但要留日志。
 async fn enqueue_facts_refresh(state: &ApiState, agent_id: &str) {
@@ -194,6 +198,8 @@ async fn delete_impl(state: &ApiState, agent_id: &str) -> Response {
         )
         .into_response();
     }
+    // 撤掉之后那个单元要从 spec 里消失（不是“采一张默认卡”）。
+    crate::api::agent_ops::reconcile_family_specs(state, agent_id, "NetworkFlow").await;
     enqueue_facts_refresh(state, agent_id).await;
     view(state, agent_id).await
 }

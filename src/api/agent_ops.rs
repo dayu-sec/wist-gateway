@@ -1679,6 +1679,50 @@ async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) 
 ///
 /// 失败一律不上抛（理由同 `ensure_baseline_work`：不能把事实上报打成 5xx）。
 async fn refresh_baseline_specs(state: &ApiState, agent_id: &str, platform: &str) {
+    reconcile_standing_specs(state, agent_id, platform, None).await;
+}
+
+/// **平台输入变了**（例如「这台主机用哪张网卡采全流量」）时，重算该面的 spec。
+///
+/// 与 [`refresh_baseline_specs`] 的差别只有一处：不按 `updated_by` 过滤。
+///
+/// 为什么必须这样：网卡名是**平台侧配置**，不在 agent 的事实里 —— 它变了不会让事实摘要
+/// 变，`refresh(facts)` 的判重路径就会直接跳过；而授权那一刻如果还没配网卡，
+/// spec 里压根没有那个单元。结果就是「页面上配了、也显示当前 wt0，但 agent 从来没收到
+/// 要在 wt0 上采的活」（2026-12-11 现场）。这不是目录换版（目录换版确实不追改已授权工作），
+/// 而是这份工作的**输入**变了，必须重算。
+///
+/// 边界：只碰这一个 family、`status ∈ {active, paused}` 的行（暂停的活仍随计划下发，
+/// `effective_standing` 含 `paused` —— 不重算就会“恢复后还指着旧网卡”）；
+/// spec 没变就不落库、不 bump 序列；重算失败（事实缺失 / 单元裁不出来）保持原 spec 不动。
+pub(crate) async fn reconcile_family_specs(state: &ApiState, agent_id: &str, family: &str) {
+    // 平台取自已观测事实（与授权同一条链）；读不到就没法重算。
+    let Some(facts) = (match crate::api::preflight::evaluation_facts(state, agent_id).await {
+        Ok(facts) => facts,
+        Err(err) => {
+            log::warn!("warn family spec reconcile skipped agent_id={agent_id}: {err}");
+            return;
+        }
+    }) else {
+        return;
+    };
+    if facts.os.is_empty() {
+        return;
+    }
+    let platform = facts.os.clone();
+    reconcile_standing_specs(state, agent_id, &platform, Some(family)).await;
+}
+
+/// 重算已授权工作的 spec。
+///
+/// `only_family = None` → 基线行为：只碰 `auto:baseline` 的面。
+/// `only_family = Some(f)` → 平台输入触发器：只碰 `f` 这一面，不管谁授权的。
+async fn reconcile_standing_specs(
+    state: &ApiState,
+    agent_id: &str,
+    platform: &str,
+    only_family: Option<&str>,
+) {
     let knowledge = state.knowledge();
     let Some(content) = knowledge.content.as_deref() else {
         return;
@@ -1692,7 +1736,14 @@ async fn refresh_baseline_specs(state: &ApiState, agent_id: &str, platform: &str
     };
     let targets: Vec<&wist_contracts::work::StandingWork> = works
         .iter()
-        .filter(|work| work.updated_by == AUTO_BASELINE_ACTOR && work.status == "active")
+        .filter(|work| match only_family {
+            // 平台输入变了：`paused` 也算 —— 暂停的活仍随计划下发（`effective_standing` 含 paused），
+            // 重算后 agent 会确认新版本；不重算就会「恢复后还指着旧网卡」。
+            Some(family) => {
+                work.family == family && matches!(work.status.as_str(), "active" | "paused")
+            }
+            None => work.status == "active" && work.updated_by == AUTO_BASELINE_ACTOR,
+        })
         .collect();
     if targets.is_empty() {
         return;

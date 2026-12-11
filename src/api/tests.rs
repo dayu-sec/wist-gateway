@@ -21989,6 +21989,245 @@ async fn metrics_labels_admin_endpoints_require_the_admin_bearer() {
 
 const FLOW_INTERFACE_PATH: &str = "/api/v1/admin/agents/agent-node-a/flow-interface";
 
+/// 平台改网卡 = 这份工作的**输入**变了，spec 必须跟前；不能只排 `refresh(facts)`。
+///
+/// 2026-12-11 现场：`flow-interface` 写 `wt0` 之后，事实内容没变 → 判重路径直接跳过，
+/// 而 `refresh_baseline_specs` 只碰 `auto:baseline` 的行 → 管理面授权的 `NetworkFlow`
+/// 一直停在授权那一刻的 spec（只有 `HostFlow`），agent 从来没收到过要在 `wt0` 上采的活。
+#[tokio::test]
+async fn flow_interface_write_reconciles_the_standing_work_spec() {
+    let mut env = TestEnv::new().await;
+    // 夹具目录里没有 `NetworkFlow`；这个用例要的是真实知识目录里的主机流单元。
+    env.config.content_catalog_file = Some(crate::test_support::knowledge_file("catalog.toml"));
+    env.config.content_packs_file = Some(crate::test_support::knowledge_file("packs.toml"));
+    env.config.content_templates_file = Some(crate::test_support::knowledge_file("templates.toml"));
+    enroll_agent_credential(&env).await;
+    let mut report = fact_report_for("agent-node-a", "node-a", "linux", "x86_64", &[]);
+    report.network_addresses = vec!["eth0 10.0.0.5/24".to_string()];
+    assert_eq!(
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
+    );
+
+    // 授权 NetworkFlow：还没配网卡 → spec 里只有主机流面。
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "NetworkFlow", "spec": "" }),
+    )
+    .await;
+    let status = response.status();
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = network_flow_work(&env).await;
+    assert!(before.spec.contains("HostFlow"), "{}", before.spec);
+    assert!(
+        !before.spec.contains("InterfaceFlow"),
+        "没配网卡就不该派这个单元：{}",
+        before.spec
+    );
+
+    // 写网卡：当场重算（不等事实上报）—— pv 前进且 target 落成 `iface:wt0`。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        FLOW_INTERFACE_PATH,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "ifname": "wt0" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let with_nic = network_flow_work(&env).await;
+    assert!(
+        with_nic.plan_version > before.plan_version,
+        "spec 变了必须让 plan_version 前进：{} -> {}",
+        before.plan_version,
+        with_nic.plan_version
+    );
+    assert!(
+        with_nic.spec.contains("linux-overlay-flow")
+            && with_nic.spec.contains("\"target\":\"iface:wt0\""),
+        "spec 里要带上按网卡指定的全流量单元：{}",
+        with_nic.spec
+    );
+    assert_eq!(
+        with_nic.catalog_version,
+        crate::test_support::real_catalog_version(),
+        "重算后的 spec 属于当前目录版本"
+    );
+
+    // 撤掉网卡：单元要从 spec 里消失（不是“采一张默认卡”）。
+    let response = delete_to_router(
+        &env.config,
+        &env.store_handle,
+        FLOW_INTERFACE_PATH,
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cleared = network_flow_work(&env).await;
+    assert!(
+        cleared.plan_version > with_nic.plan_version,
+        "{}",
+        cleared.plan_version
+    );
+    assert!(
+        !cleared.spec.contains("InterfaceFlow"),
+        "撤掉网卡后不该再派全流量单元：{}",
+        cleared.spec
+    );
+}
+
+/// `agent-node-a` 的 `NetworkFlow` 常驻工作（测试里只读）。
+async fn network_flow_work(env: &TestEnv) -> wist_contracts::work::StandingWork {
+    standing_work_of(env, "NetworkFlow").await
+}
+
+/// `agent-node-a` 某个面的常驻工作（测试里只读）。
+async fn standing_work_of(env: &TestEnv, family: &str) -> wist_contracts::work::StandingWork {
+    env.store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work")
+        .into_iter()
+        .find(|work| work.family == family)
+        .unwrap_or_else(|| panic!("standing work {family}"))
+}
+
+/// 改这台主机的“指定网卡”（测试里用）：与页面同一个端点。
+async fn put_flow_interface(env: &TestEnv, ifname: &str) -> Response {
+    put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        FLOW_INTERFACE_PATH,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "ifname": ifname }),
+    )
+    .await
+}
+
+/// 重算是**幂等且定向**的：重复保存同一个名字不该把 agent 一直打醒，也不能连带改别的面。
+#[tokio::test]
+async fn flow_interface_reconcile_is_idempotent_and_scoped() {
+    let mut env = TestEnv::new().await;
+    env.config.content_catalog_file = Some(crate::test_support::knowledge_file("catalog.toml"));
+    env.config.content_packs_file = Some(crate::test_support::knowledge_file("packs.toml"));
+    env.config.content_templates_file = Some(crate::test_support::knowledge_file("templates.toml"));
+    enroll_agent_credential(&env).await;
+    let mut report = fact_report_for("agent-node-a", "node-a", "linux", "x86_64", &[]);
+    report.network_addresses = vec!["eth0 10.0.0.5/24".to_string()];
+    assert_eq!(
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
+    );
+    for family in ["NetworkFlow", "HostMetrics"] {
+        let response = grant_work(
+            &env,
+            serde_json::json!({ "work_kind": "Standing", "family": family, "spec": "" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "grant {family}");
+    }
+    let metrics_before = standing_work_of(&env, "HostMetrics").await;
+
+    assert_eq!(
+        put_flow_interface(&env, "wt0").await.status(),
+        StatusCode::OK
+    );
+    let first = network_flow_work(&env).await;
+    assert!(
+        first.spec.contains("\"target\":\"iface:wt0\""),
+        "{}",
+        first.spec
+    );
+
+    // 重复保存同一个名字：spec 没变 → 不落库、不 bump（否则每点一次“保存”就唤醒全机 agent）。
+    assert_eq!(
+        put_flow_interface(&env, "wt0").await.status(),
+        StatusCode::OK
+    );
+    let same = network_flow_work(&env).await;
+    assert_eq!(
+        same.plan_version, first.plan_version,
+        "同一张卡重复保存不得 bump plan_version"
+    );
+
+    // 换卡：目标跟着换，旧网卡不能残留。
+    assert_eq!(
+        put_flow_interface(&env, "eth0").await.status(),
+        StatusCode::OK
+    );
+    let changed = network_flow_work(&env).await;
+    assert!(changed.plan_version > same.plan_version);
+    assert!(
+        changed.spec.contains("\"target\":\"iface:eth0\"") && !changed.spec.contains("iface:wt0"),
+        "换卡后 spec 里不该还指着旧网卡：{}",
+        changed.spec
+    );
+
+    // 只碰 NetworkFlow：别的面的 spec / 版本一动不动。
+    let metrics_after = standing_work_of(&env, "HostMetrics").await;
+    assert_eq!(metrics_after.plan_version, metrics_before.plan_version);
+    assert_eq!(
+        metrics_after.catalog_version,
+        metrics_before.catalog_version
+    );
+    assert_eq!(metrics_after.spec, metrics_before.spec);
+}
+
+/// 暂停的活也随计划下发（`effective_standing` 含 `paused`），所以改网卡时也得重算 ——
+/// 否则“恢复”之后 agent 还指着旧网卡。
+#[tokio::test]
+async fn flow_interface_reconcile_covers_paused_work() {
+    let mut env = TestEnv::new().await;
+    env.config.content_catalog_file = Some(crate::test_support::knowledge_file("catalog.toml"));
+    env.config.content_packs_file = Some(crate::test_support::knowledge_file("packs.toml"));
+    env.config.content_templates_file = Some(crate::test_support::knowledge_file("templates.toml"));
+    enroll_agent_credential(&env).await;
+    let mut report = fact_report_for("agent-node-a", "node-a", "linux", "x86_64", &[]);
+    report.network_addresses = vec!["eth0 10.0.0.5/24".to_string()];
+    assert_eq!(
+        post_facts(&env, &report).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "NetworkFlow", "spec": "" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let before = network_flow_work(&env).await;
+
+    let pause = post_work_route(
+        &env,
+        &format!(
+            "/api/v1/admin/agents/agent-node-a/work/{}/pause",
+            before.work_id
+        ),
+    )
+    .await;
+    assert_eq!(pause.status(), StatusCode::OK);
+    let paused = network_flow_work(&env).await;
+    assert_eq!(paused.status, "paused");
+
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        FLOW_INTERFACE_PATH,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "ifname": "wt0" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let after = network_flow_work(&env).await;
+    assert_eq!(after.status, "paused", "重算不能把暂停偷偷改回 active");
+    assert!(after.plan_version > paused.plan_version);
+    assert!(
+        after.spec.contains("\"target\":\"iface:wt0\""),
+        "恢复后要按新网卡采：{}",
+        after.spec
+    );
+}
+
 #[tokio::test]
 async fn flow_interface_round_trips_through_put_get_delete() {
     let env = TestEnv::new().await;
