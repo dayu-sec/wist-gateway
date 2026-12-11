@@ -338,10 +338,23 @@ pub async fn evaluate(state: &ApiState, agent_id: &str) -> Result<PreflightView,
                 err,
             )
         })?;
+    // 平台为这台主机指定的网卡（`InterfaceFlow:platform` 的落实值）；没配 = 那个单元不派。
+    // 读失败当作“没配”会让预检说「不能授」而授权那条路却能授 —— 所以这里直接报错。
+    let flow_interface =
+        crate::app::flow_interface::effective_ifname(state.store.as_ref(), agent_id)
+            .await
+            .map_err(|err| {
+                ApiError::internal(
+                    codes::PREFLIGHT_UNAVAILABLE,
+                    "failed to load agent flow interface",
+                    err,
+                )
+            })?;
     let sources = crate::app::log_source::SourceContext {
         log_sources: &log_sources,
         roots: &state.config.allowed_source_roots,
         agent_version: agent_version.as_deref(),
+        flow_interface: flow_interface.as_deref(),
     };
     Ok(build_view(
         agent_id,

@@ -21985,6 +21985,143 @@ async fn metrics_labels_admin_endpoints_require_the_admin_bearer() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
+// ── 平台为每台主机指定的网卡（全流量面 `InterfaceFlow:platform`） ────────────────
+
+const FLOW_INTERFACE_PATH: &str = "/api/v1/admin/agents/agent-node-a/flow-interface";
+
+#[tokio::test]
+async fn flow_interface_round_trips_through_put_get_delete() {
+    let env = TestEnv::new().await;
+    let _credential = enroll_agent_credential(&env).await;
+
+    // 没配之前：`ifname` 是 null（= 全流量面那个单元今天不派），不是错误。
+    let body: serde_json::Value =
+        decode_json_response(get_admin(&env, FLOW_INTERFACE_PATH).await).await;
+    assert_eq!(body["agent_id"], "agent-node-a");
+    assert!(body["ifname"].is_null(), "{body}");
+    assert!(body["updated_at"].is_null(), "{body}");
+
+    // 配 `wt1`：写进去的是**裸名字**，并记下是谁写的。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        FLOW_INTERFACE_PATH,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "ifname": "wt1" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(view["ifname"], "wt1");
+    assert!(
+        view["updated_by"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("admin:"),
+        "{view}"
+    );
+
+    // 写成功要**立刻**让 agent 重报事实（否则要等下一轮周期上报才生效，
+    // 运维会以为“没改上”而反复点）。与选择类 label 的 PUT 同一条命令通道。
+    let pending = env
+        .store
+        .list_pending_agent_commands("agent-node-a", 10)
+        .await
+        .expect("list commands");
+    assert!(
+        pending.iter().any(|command| {
+            command.kind == wist_api::status::command_kind::REFRESH
+                && command.params.contains("\"facts\"")
+        }),
+        "应当排一条刷新事实的命令：{pending:?}"
+    );
+
+    // 前台把 target 原样传回来也认：`iface:eth0` → 存 `eth0`（前缀不会进库）。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        FLOW_INTERFACE_PATH,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "ifname": "iface:eth0" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(view["ifname"], "eth0");
+
+    // 幂等覆盖之后 GET 读到的是最后一次写入。
+    let body: serde_json::Value =
+        decode_json_response(get_admin(&env, FLOW_INTERFACE_PATH).await).await;
+    assert_eq!(body["ifname"], "eth0");
+
+    // 删除 = 撤掉这个面（回到 null），不是“采一张默认卡”。
+    let response = delete_to_router(
+        &env.config,
+        &env.store_handle,
+        FLOW_INTERFACE_PATH,
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view: serde_json::Value = decode_json_response(response).await;
+    assert!(view["ifname"].is_null(), "{view}");
+}
+
+#[tokio::test]
+async fn flow_interface_rejects_invalid_names_without_writing_anything() {
+    let env = TestEnv::new().await;
+    let _credential = enroll_agent_credential(&env).await;
+
+    // `auto` 属于另一个采集面；空值 / 超长 / 带空格都不是网卡名 —— 全部 400，且不落库。
+    for bad in ["auto", "iface:", "wt 0", "abcdefghijklmnop"] {
+        let response = put_json_to_router(
+            &env.config,
+            &env.store_handle,
+            FLOW_INTERFACE_PATH,
+            Some(TEST_ADMIN_API_TOKEN),
+            &serde_json::json!({ "ifname": bad }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        let body: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(body["error"]["code"], "flow_interface_invalid", "{body}");
+
+        let view: serde_json::Value =
+            decode_json_response(get_admin(&env, FLOW_INTERFACE_PATH).await).await;
+        assert!(view["ifname"].is_null(), "{bad} 不该写进库：{view}");
+    }
+
+    // 空串等于删除（幂等：本来就没配也不报错）。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        FLOW_INTERFACE_PATH,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "ifname": "  " }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn flow_interface_rejects_an_unknown_agent_and_requires_the_admin_bearer() {
+    let env = TestEnv::new().await;
+
+    // 未认证：401（与其它管理面端点同一条守卫）。
+    let response = get_to_router(&env.config, &env.store_handle, FLOW_INTERFACE_PATH, None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/no-such-agent/flow-interface",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "ifname": "wt0" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 // ── `app` / `role` 的推断（注册表 + 事实证据） ────────────────────────────────
 
 const TEST_METRICS_REGISTRY: &str = r#"

@@ -982,6 +982,19 @@ pub struct StoredAgentMetricsLabels {
     pub updated_by: String,
 }
 
+/// 平台为**一台主机**指定的网卡（采集目录里 `InterfaceFlow:platform` 的落实值）。
+///
+/// 现场为什么是“每台机器一张”：见 `migrations/sqlite/0052_agent_flow_interface.sql` 的头注。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAgentFlowInterface {
+    pub agent_id: String,
+    /// 网卡名（写入时已按契约校验；读出来仍要再解一次，防手改库）。
+    pub ifname: String,
+    pub updated_at: String,
+    /// 写的人（`admin:<token 指纹>`），审计用。
+    pub updated_by: String,
+}
+
 /// 一条命中依据（对应模型 `PurposeSignal`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPurposeSignal {
@@ -2190,6 +2203,23 @@ pub trait Store: Send + Sync + fmt::Debug {
         &self,
         agent_id: &str,
     ) -> StoreResult<Option<StoredAgentMetricsLabels>>;
+
+    // ── 平台为这台主机指定的网卡（全流量面）──
+
+    /// 这台主机要采全流量的那张网卡；没配返回 `None`（那个单元今天不派）。
+    async fn get_agent_flow_interface(
+        &self,
+        agent_id: &str,
+    ) -> StoreResult<Option<StoredAgentFlowInterface>>;
+
+    /// 写入/覆盖一台主机的网卡（幂等：同一 agent 再写即覆盖）。
+    async fn upsert_agent_flow_interface(
+        &self,
+        record: &StoredAgentFlowInterface,
+    ) -> StoreResult<()>;
+
+    /// 删除一台主机的网卡配置；返回是否真删了行。
+    async fn delete_agent_flow_interface(&self, agent_id: &str) -> StoreResult<bool>;
 
     /// 写入/覆盖一台 agent 的覆盖值（整表替换：调用方先把上一版的键合并好）。
     async fn upsert_agent_metrics_labels(

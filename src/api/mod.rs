@@ -98,6 +98,7 @@ mod custom_log_sources;
 // 独立端点而不是给已有报文加字段：`AgentStatusReport` / `WorkGrant` 等两侧都是
 // `deny_unknown_fields`，加字段会让旧 agentd 整份拒收。见 api/metrics_labels.rs 与
 // `wist-agentd/docs/design/metrics-selection-labels.md`。重新生成控制面代码时需回补本模块与下方路由。
+mod flow_interface;
 mod metrics_labels;
 // NOTE(hand-added): 手工刷新入口（`POST /api/v1/admin/agents/{id}/refresh`）。复用通用 `refresh`
 // 命令面（`command_kind::REFRESH` + `RefreshParams`），不新增第二套刷新语义；见 api/refresh.rs 与
@@ -184,6 +185,9 @@ use custom_log_sources::{
 };
 use data_plane::{
     list_data_plane_files, list_data_plane_outputs, read_data_plane_file, tail_data_plane_output,
+};
+use flow_interface::{
+    delete_agent_flow_interface, put_agent_flow_interface, view_agent_flow_interface,
 };
 use host_metrics::{get_agent_host_metrics, get_all_agents_host_metrics};
 use ingest::{MAX_INGEST_BODY_BYTES, ingest_agent_facts};
@@ -772,6 +776,12 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/agents/{agent_id}/host-metrics",
             get(get_agent_host_metrics),
+        )
+        .route(
+            "/api/v1/admin/agents/{agent_id}/flow-interface",
+            get(view_agent_flow_interface)
+                .put(put_agent_flow_interface)
+                .delete(delete_agent_flow_interface),
         )
         .route(
             "/api/v1/admin/agents/{agent_id}/metrics-labels",

@@ -1074,10 +1074,25 @@ pub(crate) async fn grant_standing_work_as(
             .into_response();
         }
     };
+    // 平台为这台主机指定的网卡（`InterfaceFlow:platform` 的落实值）。
+    // 与预检同源：读不到就让授权失败，而不是派一个「平台说能授、派下去没网卡」的单元。
+    let flow_interface =
+        match crate::app::flow_interface::effective_ifname(state.store.as_ref(), agent_id).await {
+            Ok(ifname) => ifname,
+            Err(err) => {
+                return ApiError::internal(
+                    codes::STANDING_WORK_UNAVAILABLE,
+                    "failed to load agent flow interface",
+                    err,
+                )
+                .into_response();
+            }
+        };
     let source_context = crate::app::log_source::SourceContext {
         log_sources: &log_sources,
         roots: &state.config.allowed_source_roots,
         agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
+        flow_interface: flow_interface.as_deref(),
     };
     let spec_result = if work_rules::is_host_configured_family(family) {
         // 按主机配置的面：单元来自这台机器的自定义采集目录，不走模板展开。

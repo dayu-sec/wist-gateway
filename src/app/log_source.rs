@@ -300,6 +300,11 @@ pub struct SourceContext<'a> {
     /// 只用于知识库声明的最低版本闸门：拿不准（没报 / 报了个没法比的串）就**当不满足**，
     /// 与能力协商同一姿态 —— 宁可少派，不派下去换一个 `unsupported`。
     pub agent_version: Option<&'a str>,
+    /// 平台为**这台主机**指定的网卡（`InterfaceFlow:platform` 要落实成的名字）。
+    ///
+    /// `None` = 没配（或配了个非法值）：那个单元今天不派（`unresolved`），
+    /// 而不是退回目录里的字面值 —— 字面值在别的机器上可能就是错的卡。
+    pub flow_interface: Option<&'a str>,
 }
 
 /// 一个单元的来源解析：字面值按实测裁掉不存在的，`from_dir` 按实例展开。
@@ -314,6 +319,26 @@ pub fn resolve_unit_sources(
     let mut out = UnitSources::default();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for source in &unit.sources {
+        // `InterfaceFlow:platform`：目录只声明“在平台指定的网卡上采”，具体名字是
+        // **这台主机**的事（可能是 wt0 / wt1 / enp1s0）。
+        //
+        // 没配就当作「这一天不采这个面」（`unresolved`），**不退回目录里的字面值**：
+        // 字面值在别的机器上可能就是一张错的卡 —— 那不叫降级，那叫采错数据。
+        if source.kind == "InterfaceFlow"
+            && wist_contracts::work::is_platform_interface_flow_target(&source.target)
+        {
+            match platform_flow_target(context.flow_interface) {
+                Some(target) => {
+                    let mut resolved = ResolvedSource::from_catalog(source);
+                    resolved.target = target;
+                    if seen.insert((resolved.kind.clone(), resolved.target.clone())) {
+                        out.sources.push(resolved);
+                    }
+                }
+                None => out.unresolved.push(format!("{}:platform", source.kind)),
+            }
+            continue;
+        }
         if let Some(service) = source.log_service() {
             let dirs = resolve_dirs(context.log_sources.iter(), service, context.roots);
             if dirs.is_empty() {
@@ -340,6 +365,20 @@ pub fn resolve_unit_sources(
         }
     }
     out
+}
+
+/// 把「平台按主机指定」落实成可下发的 `iface:<name>`。
+///
+/// 写入路径已经校验过一次（API 用同一个解析器）；这里再解一次，防的是
+/// 「历史数据 / 直接改库」绕过写入口 —— 拼上 `iface:` 前缀是唯一合法形态。
+fn platform_flow_target(ifname: Option<&str>) -> Option<String> {
+    let ifname = ifname?.trim();
+    if ifname.is_empty() {
+        return None;
+    }
+    let target = format!("iface:{ifname}");
+    let name = wist_contracts::work::parse_interface_flow_target(&target).ok()?;
+    Some(format!("iface:{name}"))
 }
 
 /// 目录字面值这条来源**还能不能用**。

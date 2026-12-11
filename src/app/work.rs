@@ -478,11 +478,23 @@ fn materialize_spec(
                 unsupported.into_iter().collect::<Vec<_>>().join("; ")
             ));
         }
-        if !unresolved.is_empty() {
+        // 两类「没解析出来」的原因**必须分开说**：日志目录没找到（去查日志源）
+        // 与全流量面没指定网卡（去 Agent 详情里配）是两种完全不同的下一步操作。
+        let (flow_unset, log_unresolved): (Vec<_>, Vec<_>) = unresolved
+            .into_iter()
+            .partition(|item| item.starts_with("InterfaceFlow:"));
+        if !flow_unset.is_empty() {
+            reasons.push(format!(
+                "full-traffic plane has no interface configured on this agent [{}]\
+                 （在 Agent 详情里指定网卡；目录里的 `platform` 由平台按主机落实）",
+                flow_unset.join(", ")
+            ));
+        }
+        if !log_unresolved.is_empty() {
             reasons.push(format!(
                 "log source not resolved for [{}]（服务在，但找不到它的日志目录 —— \
                  先配人工覆盖，或开受限搜索）",
-                unresolved.into_iter().collect::<Vec<_>>().join(", ")
+                log_unresolved.join(", ")
             ));
         }
         if reasons.is_empty() {
@@ -2276,6 +2288,56 @@ status = "active"
         }
     }
 
+    /// 目录里 `InterfaceFlow:platform` 由**平台按主机**落实：
+    ///
+    /// - 没配 → 这个单元今天不派（`unresolved`，页面是「待配置」不是「失败」）；
+    /// - 配了 → 变成这台主机自己的网卡 `iface:<name>`（**不**回头用目录里的字面值）。
+    #[test]
+    fn a_platform_flow_target_is_materialized_per_host_only() {
+        use crate::app::content::{Unit, UnitSource};
+        use crate::app::log_source::{SourceContext, resolve_unit_sources};
+
+        let unit = Unit {
+            unit_id: "linux-overlay-flow".to_string(),
+            family: "NetworkFlow".to_string(),
+            capability: "collect_logs".to_string(),
+            platform: "linux".to_string(),
+            service: String::new(),
+            match_expr: String::new(),
+            rule_ref: "agent_uplink".to_string(),
+            search_roots: Vec::new(),
+            min_agentd_version: None,
+            requires_privilege: "root".to_string(),
+            status: "active".to_string(),
+            sources: vec![UnitSource {
+                kind: "InterfaceFlow".to_string(),
+                target: "platform".to_string(),
+                from_dir: None,
+                pattern: String::new(),
+                multiline: "none".to_string(),
+                exclude_globs: Vec::new(),
+                suffixes: Vec::new(),
+                filters: Default::default(),
+                drop_if_contains: Vec::new(),
+            }],
+        };
+        let context = |ifname: Option<&'static str>| SourceContext {
+            log_sources: &[],
+            roots: &[],
+            agent_version: None,
+            flow_interface: ifname,
+        };
+
+        let unset = resolve_unit_sources(&unit, None, context(None));
+        assert!(unset.sources.is_empty(), "没配就不派下去");
+        assert_eq!(unset.unresolved, vec!["InterfaceFlow:platform".to_string()]);
+
+        let bound = resolve_unit_sources(&unit, None, context(Some("wt1")));
+        assert_eq!(bound.sources.len(), 1);
+        assert_eq!(bound.sources[0].kind, "InterfaceFlow");
+        assert_eq!(bound.sources[0].target, "iface:wt1");
+    }
+
     #[test]
     fn an_override_expands_from_dir_per_instance() {
         let content = override_content();
@@ -2291,6 +2353,8 @@ status = "active"
             log_sources: &overrides,
             roots: &roots,
             agent_version: None,
+
+            flow_interface: None,
         };
 
         let (spec, _) = super::derive_spec(
@@ -2328,6 +2392,8 @@ status = "active"
             log_sources: &[],
             roots: &roots,
             agent_version: None,
+
+            flow_interface: None,
         };
         let err = super::derive_spec(
             &content,
@@ -2355,6 +2421,8 @@ status = "active"
             log_sources: &overrides,
             roots: &roots,
             agent_version: None,
+
+            flow_interface: None,
         };
         let err = super::derive_spec(
             &content,
@@ -2389,6 +2457,8 @@ status = "active"
             log_sources: &overrides,
             roots: &roots,
             agent_version: version,
+
+            flow_interface: None,
         };
 
         let err = super::validate_spec(

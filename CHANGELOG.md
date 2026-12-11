@@ -3,6 +3,42 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.76.0-alpha] - 2026-12-11
+
+**采集面的「指定网卡」现在能**按主机**配了（不再由目录写死一个名字）。**
+
+背景：全流量面（`InterfaceFlow`，知识库 0.18.0 起有 `linux-overlay-flow` 单元）要采一张**指定的**
+网卡，而网卡名是每台机器的局部事实（NetBird 的覆盖网接口可能是 `wt0` / `wt1` / `enp1s0`）。
+目录是全网一份，写死一个名字就等于把某台机器的局部事实当成全网事实。
+
+### 新增
+
+- **每主机网卡配置**：`GET/PUT/DELETE /api/v1/admin/agents/{agent_id}/flow-interface`，
+  请求体 `{"ifname":"wt0"}`（裸名字或 `iface:<name>` 均可，存库永远是裸名字）。
+  非法名字（`auto` / 空值 / 超 15 字节 / 带空白）→ **400 且不写库**；空串 = 删除。
+  **没有站点级默认**：要采哪张卡就按那台主机配。
+- 派活时落实：目录里的 `target = "platform"` 在**预检 / 授权 / 基线刷新**三条路上
+  统一被替换成 `iface:<本机配置的名字>`；**没配就不派这个单元**（页面是「待配置」，
+  不是失败，也不退回去用目录里的字面值）。
+- 写入/删除成功后给该 agent 排一条 `refresh(what=["facts"])`：工作参数是在事实上报后
+  重新物化的，不排这条就要等下一轮周期上报（那几分钟会被误判成“没改上”）。
+- 迁移 `0052_agent_flow_interface.sql`（一主机一行）+ 三个 store 方法。
+
+### 变更
+
+- `is_collectable_source`（目录装载 / 预检的「这条来源能不能派」）改用契约的
+  `is_dispatchable_source`：`InterfaceFlow:platform` 在网关**可派发**，但仍是
+  agentd **不可执行**的（agentd 收到未替换的 `platform` 会报 `unsupported`，
+  文案直接指向网关漏了替换那一步）。
+- 没配网卡的失败文案与日志源无关了：不再复用「找不到日志目录 —— 先配人工覆盖」，
+  改成「本机没有指定网卡（在 Agent 详情里指定）」。
+
+### 兼容性
+
+- 报文形状零变化：配置只在派活时物化成 `WorkSpecSource.target`，不往 v1 报文加字段。
+- 旧 agentd（< 0.61.1）仍会被单元级 `min_agentd_version` 在预检拦住（`agent_too_old`）。
+- 依赖：`wist-contracts` 0.17.5 → **0.17.6**。
+
 ## [0.75.2-alpha] - 2026-12-10
 
 **认一个新采集面：`InterfaceFlow`（网卡全流量）。**

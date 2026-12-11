@@ -4406,6 +4406,58 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn get_agent_flow_interface(
+        &self,
+        agent_id: &str,
+    ) -> StoreResult<Option<StoredAgentFlowInterface>> {
+        let row = sqlx::query(
+            "SELECT agent_id, ifname, updated_at, updated_by \
+             FROM agent_flow_interface WHERE agent_id = ?1",
+        )
+        .bind(agent_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select agent flow interface"))?;
+        match row {
+            Some(row) => Ok(Some(StoredAgentFlowInterface {
+                agent_id: column!(row, "agent_id"),
+                ifname: column!(row, "ifname"),
+                updated_at: column!(row, "updated_at"),
+                updated_by: column!(row, "updated_by"),
+            })),
+            None => Ok(None),
+        }
+    }
+
+    async fn upsert_agent_flow_interface(
+        &self,
+        record: &StoredAgentFlowInterface,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO agent_flow_interface (agent_id, ifname, updated_at, updated_by) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (agent_id) DO UPDATE SET ifname = excluded.ifname, \
+             updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+        )
+        .bind(&record.agent_id)
+        .bind(&record.ifname)
+        .bind(&record.updated_at)
+        .bind(&record.updated_by)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert agent flow interface"))?;
+        Ok(())
+    }
+
+    async fn delete_agent_flow_interface(&self, agent_id: &str) -> StoreResult<bool> {
+        let result = sqlx::query("DELETE FROM agent_flow_interface WHERE agent_id = ?1")
+            .bind(agent_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| sql_error(err, "delete agent flow interface"))?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn save_rollout_plan(&self, plan: &StoredRolloutPlan) -> StoreResult<()> {
         let phases_json = serialize_json_array(&plan.phases, "encode rollout plan phases")?;
         sqlx::query(

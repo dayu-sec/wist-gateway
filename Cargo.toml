@@ -2,7 +2,7 @@
 
 [package]
 name = "wist-gateway"
-version = "0.75.2" #@gxl:set(version)
+version = "0.76.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -125,6 +125,9 @@ tower = { version = "0.5", features = ["util"] }
 # patch 已切回 registry（保留注释，否则 CI 报 `patch location ... does not contain packages`）。
 # 2026-12-09：FLOW 投递账要读 `agent_flow_*` 的新名字，metrics 下限抬到 **0.24.1**；
 # 0.24.1 发布前本机联调解开下一行（并 `cargo update -p wist-metrics`），发布后注回。
+# 2026-12-11（issue #61 第二轮）：`InterfaceFlow:platform`（网卡按主机指定）—— contracts
+# **0.17.6 已发布**，patch 已切回 registry（保留注释，否则 CI 报
+# `patch location ... does not contain packages`）。
 # wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }
 # wist-metrics = { path = "../wist-metrics" }

@@ -24,7 +24,7 @@ use serde::Deserialize;
 use wist_contracts::fact_summary::EPHEMERAL_PORT_START;
 use wist_contracts::work::{
     CONTAINER_LOG_ROOT, ContainerFilters, EXECUTABLE_SOURCE_KINDS, is_container_log_target,
-    is_executable_source, is_explicit_path,
+    is_dispatchable_source, is_explicit_path,
 };
 use wist_error::{ConfigError, ConfigReason, ConfigResult};
 
@@ -126,7 +126,9 @@ pub fn is_known_source_kind(kind: &str) -> bool {
 /// 为什么不直接改契约的 `is_executable_source`：agentd 用它判断「这条来源能不能变成
 /// 一个日志输入」，把指标 kind 塞进去会让它把 Kafka/DB 当成文件去 tail。
 pub fn is_collectable_source(capability: &str, kind: &str, target: &str) -> bool {
-    if is_executable_source(kind, target) {
+    // 「可派发」而不是「agentd 可执行」：`InterfaceFlow:platform` 由网关在派活前落实成
+    // 具体网卡（`is_dispatchable_source` 的文档里有这条差别的理由）。
+    if is_dispatchable_source(kind, target) {
         return true;
     }
     if capability != wist_contracts::work::capability::COLLECT_METRICS {
@@ -2287,6 +2289,7 @@ status = "active"
             log_sources: &[],
             roots,
             agent_version,
+            flow_interface: None,
         }
     }
 
@@ -3260,6 +3263,9 @@ target = "/var/log/x.log"
                 ("linux-misc-system", "collect_not_ready"),
                 ("linux-network-service", "collect_not_ready"),
                 ("linux-suricata-eve", "fact_not_collected"),
+                // 覆盖网全流量面（知识库 0.18.0 起）：单元带 `min_agentd_version = "0.61.1"`，
+                // 本夹具没上报 agentd 版本 → 在派下之前就被裁掉（与容器指标同一种姿态）。
+                ("linux-overlay-flow", "agent_too_old"),
                 // `linux-flow`（`linux-host-flow`）自知识库 0.15.0 起是 active：不再出现在排除名单里，
                 // 它已经作为 `NetworkFlow` 面展开（见上面 `works` 的期望）。
             ],
@@ -4641,7 +4647,13 @@ target = "/var/log/x.log"
             "InterfaceFlow",
             "iface:wt0"
         ));
-        // 两种非法 target 都要拒：`auto` 属于公网面，`iface:` 后面没名字。
+        // 目录里的“网卡由**平台按主机**指定”也可派发：网关在派活前落实成具体名字。
+        assert!(is_collectable_source(
+            COLLECT_LOGS,
+            "InterfaceFlow",
+            "platform"
+        ));
+        // 三种非法 target 都要拒：`auto` 属于公网面；`iface:` 后面没名字；裸名字缺前缀。
         for target in ["auto", "iface:", "eth0"] {
             assert!(
                 !is_collectable_source(COLLECT_LOGS, "InterfaceFlow", target),

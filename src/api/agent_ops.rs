@@ -1737,10 +1737,20 @@ async fn refresh_baseline_specs(state: &ApiState, agent_id: &str, platform: &str
             return;
         }
     };
+    // 平台为这台主机指定的网卡；这是 best-effort 的基线刷新，读不到就当没配。
+    let flow_interface =
+        match crate::app::flow_interface::effective_ifname(state.store.as_ref(), agent_id).await {
+            Ok(ifname) => ifname,
+            Err(err) => {
+                log::warn!("warn baseline spec refresh skipped agent_id={agent_id}: {err}");
+                return;
+            }
+        };
     let source_context = crate::app::log_source::SourceContext {
         log_sources: &log_sources,
         roots: &state.config.allowed_source_roots,
         agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
+        flow_interface: flow_interface.as_deref(),
     };
     let (specs, skipped) = match crate::app::work::derive_family_specs(
         content,
