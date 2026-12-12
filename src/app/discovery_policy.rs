@@ -351,7 +351,7 @@ mod tests {
     fn rejects_an_unknown_platform() {
         // 平台拼错会让这条方向永远不被授权下去，而且不报错。
         let text = table_with_one(&PolicyText {
-            platforms: r#"["windows"]"#,
+            platforms: r#"["solaris"]"#,
             ..PolicyText::default()
         });
         let err = parse_policy_table(&text).expect_err("unknown platform must be rejected");

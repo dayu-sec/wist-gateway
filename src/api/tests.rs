@@ -373,6 +373,7 @@ async fn linux_install_code_without_package_explains_instead_of_running() {
     }
 }
 
+#[cfg(unix)]
 /// e2e 用的假 `curl`：按 URL 把本地预置文件搬到 `-o` 指定的位置。
 /// 只实现本测试用到的那几个 flag（`-fsSLk` / `--cacert` / `-H` / `-o`）。
 const E2E_FAKE_CURL: &str = r#"#!/bin/sh
@@ -393,6 +394,7 @@ case "$url" in
 esac
 "#;
 
+#[cfg(unix)]
 fn e2e_run_ok(program: &str, args: &[&str]) -> String {
     let out = std::process::Command::new(program)
         .args(args)
@@ -420,6 +422,7 @@ fn e2e_run_ok(program: &str, args: &[&str]) -> String {
 ///    这里等价地用容器环境变量给。
 ///
 /// 默认跳过：常规 `cargo test` 不该依赖 docker 与镜像拉取。设 `WIST_GATEWAY_DOCKER_E2E=1` 开启。
+#[cfg(unix)]
 #[tokio::test]
 async fn linux_install_command_runs_on_ubuntu_2004() {
     use std::os::unix::fs::PermissionsExt;
@@ -1710,6 +1713,7 @@ async fn agent_status_route_requires_a_client_certificate() {
             uplink_state: None,
             certificate_status: None,
             command_acks: Vec::new(),
+            exec_capabilities: None,
         },
     )
     .await;
@@ -1737,6 +1741,7 @@ async fn agent_status_route_requires_a_client_certificate() {
             uplink_state: None,
             certificate_status: None,
             command_acks: Vec::new(),
+            exec_capabilities: None,
         },
     )
     .await;
@@ -1770,6 +1775,7 @@ async fn agent_status_route_persists_reported_metrics() {
             uplink_state: None,
             certificate_status: None,
             command_acks: Vec::new(),
+            exec_capabilities: None,
         },
     )
     .await;
@@ -1816,6 +1822,7 @@ async fn post_agent_status_cpu(
             uplink_state: None,
             certificate_status: None,
             command_acks: Vec::new(),
+            exec_capabilities: None,
         },
     )
     .await
@@ -3496,7 +3503,7 @@ fn config_with_purpose_rules(env: &TestEnv, rules: &str) -> AdminConfig {
 
 /// 精简策略表：七个方向各一条（校验要求不许缺/重）。版本号特意取 7，便于断言下发的是这一版。
 const TEST_DISCOVERY_POLICIES: &str = r#"
-policy_version = 7
+policy_version = 8
 published_at = "2026-09-22T00:00:00Z"
 policies = [
   { aspect = "host", default_interval_seconds = 900, min_interval_seconds = 300, max_interval_seconds = 3600, baseline = true, enabled_by_default = true, platforms = ["macos", "linux"] },
@@ -3608,6 +3615,7 @@ async fn post_agent_status(
             certificate_status: None,
             command_acks: Vec::new(),
             machine_profile: None,
+            exec_capabilities: None,
         })
         .expect("serialize status"),
         None => serde_json::json!({
@@ -3712,13 +3720,14 @@ async fn admin_discovery_view_reports_configured() {
     let view: serde_json::Value = decode_json_response(response).await;
 
     assert_eq!(view["configured"], serde_json::Value::Bool(true));
-    assert_eq!(view["policy"]["policy_version"], 7);
+    assert_eq!(view["policy"]["policy_version"], 8);
     assert_eq!(
         view["policy"]["policies"]
             .as_array()
             .expect("policies")
             .len(),
-        7
+        // 8 = host/network/process/service/endpoint/container/k8s/package
+        wist_contracts::discovery_policy::DISCOVERY_ASPECTS.len()
     );
 }
 
@@ -4457,6 +4466,7 @@ async fn agent_status_route_persists_work_state_changes() {
             uplink_state: None,
             certificate_status: None,
             command_acks: Vec::new(),
+            exec_capabilities: None,
         },
     )
     .await;
@@ -4503,6 +4513,7 @@ async fn the_work_view_exposes_the_agents_local_work_report() {
                 path: "/var/log/system.log".to_string(),
                 startup_position: "tail".to_string(),
             }],
+            collection: None,
         }],
         one_shot: Vec::new(),
         local_inputs: vec![wist_contracts::local_work::AgentLocalTask {
@@ -4534,6 +4545,7 @@ async fn the_work_view_exposes_the_agents_local_work_report() {
             uplink_state: None,
             certificate_status: None,
             command_acks: Vec::new(),
+            exec_capabilities: None,
         },
     )
     .await;
@@ -4592,6 +4604,7 @@ async fn the_runtime_status_view_exposes_the_agents_uplink_state() {
             }),
             certificate_status: None,
             command_acks: Vec::new(),
+            exec_capabilities: None,
         },
     )
     .await;
@@ -4627,6 +4640,7 @@ async fn the_runtime_status_view_exposes_the_agents_uplink_state() {
             uplink_state: None,
             certificate_status: None,
             command_acks: Vec::new(),
+            exec_capabilities: None,
         },
     )
     .await;
@@ -4662,6 +4676,7 @@ async fn a_status_report_with_a_machine_profile_backfills_the_registry() {
         uplink_state: None,
         certificate_status: None,
         command_acks: Vec::new(),
+        exec_capabilities: None,
     };
     let profile = wist_contracts::enrollment::HostProfile {
         node_id: "node-1".to_string(),
@@ -4737,6 +4752,7 @@ async fn enroll_agent_with_machine_profile(env: &TestEnv, ip_addresses: Vec<Stri
         uplink_state: None,
         certificate_status: None,
         command_acks: Vec::new(),
+        exec_capabilities: None,
     };
     let status = post_agent_json_to_router(
         &env.config,
@@ -9314,6 +9330,7 @@ async fn report_investigation_capabilities(
                 },
             ),
             command_acks: Vec::new(),
+            exec_capabilities: None,
         },
     )
     .await;

@@ -83,6 +83,17 @@ pub const SOURCE_KINDS: &[&str] = &[
     "Exporter",
     "UnifiedLogPredicate",
     "MetricInterval",
+    // 外部系统的指标类来源（知识库 main 已经在用）：网关只做**内容校验**，
+    // 具体怎么采由 agentd 的探针决定。少一个名字，整份知识包就会以
+    // "unknown source kind" 加载失败——所以下面有一条与契约比对的守卫测试。
+    "KafkaCluster",
+    "MysqlInstance",
+    "PostgresInstance",
+    "DorisCluster",
+    "KeyProcessMetrics",
+    "ContainerMetrics",
+    "HostFlow",
+    "InterfaceFlow",
 ];
 /// 来源的读法闭集：**直接复用契约词表**（与 agentd `MultilineMode` 同源）。
 ///
@@ -2621,6 +2632,30 @@ target = "/var/log/x.log"
                 !expansion.works.is_empty(),
                 "机器类别 {class} 的模板 {} 展开后 0 个可派面（单元没有 status = active？）",
                 template.template_id
+            );
+        }
+    }
+
+    /// 来源 kind 闭集必须与契约的 `CollectionSourceKind::ALL` 完全一致。
+    ///
+    /// 这条守的是**漂移**：以前这里是手抄数组，契约加了指标类 kind 之后网关不认，
+    /// 知识库 main 的内容当场加载失败（"unknown source kind \"KafkaCluster\""），
+    /// 而失败的只是"加载内容"，看起来像知识库坏了。
+    #[test]
+    fn source_kinds_match_the_contract_vocabulary() {
+        use wist_contracts::work::CollectionSourceKind;
+
+        let contract: Vec<&str> = CollectionSourceKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        for kind in &contract {
+            assert!(
+                SOURCE_KINDS.contains(kind),
+                "契约里的 kind {kind} 没被网关接受：知识包会在加载时失败"
+            );
+        }
+        for kind in SOURCE_KINDS {
+            assert!(
+                contract.contains(kind),
+                "网关接受了契约里没有的 kind {kind}"
             );
         }
     }
