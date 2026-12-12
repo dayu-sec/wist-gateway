@@ -243,6 +243,9 @@ fn materialize_spec(
                 filters: source.filters.clone(),
                 // W4 的噪音行子串：同属“这份采集面不该采什么”，跟单元一起走。
                 drop_if_contains: source.drop_if_contains.clone(),
+                // 后缀筛选（contracts 0.17 新增）：网关目前不在目录里声明后缀，
+                // 空表 = 不按后缀筛，与旧行为一致。
+                suffixes: Vec::new(),
             };
             // `drop_if_contains` 是**减法**（只减少上送量）：agent 不认识时**去掉这个字段**
             // 继续采，而不是把整条来源裁掉 —— 后者会让 `linux-auth-session` 这种
