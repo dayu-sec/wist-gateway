@@ -24,7 +24,7 @@ use serde::Deserialize;
 use wist_contracts::fact_summary::EPHEMERAL_PORT_START;
 use wist_contracts::work::{
     CONTAINER_LOG_ROOT, ContainerFilters, EXECUTABLE_SOURCE_KINDS, is_container_log_target,
-    is_executable_source, is_explicit_path,
+    is_dispatchable_source, is_explicit_path,
 };
 use wist_error::{ConfigError, ConfigReason, ConfigResult};
 
@@ -1032,18 +1032,18 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
             )));
         }
     }
-    // 「采集就绪」不能只靠人喊：`active` 必须有一条**agentd 今天真能采**的来源。
+    // 「采集就绪」不能只靠人喊：`active` 必须有一条**今天真能派下去采**的来源。
     //
     // 这里刻意**不看** `rule_ref`：采原文不需要解析规则，拿它当闸门是把「能解析」当成「能采」。
-    // 卡住的是「这条来源采集端到底能不能执行」（`is_executable_source`，与 agentd 同源：
-    // kind 要能执行，`FileGlob` 的 target 还要是**可采的绝对路径**（显式路径或单层 glob），
+    // 卡住的是「这条来源能不能被派下去采」（`is_collectable_source`：kind 要能执行，
+    // `FileGlob` 的 target 还要是**可采的绝对路径**（显式路径或单层 glob），
     // `Exporter` 的 ID 还要在 `EXPORTER_IDS` 里）。否则就会出现「网关说可采、agent 拿到后报
     // unsupported」这种自相矛盾的运行态。
     if unit.status == "active"
         && !unit
             .sources
             .iter()
-            .any(|source| is_executable_source(&source.kind, &source.target))
+            .any(|source| is_collectable_source(&unit.capability, &source.kind, &source.target))
     {
         return Err(invalid(format!(
             "unit {id}: status = active but no source agentd can collect \
@@ -1052,6 +1052,27 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
         )));
     }
     Ok(())
+}
+
+/// 「这个单元今天派得下去吗」—— `active` 闸门的判据。
+///
+/// 与 agentd 的 `is_executable_source` 只差一种：`InterfaceFlow:platform`。目录里写它是
+/// **声明**「网卡由平台按主机指定」，网关派活前会落实成 `iface:<name>`，所以对网关而言
+/// 它是可派的；agentd 真收到未替换的 `platform` 仍会如实报 `unsupported` —— 那是网关漏了
+/// 替换的 bug 信号，不是这条来源非法。用 `is_executable_source` 当装载闸门会把这个
+/// 合法声明整包拒掉（知识库里 `flow-interface` 单元就是这种写法）。
+///
+/// 指标类来源（Kafka / MySQL / PG / Doris / 关键进程 / 容器）只对 `collect_metrics` 有意义：
+/// 写进 `collect_logs` 的单元不该因为「kind 能执行」就被判成有来源可采。
+fn is_collectable_source(capability: &str, kind: &str, target: &str) -> bool {
+    if let Some(parsed) = wist_contracts::work::CollectionSourceKind::parse(kind) {
+        if parsed.metric_domain().is_some()
+            && capability != wist_contracts::work::capability::COLLECT_METRICS
+        {
+            return false;
+        }
+    }
+    is_dispatchable_source(kind, target)
 }
 
 /// 校验 `from_dir` 的文件名 pattern：**单层文件名**（不含 `/`）。
@@ -2645,7 +2666,10 @@ target = "/var/log/x.log"
     fn source_kinds_match_the_contract_vocabulary() {
         use wist_contracts::work::CollectionSourceKind;
 
-        let contract: Vec<&str> = CollectionSourceKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        let contract: Vec<&str> = CollectionSourceKind::ALL
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect();
         for kind in &contract {
             assert!(
                 SOURCE_KINDS.contains(kind),
@@ -3352,6 +3376,61 @@ target = "/var/log/x.log"
         // target 仍是 `15s`：不是已知导出器 ID（见 `EXPORTER_IDS`）。
         let err = parse_with(&catalog, PACKS, TEMPLATES)
             .expect_err("active without an executable source");
+        assert!(
+            err.to_string().contains("no source agentd can collect"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn accepts_an_active_unit_whose_network_is_picked_by_the_platform() {
+        // 目录里 `InterfaceFlow:platform` 是**声明**「网卡由平台按主机指定」，网关派活前
+        // 会替换成 `iface:<name>` —— 对网关是可派的。不能因为 agentd 读不懂 `platform`
+        // 就把整份知识包拒掉（知识库的 `linux-overlay-flow` 正是这种写法）。
+        let catalog = format!(
+            "{CATALOG}\n\
+             [[units]]\n\
+             unit_id = \"linux-overlay-flow\"\n\
+             family = \"DatabaseService\"\n\
+             capability = \"collect_logs\"\n\
+             platform = \"linux\"\n\
+             match = \"\"\n\
+             rule_ref = \"agent_uplink\"\n\
+             requires_privilege = \"root\"\n\
+             status = \"active\"\n\n\
+             [[units.sources]]\n\
+             kind = \"InterfaceFlow\"\n\
+             target = \"platform\"\n"
+        );
+        let set =
+            parse_with(&catalog, PACKS, TEMPLATES).expect("platform 由网关落实，不是非法来源");
+        let unit = set
+            .units()
+            .find(|unit| unit.unit_id == "linux-overlay-flow")
+            .expect("overlay flow unit");
+        assert!(unit.collect_ready());
+    }
+
+    #[test]
+    fn rejects_a_logs_unit_whose_only_source_is_a_metrics_kind() {
+        // 指标类来源只对 `collect_metrics` 有意义。写进 `collect_logs` 的单元不该因为
+        // 「kind 能执行」就被判成有来源可采（契约 0.17.11 起 `KafkaCluster` 本身是可执行的）。
+        let catalog = format!(
+            "{CATALOG}\n\
+             [[units]]\n\
+             unit_id = \"linux-kafka-as-logs\"\n\
+             family = \"DatabaseService\"\n\
+             capability = \"collect_logs\"\n\
+             platform = \"linux\"\n\
+             match = \"\"\n\
+             rule_ref = \"\"\n\
+             requires_privilege = \"root\"\n\
+             status = \"active\"\n\n\
+             [[units.sources]]\n\
+             kind = \"KafkaCluster\"\n\
+             target = \"auto\"\n"
+        );
+        let err = parse_with(&catalog, PACKS, TEMPLATES).expect_err("metrics kind in a logs unit");
         assert!(
             err.to_string().contains("no source agentd can collect"),
             "{err}"
