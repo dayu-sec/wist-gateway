@@ -367,6 +367,7 @@ async fn linux_install_code_without_package_explains_instead_of_running() {
     }
 }
 
+#[cfg(unix)]
 /// e2e 用的假 `curl`：按 URL 把本地预置文件搬到 `-o` 指定的位置。
 /// 只实现本测试用到的那几个 flag（`-fsSLk` / `--cacert` / `-H` / `-o`）。
 const E2E_FAKE_CURL: &str = r#"#!/bin/sh
@@ -387,6 +388,7 @@ case "$url" in
 esac
 "#;
 
+#[cfg(unix)]
 fn e2e_run_ok(program: &str, args: &[&str]) -> String {
     let out = std::process::Command::new(program)
         .args(args)
@@ -414,6 +416,7 @@ fn e2e_run_ok(program: &str, args: &[&str]) -> String {
 ///    这里等价地用容器环境变量给。
 ///
 /// 默认跳过：常规 `cargo test` 不该依赖 docker 与镜像拉取。设 `WIST_GATEWAY_DOCKER_E2E=1` 开启。
+#[cfg(unix)]
 #[tokio::test]
 async fn linux_install_command_runs_on_ubuntu_2004() {
     use std::os::unix::fs::PermissionsExt;
@@ -5126,7 +5129,7 @@ async fn agent_purpose_route_returns_404_for_an_unknown_agent() {
 
 /// 精简策略表：七个方向各一条（校验要求不许缺/重）。版本号特意取 7，便于断言下发的是这一版。
 const TEST_DISCOVERY_POLICIES: &str = r#"
-policy_version = 7
+policy_version = 8
 published_at = "2026-09-22T00:00:00Z"
 policies = [
   { aspect = "host", default_interval_seconds = 900, min_interval_seconds = 300, max_interval_seconds = 3600, baseline = true, enabled_by_default = true, platforms = ["macos", "linux"] },
@@ -5136,6 +5139,7 @@ policies = [
   { aspect = "container", default_interval_seconds = 300, min_interval_seconds = 60, max_interval_seconds = 1800, baseline = false, enabled_by_default = false, platforms = ["macos", "linux"] },
   { aspect = "k8s", default_interval_seconds = 300, min_interval_seconds = 60, max_interval_seconds = 1800, baseline = false, enabled_by_default = false, platforms = ["macos", "linux"] },
   { aspect = "package", default_interval_seconds = 1800, min_interval_seconds = 900, max_interval_seconds = 21600, baseline = false, enabled_by_default = true, platforms = ["linux"] },
+        { aspect = "service", default_interval_seconds = 900, min_interval_seconds = 300, max_interval_seconds = 3600, baseline = false, enabled_by_default = true, platforms = ["windows"] },
 ]
 "#;
 
@@ -5298,9 +5302,12 @@ async fn discovery_policies_poll_serves_the_configured_table() {
     assert_eq!(response.status(), StatusCode::OK);
     let returned: DiscoveryPoliciesReturned = decode_json_response(response).await;
 
-    assert_eq!(returned.policy_version, 7);
+    assert_eq!(returned.policy_version, 8);
     assert_eq!(returned.published_at, "2026-09-22T00:00:00Z");
-    assert_eq!(returned.policies.len(), 7);
+    assert_eq!(
+        returned.policies.len(),
+        wist_contracts::discovery_policy::DISCOVERY_ASPECTS.len()
+    );
     // 测试内容目录没有 `path_exists` 条件 → 白名单为空（不影响旧行为）。
     assert!(
         returned.probe_paths.is_empty(),
@@ -5342,13 +5349,14 @@ async fn admin_discovery_view_reports_configured() {
     let view: serde_json::Value = decode_json_response(response).await;
 
     assert_eq!(view["configured"], serde_json::Value::Bool(true));
-    assert_eq!(view["policy"]["policy_version"], 7);
+    assert_eq!(view["policy"]["policy_version"], 8);
     assert_eq!(
         view["policy"]["policies"]
             .as_array()
             .expect("policies")
             .len(),
-        7
+        // 8 = host/network/process/service/endpoint/container/k8s/package
+        wist_contracts::discovery_policy::DISCOVERY_ASPECTS.len()
     );
 }
 
@@ -6117,7 +6125,10 @@ async fn discovery_policies_poll_serves_the_checked_in_table() {
     let returned: DiscoveryPoliciesReturned = decode_json_response(response).await;
 
     assert!(returned.policy_version >= 1);
-    assert_eq!(returned.policies.len(), 7);
+    assert_eq!(
+        returned.policies.len(),
+        wist_contracts::discovery_policy::DISCOVERY_ASPECTS.len()
+    );
 }
 
 #[tokio::test]
@@ -17240,7 +17251,10 @@ async fn knowledge_endpoints_record_then_activate_without_a_restart() {
         knowledge["purpose_version"],
         crate::test_support::real_purpose_version()
     );
-    assert_eq!(knowledge["policy_version"], 1);
+    assert_eq!(
+        knowledge["policy_version"],
+        crate::test_support::real_policy_version()
+    );
     assert!(knowledge["hint"].is_null(), "有内容时不该再提示空载");
     assert_eq!(knowledge["activations"][0]["reason"], "activate");
     assert!(knowledge["activations"][0]["from_package"].is_null());

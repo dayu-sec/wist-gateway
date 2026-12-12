@@ -81,6 +81,23 @@ pub(crate) fn real_purpose_version() -> i64 {
         .purpose_version
 }
 
+/// 知识库**当前发现策略版本**（读真实 `aspect-policies.toml` 顶层 `policy_version`）。
+///
+/// 与 `catalog_version` / `purpose_version` 同一个原则：测试包里的 manifest 必须与
+/// **真实内容**一致，否则验的是“打包后被人改过”（`manifest_inconsistent`），而不是
+/// 网关能不能吃下这样一个包。
+pub(crate) fn real_policy_version() -> i64 {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        policy_version: i64,
+    }
+    let text = std::fs::read_to_string(knowledge_file("aspect-policies.toml"))
+        .expect("read aspect-policies.toml");
+    toml::from_str::<Head>(&text)
+        .expect("parse aspect-policies.toml head")
+        .policy_version
+}
+
 /// jumo 模型仓（`wist-design`）里的一份模型文件。
 pub(crate) fn model_file(relative: &str) -> PathBuf {
     require_file(locate_repo("wist-design", DESIGN_DIRS).join(relative))
@@ -135,7 +152,7 @@ pub(crate) fn knowledge_package_tarball_with_compat(
         "content_versions": {
             "catalog_version": real_catalog_version(),
             "template_version": [1],
-            "policy_version": 1,
+            "policy_version": real_policy_version(),
             "purpose_version": real_purpose_version(),
         },
         "files": digests,

@@ -1700,6 +1700,10 @@ approval_ttl_seconds = 86400
 
 - 依赖 `wist-api 0.10`（新增 `metrics_labels` seam 与 `refresh` 命令 kind）。
 
+## [0.36.0] - 2026-11-03
+
+正式发布（main 线）：内容与 [`0.36.0-alpha`] 相同，无代码变更。
+
 ## [0.36.0-alpha] - 2026-11-03
 
 ### 变更（不兼容）

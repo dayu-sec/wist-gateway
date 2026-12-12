@@ -1077,7 +1077,10 @@ mod tests {
             row.purpose_version,
             Some(crate::test_support::real_purpose_version())
         );
-        assert_eq!(row.policy_version, Some(1));
+        assert_eq!(
+            row.policy_version,
+            Some(crate::test_support::real_policy_version())
+        );
         assert_eq!(row.template_version, Some(1));
         assert_eq!(row.version, PACKAGE_NAME_SUFFIX);
         assert!(row.package_sha256.starts_with("sha256:"));

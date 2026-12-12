@@ -114,35 +114,28 @@ pub fn is_known_source_kind(kind: &str) -> bool {
 
 /// 这条来源在**这个采集能力**下，agentd 今天真能采吗？
 ///
-/// 日志与指标的可执行词表不同：
-/// - `collect_logs`：契约的 [`is_executable_source`]（FileGlob / MetricInterval / Exporter…）；
-/// - `collect_metrics`：在上面基础上再认**只属于指标域**的来源——
-///   四个自探域（Kafka / MySQL / PG / Doris，`target` 只认 `auto`）与**关键进程指标**
-///   （`target` 是签名列表 `unit:` / `exe:` / `port:` / `cmdline:`）。
+/// 日志与指标的可采集汇不同（**先判能力，再看目标**）：
+/// - 指标类来源（Kafka / MySQL / PG / Doris / 关键进程 / 容器，`metric_domain()` 非空）
+///   只对 `collect_metrics` 有意义；`target` 再交给 `accepts_target`（自探域只认空 /
+///   `auto`，关键进程指标要能解析成签名列表）。
+/// - 其余来源：“可派发”而不是“agentd 可执行”——`InterfaceFlow:platform` 由网关在派活前
+///   落实成具体网卡（`is_dispatchable_source` 的文档里有这条差别的理由）。
 ///
-/// 两类来源的目标约束**统一交给 `accepts_target`**，不要在这里另拼一份条件：
-/// `auto_target_only()` 只覆盖前者，再单写一个 `matches!` 很容易漏掉后加的 kind。
+/// **顺序不能反**：契约 0.17.11 起指标 kind 在 `is_dispatchable_source` 里也是可执行的
+/// （agentd 的指标探针本来就采它们），先判可派发会让写进 `collect_logs` 的指标来源
+/// 也变成“可采”。
 ///
-/// 为什么不直接改契约的 `is_executable_source`：agentd 用它判断「这条来源能不能变成
-/// 一个日志输入」，把指标 kind 塞进去会让它把 Kafka/DB 当成文件去 tail。
+/// 为什么不直接改契约的 `is_executable_source`：agentd 用它判断“这条来源能不能变成
+/// 一个日志输入”，把指标 kind 塞进去会让它把 Kafka/DB 当成文件去 tail。
 pub fn is_collectable_source(capability: &str, kind: &str, target: &str) -> bool {
-    // 「可派发」而不是「agentd 可执行」：`InterfaceFlow:platform` 由网关在派活前落实成
-    // 具体网卡（`is_dispatchable_source` 的文档里有这条差别的理由）。
-    if is_dispatchable_source(kind, target) {
-        return true;
-    }
-    if capability != wist_contracts::work::capability::COLLECT_METRICS {
-        return false;
-    }
-    let Some(kind) = wist_contracts::work::CollectionSourceKind::parse(kind) else {
+    let Some(parsed) = wist_contracts::work::CollectionSourceKind::parse(kind) else {
         return false;
     };
-    let metrics_only = kind.auto_target_only()
-        || matches!(
-            kind,
-            wist_contracts::work::CollectionSourceKind::KeyProcessMetrics
-        );
-    metrics_only && kind.accepts_target(target)
+    if parsed.metric_domain().is_some() {
+        return capability == wist_contracts::work::capability::COLLECT_METRICS
+            && parsed.accepts_target(target);
+    }
+    is_dispatchable_source(kind, target)
 }
 
 /// 可执行的来源 kind（用于报错文案）：与 [`is_known_source_kind`] 同一个词表。
@@ -1112,11 +1105,11 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
             )));
         }
     }
-    // 「采集就绪」不能只靠人喊：`active` 必须有一条**agentd 今天真能采**的来源。
+    // 「采集就绪」不能只靠人喊：`active` 必须有一条**今天真能派下去采**的来源。
     //
     // 这里刻意**不看** `rule_ref`：采原文不需要解析规则，拿它当闸门是把「能解析」当成「能采」。
-    // 卡住的是「这条来源采集端到底能不能执行」（`is_executable_source`，与 agentd 同源：
-    // kind 要能执行，`FileGlob` 的 target 还要是**可采的绝对路径**（显式路径或单层 glob），
+    // 卡住的是「这条来源能不能被派下去采」（`is_collectable_source`：kind 要能执行，
+    // `FileGlob` 的 target 还要是**可采的绝对路径**（显式路径或单层 glob），
     // `Exporter` 的 ID 还要在 `EXPORTER_IDS` 里）。否则就会出现「网关说可采、agent 拿到后报
     // unsupported」这种自相矛盾的运行态。
     if unit.status == "active"
@@ -3115,6 +3108,25 @@ target = "/var/log/x.log"
         }
     }
 
+    /// 来源 kind 闭集取自契约（`is_known_source_kind`），不需要手抄表。
+    ///
+    /// 这条守的是**漂移**：以前这里是手抄数组，契约加了指标类 kind 之后网关不认，
+    /// 知识库 main 的内容当场加载失败（"unknown source kind \"KafkaCluster\""），
+    /// 而失败的只是"加载内容"，看起来像知识库坏了。现在闭集直接取自契约，
+    /// 剩下要守的只有「契约里一个都不能漏」。
+    #[test]
+    fn source_kinds_come_from_the_contract_vocabulary() {
+        use wist_contracts::work::CollectionSourceKind;
+
+        for kind in CollectionSourceKind::ALL {
+            assert!(
+                is_known_source_kind(kind.as_str()),
+                "契约里的 kind {} 没被网关接受：知识包会在加载时失败",
+                kind.as_str()
+            );
+        }
+    }
+
     #[test]
     fn expands_the_collect_ready_families_and_records_the_rest() {
         let set = load_content(
@@ -4125,6 +4137,61 @@ target = "/var/log/x.log"
         // target 仍是 `15s`：不是已知导出器 ID（见 `EXPORTER_IDS`）。
         let err = parse_with(&catalog, PACKS, TEMPLATES)
             .expect_err("active without an executable source");
+        assert!(
+            err.to_string().contains("no source agentd can collect"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn accepts_an_active_unit_whose_network_is_picked_by_the_platform() {
+        // 目录里 `InterfaceFlow:platform` 是**声明**「网卡由平台按主机指定」，网关派活前
+        // 会替换成 `iface:<name>` —— 对网关是可派的。不能因为 agentd 读不懂 `platform`
+        // 就把整份知识包拒掉（知识库的 `linux-overlay-flow` 正是这种写法）。
+        let catalog = format!(
+            "{CATALOG}\n\
+             [[units]]\n\
+             unit_id = \"linux-overlay-flow\"\n\
+             family = \"DatabaseService\"\n\
+             capability = \"collect_logs\"\n\
+             platform = \"linux\"\n\
+             match = \"\"\n\
+             rule_ref = \"agent_uplink\"\n\
+             requires_privilege = \"root\"\n\
+             status = \"active\"\n\n\
+             [[units.sources]]\n\
+             kind = \"InterfaceFlow\"\n\
+             target = \"platform\"\n"
+        );
+        let set =
+            parse_with(&catalog, PACKS, TEMPLATES).expect("platform 由网关落实，不是非法来源");
+        let unit = set
+            .units()
+            .find(|unit| unit.unit_id == "linux-overlay-flow")
+            .expect("overlay flow unit");
+        assert!(unit.collect_ready());
+    }
+
+    #[test]
+    fn rejects_a_logs_unit_whose_only_source_is_a_metrics_kind() {
+        // 指标类来源只对 `collect_metrics` 有意义。写进 `collect_logs` 的单元不该因为
+        // 「kind 能执行」就被判成有来源可采（契约 0.17.11 起 `KafkaCluster` 本身是可执行的）。
+        let catalog = format!(
+            "{CATALOG}\n\
+             [[units]]\n\
+             unit_id = \"linux-kafka-as-logs\"\n\
+             family = \"DatabaseService\"\n\
+             capability = \"collect_logs\"\n\
+             platform = \"linux\"\n\
+             match = \"\"\n\
+             rule_ref = \"\"\n\
+             requires_privilege = \"root\"\n\
+             status = \"active\"\n\n\
+             [[units.sources]]\n\
+             kind = \"KafkaCluster\"\n\
+             target = \"auto\"\n"
+        );
+        let err = parse_with(&catalog, PACKS, TEMPLATES).expect_err("metrics kind in a logs unit");
         assert!(
             err.to_string().contains("no source agentd can collect"),
             "{err}"
