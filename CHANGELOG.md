@@ -3,6 +3,24 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.77.0-alpha] - 2026-12-13
+
+**Windows Server 主机终于有可派内容了。**
+
+之前 Windows 主机接进来后是「装上了、数据也上报了，但一个采集面都不开」：内容层的平台闭集
+只有 macos / linux，机器类别也没有 windows —— 管线静默空转，页面上只看到「没有可用模板」。
+
+- 内容层的平台闭集改为**直接取契约的发现平台词表**（内容与发现用同一份，不再手抄）；
+  family / unit / pack / template / 采集就绪度一起认识 windows。
+- 机器类别新增 `WindowsServer`；windows 平台的基线类别落到它，没判定也能开基础采集。
+- 用途规则表的平台闭集复用同一份：以前是手抄的 `["macos","linux"]`，知识库一补
+  windows 用途册就会被以「unknown platform」拒载**整份**知识包（所有平台一起失去内容）。
+- 「每个平台必须有基线包」放宽为「**有单元的**平台必须有基线包」：内容按平台分批落地，
+  要求闭集全量齐备会让「只发一个平台的内容」变成不可能；有单元却没基线仍然拦。
+
+配套：contracts 0.17.11（补上 agentd 本来就支持的 6 个自探指标 kind，并让目录里的
+`InterfaceFlow:platform` 不再被「active 但没有可采来源」误杀）。
+
 ## [0.76.1-alpha] - 2026-12-11
 
 **修复：改「指定网卡」不会重算已授权工作的 spec，全流量面永远派不下去。**
