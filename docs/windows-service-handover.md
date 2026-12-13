@@ -83,6 +83,20 @@ cargo check --lib && cargo test
 
 > 两条都做也可以：A 解决根因，B 让 CI 可复现。
 
+## 1.5 网关还认不出 Windows 制品（自升级的前置）
+
+agentd 侧的自升级已支持 Windows（`src/upgrade.rs` 的 zip 解包 / 改名换件 / `sc.exe start`），
+但网关这两处不认 Windows，**Windows agent 收不到升级工作**：
+
+1. `src/api/rollout_ops.rs` 的 `agent_target_triple()` 只映射 linux/macos，
+   `("windows", "x86_64")` 返回 `None`；
+2. 制品名按 `.tar.gz` 组织（`install_package::PLATFORM_*`），而 Windows 制品是 **zip**
+   （`wist-agentd-<tag>-x86_64-pc-windows-msvc.zip`）。
+
+改法：给 `agent_target_triple` 加 `("windows","x86_64") => PLATFORM_WINDOWS_X86`，
+并让制品名/后缀随平台走（zip vs tar.gz）；同时更新
+`agent_target_triple_maps_only_published_platforms` 里那条 `windows → None` 的断言。
+
 ## 2. 过网关测试（Linux）
 
 ```bash
