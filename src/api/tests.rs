@@ -5129,7 +5129,7 @@ async fn agent_purpose_route_returns_404_for_an_unknown_agent() {
 
 /// 精简策略表：七个方向各一条（校验要求不许缺/重）。版本号特意取 7，便于断言下发的是这一版。
 const TEST_DISCOVERY_POLICIES: &str = r#"
-policy_version = 8
+policy_version = 9
 published_at = "2026-09-22T00:00:00Z"
 policies = [
   { aspect = "host", default_interval_seconds = 900, min_interval_seconds = 300, max_interval_seconds = 3600, baseline = true, enabled_by_default = true, platforms = ["macos", "linux"] },
@@ -5140,6 +5140,9 @@ policies = [
   { aspect = "k8s", default_interval_seconds = 300, min_interval_seconds = 60, max_interval_seconds = 1800, baseline = false, enabled_by_default = false, platforms = ["macos", "linux"] },
   { aspect = "package", default_interval_seconds = 1800, min_interval_seconds = 900, max_interval_seconds = 21600, baseline = false, enabled_by_default = true, platforms = ["linux"] },
         { aspect = "service", default_interval_seconds = 900, min_interval_seconds = 300, max_interval_seconds = 3600, baseline = false, enabled_by_default = true, platforms = ["windows"] },
+        { aspect = "session", default_interval_seconds = 300, min_interval_seconds = 60, max_interval_seconds = 1800, baseline = false, enabled_by_default = true, platforms = ["windows", "macos"] },
+        { aspect = "autostart", default_interval_seconds = 900, min_interval_seconds = 300, max_interval_seconds = 3600, baseline = false, enabled_by_default = true, platforms = ["windows", "macos"] },
+        { aspect = "device", default_interval_seconds = 900, min_interval_seconds = 300, max_interval_seconds = 3600, baseline = false, enabled_by_default = true, platforms = ["windows", "macos"] },
 ]
 "#;
 
@@ -5349,7 +5352,7 @@ async fn admin_discovery_view_reports_configured() {
     let view: serde_json::Value = decode_json_response(response).await;
 
     assert_eq!(view["configured"], serde_json::Value::Bool(true));
-    assert_eq!(view["policy"]["policy_version"], 8);
+    assert_eq!(view["policy"]["policy_version"], 9);
     assert_eq!(
         view["policy"]["policies"]
             .as_array()
