@@ -121,7 +121,10 @@ contracts 0.17.11（若选 A） → 网关 feat/windows-service → 知识库 fe
 ## 5. 已知未做（不阻塞本轮，写进发布说明）
 
 1. **代码签名**：Windows 制品未签名，SmartScreen/杀软可能告警；
-2. **服务安装（SCM）**：`wist-agentd service install` 在 Windows 上仍明确拒绝，`service print` 会说明平台边界；
+2. ~~服务安装（SCM）~~：agentd `alpha` 已实现 `service install/uninstall/status/print`
+   与服务模式入口（`f5fe677`）。**需要一台管理员机器**按
+   `wist-agentd/docs/usage/windows-release-checklist.md` §3 跑一遍真实
+   install→start→stop→uninstall 与失败重启；
 3. **审计基线进发现快照**：体检逻辑已有（`audit_policy_off` 归因在用），`host.audit.*` 事实尚未接入发现面；
 4. **`DISCOVERY_PLATFORMS` 已含 `windows`**，但网关 `app/purpose.rs` 的 `RULE_PLATFORMS` 仍只有 macos/linux
    —— Windows 机器的**用途规则**会全部落空（不是本轮的阻塞项，但做 Windows 支持时一定会撞到）；
