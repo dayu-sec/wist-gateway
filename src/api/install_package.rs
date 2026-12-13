@@ -37,6 +37,8 @@ pub use wist_release::package::read_binary_package_identity as read_package_iden
 pub const PLATFORM_LINUX_X86: &str = "x86_64-unknown-linux-musl";
 pub const PLATFORM_LINUX_ARM: &str = "aarch64-unknown-linux-musl";
 pub const PLATFORM_MACOS_ARM: &str = "aarch64-apple-darwin";
+/// Windows Server 制品（msvc + 静态 CRT）。与 agentd 发布工作流里的 target 同名。
+pub const PLATFORM_WINDOWS_X86: &str = "x86_64-pc-windows-msvc";
 
 /// 网关实际分发的安装包来源。
 ///
