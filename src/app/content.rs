@@ -31,7 +31,11 @@ use wist_error::{ConfigError, ConfigReason, ConfigResult};
 use crate::infra::StoredAgentFactSummary;
 
 /// 平台闭集（与 agentd 上报的 `os` 同源）。
-pub const PLATFORMS: &[&str] = &["macos", "linux"];
+/// 平台闭集：**直接复用契约**（`DISCOVERY_PLATFORMS`）。
+///
+/// 内容层与发现层必须是同一个平台词表 —— 两份手抄的数组迟早会漂：
+/// 策略里认了 `"windows"`、单元/包/模板里不认，整份知识包会被拒载（不是少一个面）。
+pub const PLATFORMS: &[&str] = &wist_contracts::discovery_policy::DISCOVERY_PLATFORMS;
 /// 采集面闭集（与模型 `families.mju` 的 `variant CollectionFamily` **逐字一致**）。
 ///
 /// **运行期以知识库词表为准**（`catalog.toml` 的 `[[families]]`，见 [`FamilyMeta`]）；
@@ -192,6 +196,8 @@ pub const MACHINE_CLASSES: &[&str] = &[
     "LinuxHost",
     "LinuxCompute",
     "LinuxData",
+    // Windows Server v1：不按用途细分（v1 只做一份平台基线，见 `baseline_machine_class`）。
+    "WindowsServer",
 ];
 
 fn invalid(detail: impl Into<String>) -> ConfigError {
@@ -1166,7 +1172,11 @@ fn validate_packs(
     units: &BTreeMap<String, Unit>,
 ) -> ConfigResult<BTreeMap<String, Pack>> {
     let mut packs: BTreeMap<String, Pack> = BTreeMap::new();
-    // 每平台恰好一个 Baseline 包。
+    // 每个**有内容的**平台恰好一个 Baseline 包。
+    //
+    // 不要求“闭集里的每个平台都有基线”：内容是按平台分批落地的（Windows v1 刚进目录），
+    // 要求全量齐备会让“只发一个平台的内容”变成不可能，也会逼着测试夹具去造假内容。
+    // 但一个平台**有单元却没基线包**就是漏配（有面可采、却没有开箱内容）—— 那条照样拦。
     let mut baselines: BTreeMap<&str, &str> = BTreeMap::new();
     for row in &file.pack {
         let id = row.pack_id.as_str();
@@ -1230,10 +1240,13 @@ fn validate_packs(
             return Err(invalid(format!("duplicate pack_id {id:?}")));
         }
     }
-    for platform in PLATFORMS {
+    // 只看目录里**真有单元**的平台：没有内容的平台不该被这条闸门拦（见函数头注释）。
+    let platforms_with_units: BTreeSet<&str> =
+        units.values().map(|unit| unit.platform.as_str()).collect();
+    for platform in platforms_with_units {
         if !baselines.contains_key(platform) {
             return Err(invalid(format!(
-                "platform {platform} has no Baseline pack (每个平台恰好一个基线包)"
+                "platform {platform} has units but no Baseline pack (每平台恰好一个基线包)"
             )));
         }
     }
@@ -1342,6 +1355,7 @@ pub fn platform_for_machine_class(machine_class: &str) -> Option<&'static str> {
     match machine_class {
         "MacDaily" | "MacDev" => Some("macos"),
         "LinuxHost" | "LinuxCompute" | "LinuxData" => Some("linux"),
+        "WindowsServer" => Some("windows"),
         _ => None,
     }
 }
@@ -1360,6 +1374,7 @@ pub fn baseline_machine_class(platform: &str) -> Option<&'static str> {
     match platform {
         "linux" => Some("LinuxHost"),
         "macos" => Some("MacDaily"),
+        "windows" => Some("WindowsServer"),
         _ => None,
     }
 }
@@ -2100,6 +2115,22 @@ status = "active"
 kind = "MetricInterval"
 target = "15s"
 
+# 平台闭集取自契约（含 windows）：夹具也要给每个平台一份基线包，否则
+# `validate_packs` 会拒载（这条不变量本身就是“新平台必须有内容”的闸门）。
+[[units]]
+unit_id = "windows-metrics"
+family = "HostMetrics"
+capability = "collect_metrics"
+platform = "windows"
+match = ""
+rule_ref = "agent_uplink"
+requires_privilege = "root"
+status = "active"
+
+[[units.sources]]
+kind = "MetricInterval"
+target = "15s"
+
 [[units]]
 unit_id = "linux-db"
 family = "DatabaseService"
@@ -2140,6 +2171,15 @@ platform = "linux"
 kind = "Feature"
 families = ["DatabaseService"]
 unit_refs = ["linux-db"]
+catalog_version = 1
+status = "active"
+
+[[pack]]
+pack_id = "windows-base"
+platform = "windows"
+kind = "Baseline"
+families = ["HostMetrics"]
+unit_refs = ["windows-metrics"]
 catalog_version = 1
 status = "active"
 "#;
@@ -2228,6 +2268,20 @@ target = "15s"
 [[units.sources]]
 kind = "KeyProcessMetrics"
 target = "unit:kafka|port:9092"
+
+[[units]]
+unit_id = "windows-metrics"
+family = "HostMetrics"
+capability = "collect_metrics"
+platform = "windows"
+match = ""
+rule_ref = "agent_uplink"
+requires_privilege = "root"
+status = "active"
+
+[[units.sources]]
+kind = "MetricInterval"
+target = "15s"
 "#;
 
     const PROCESS_PACKS: &str = r#"
@@ -2255,6 +2309,15 @@ platform = "linux"
 kind = "Feature"
 families = ["ProcessMetrics"]
 unit_refs = ["linux-keyproc-kafka"]
+catalog_version = 1
+status = "active"
+
+[[pack]]
+pack_id = "windows-process-base"
+platform = "windows"
+kind = "Baseline"
+families = ["HostMetrics"]
+unit_refs = ["windows-metrics"]
 catalog_version = 1
 status = "active"
 "#;
@@ -2637,7 +2700,7 @@ target = "/var/log/x.log"
     #[test]
     fn a_family_platform_must_be_known() {
         let err =
-            build_vocabulary(&[family_row("Alpha", &["windows"])]).expect_err("unknown platform");
+            build_vocabulary(&[family_row("Alpha", &["solaris"])]).expect_err("unknown platform");
         assert!(err.to_string().contains("unknown platform"), "{err}");
     }
 
@@ -2648,7 +2711,8 @@ target = "/var/log/x.log"
         assert!(content.family_applies_to("Alpha", "linux"));
         assert!(content.family_applies_to("Alpha", "macos"));
         assert!(!content.family_applies_to("Beta", "linux"));
-        assert!(!content.family_applies_to("Alpha", "windows"));
+        // `windows` 现在在平台闭集里，所以这里要用一个**真不存在的**平台。
+        assert!(!content.family_applies_to("Alpha", "solaris"));
         assert!(!content.has_family("Beta"));
     }
 
@@ -2826,8 +2890,8 @@ target = "/var/log/x.log"
             set.catalog_version,
             crate::test_support::real_catalog_version()
         );
-        // 2 个模板：macOS **一份** + Linux **一份**（都按平台统一，面由事实门裁剪）。
-        assert_eq!(set.templates().count(), 2);
+        // 3 个模板：macOS **一份** + Linux **一份** + Windows **一份**（都按平台统一，面由事实门裁剪）。
+        assert_eq!(set.templates().count(), 3);
         assert_eq!(set.template("macos").expect("macos").family_scope.len(), 15);
         // 采集就绪与解析就绪是**两个轴**，分开看：
         //   采集就绪（显式单路径 / 指标周期）：SoftwareChange / NetworkFirewall /
@@ -2995,8 +3059,8 @@ target = "/var/log/x.log"
             Some("macos")
         );
         // 未知平台：没有基线就不编一个出来（调用方会如实报“没有模板”）。
-        assert!(set.template_for("windows", None).is_none());
-        assert!(baseline_machine_class("windows").is_none());
+        assert!(set.template_for("solaris", None).is_none());
+        assert!(baseline_machine_class("solaris").is_none());
     }
 
     /// 基线面 = **`kind = Baseline` 的包**覆盖的面。方案 A 靠它决定“开箱就采什么”。
@@ -3097,7 +3161,8 @@ target = "/var/log/x.log"
                 Some("MacDaily"),
                 "平台对不上 → 回退",
             ),
-            ("windows", None, None, "未知平台不编类别"),
+            ("windows", None, Some("WindowsServer"), "没判定 → 基线"),
+            ("solaris", None, None, "未知平台不编类别"),
         ];
         for (platform, classified, expected, why) in cases {
             assert_eq!(

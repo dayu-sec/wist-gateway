@@ -7,6 +7,7 @@ use axum::{
 use serde::Serialize;
 use wist_contracts::work::ContainerFilters;
 
+use crate::app::content::PLATFORMS;
 use crate::app::content::is_collectable_source;
 
 use super::{ApiState, admin_auth::require_admin_bearer, rate_limit};
@@ -211,8 +212,9 @@ pub async fn view_content(
         })
         .collect();
 
-    let readiness = ["macos", "linux"]
-        .into_iter()
+    let readiness = PLATFORMS
+        .iter()
+        .copied()
         .map(|platform| ReadinessView {
             platform: platform.to_string(),
             families: content

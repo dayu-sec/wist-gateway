@@ -18,6 +18,8 @@
 
 use std::path::Path;
 
+use crate::app::content::PLATFORMS;
+
 use serde::Deserialize;
 use wist_contracts::work::EXPORTER_IDS;
 
@@ -129,9 +131,9 @@ pub fn validate(table: &ExporterPolicyTable) -> Result<(), String> {
 
     let mut seen_platforms: Vec<&str> = Vec::new();
     for row in &table.platform {
-        if !matches!(row.platform.as_str(), "linux" | "macos") {
+        if !PLATFORMS.contains(&row.platform.as_str()) {
             return Err(format!(
-                "platform 只能是 linux / macos（当前 {:?}）",
+                "platform 只能是 {PLATFORMS:?}（当前 {:?}）",
                 row.platform
             ));
         }

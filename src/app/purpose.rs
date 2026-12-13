@@ -20,16 +20,13 @@ use crate::infra::{StoredAgentFactSummary, StoredPurposeSignal, StoredPurposeSug
 
 /// 规则表里 `kind` 的闭合取值（与模型 `PurposeRule.kind` 一致）。
 const RULE_KINDS: &[&str] = &["process", "process_path", "listen_port", "package", "unit"];
-/// 规则册的平台取值（与 agentd 上报的 `os` 同源）。
-const RULE_PLATFORMS: &[&str] = &["macos", "linux"];
-/// `MachineClass` 的闭合取值（与模型 `variant MachineClass` 一致）。
-const MACHINE_CLASSES: &[&str] = &[
-    "MacDaily",
-    "MacDev",
-    "LinuxHost",
-    "LinuxCompute",
-    "LinuxData",
-];
+/// 规则册的平台取值：**直接复用内容层的平台闭集**（它又取自契约 `DISCOVERY_PLATFORMS`）。
+///
+/// 以前这里手抄了一份 `["macos", "linux"]`：一旦知识库补一册 `platform = "windows"`，
+/// 网关会当场拒载，而且**用途表错误会升级成整包装载失败**（所有平台一起失去内容）。
+const RULE_PLATFORMS: &[&str] = crate::app::content::PLATFORMS;
+/// `MachineClass` 的闭合取值：同样复用内容层那份，不另抄一份。
+const MACHINE_CLASSES: &[&str] = crate::app::content::MACHINE_CLASSES;
 
 /// 规则表：按平台分册的集合。
 ///
