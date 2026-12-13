@@ -186,6 +186,8 @@ fn agent_target_triple(os: &str, arch: &str) -> Option<&'static str> {
         ("linux", "x86_64") => Some(install_package::PLATFORM_LINUX_X86),
         ("linux", "aarch64") => Some(install_package::PLATFORM_LINUX_ARM),
         ("macos", "aarch64") | ("macos", "arm64") => Some(install_package::PLATFORM_MACOS_ARM),
+        // Windows Server v1 只发 x86_64；arm64 没有制品，宁可拒也不猜
+        ("windows", "x86_64") => Some(install_package::PLATFORM_WINDOWS_X86),
         _ => None,
     }
 }
@@ -1306,7 +1308,17 @@ mod tests {
         // 没有 agentd 发布制品的平台一律 None —— 宁可拒，也不猜到别的平台。
         assert_eq!(agent_target_triple("macos", "x86_64"), None);
         assert_eq!(agent_target_triple("linux", "arm64"), None);
-        assert_eq!(agent_target_triple("windows", "x86_64"), None);
+        // Windows Server v1 只发 x86_64：认出来，且两侧空白照常认
+        assert_eq!(
+            agent_target_triple("windows", "x86_64"),
+            Some(install_package::PLATFORM_WINDOWS_X86)
+        );
+        assert_eq!(
+            agent_target_triple(" windows ", " x86_64 "),
+            Some(install_package::PLATFORM_WINDOWS_X86)
+        );
+        // 没有 agentd 发布制品的架构一律 None
+        assert_eq!(agent_target_triple("windows", "aarch64"), None);
         assert_eq!(agent_target_triple("Linux", "x86_64"), None);
         assert_eq!(agent_target_triple("", ""), None);
     }
