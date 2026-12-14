@@ -41,9 +41,9 @@ wist-config = { version = "0.1" }
 wist-shared = { version = "0.2" }
 #wist-shared = { version = "0.2", path = "../wist-shared" }
 # 规范指标名 / label 键 / 单位换算的唯一来源（与 agentd 写入侧、center 读侧共用）。
-wist-metrics = { version = "0.24.1" }
+wist-metrics = { version = "0.25" }
 # 审批前先过一遍契约形状校验：把一份形状坏的计划批了再签发，审批就白做了。
-wist-validate = { version = "0.15" }
+wist-validate = { version = "0.16" }
 # 本地联调：切 path（整条链一起切）
 #wist-metrics = { version = "0.20", path = "../wist-metrics" }
 # 管理面鉴权原语（Bearer token / sha256 / 常数时间比较 / 失败限流桶）。
