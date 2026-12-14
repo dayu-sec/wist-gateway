@@ -5305,7 +5305,7 @@ async fn discovery_policies_poll_serves_the_configured_table() {
     assert_eq!(response.status(), StatusCode::OK);
     let returned: DiscoveryPoliciesReturned = decode_json_response(response).await;
 
-    assert_eq!(returned.policy_version, 8);
+    assert_eq!(returned.policy_version, 9);
     assert_eq!(returned.published_at, "2026-09-22T00:00:00Z");
     assert_eq!(
         returned.policies.len(),
