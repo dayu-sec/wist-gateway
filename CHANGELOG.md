@@ -3,6 +3,19 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.78.0-alpha] - 2026-12-15
+
+**云资产采集：显示上次 / 下次自动采集时间。**
+
+- 新增 worker 面端点 `POST /api/v1/harvest/schedule:report`（mTLS）：采集器上报
+  `last_auto_run`（上次自动轮次的时间 / 结果 / 触发方式）与 `next_run_at`（含抖动）。
+  独立端点，不改 v1 既有 `deny_unknown_fields` 报文（旧采集器不受影响）。
+- 迁移 `0053_harvest_schedule.sql`：`harvest_worker` 新增 `last_auto_run_started_at` /
+  `last_auto_run_finished_at` / `last_auto_run_status` / `last_auto_run_detail` /
+  `next_auto_run_at` / `schedule_reported_at`；`GET /api/v1/admin/harvest/workers` 返回这些字段。
+  `last_auto_run=null` 的上报保留已记录的上次轮次（重启后只刷新下次时间）。
+- 依赖 `wist-api` 0.17 → **0.18**（新增调度状态上报报文类型）。
+
 ## [0.77.0-alpha] - 2026-12-13
 
 **Windows Server 主机终于有可派内容了。**

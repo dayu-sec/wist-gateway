@@ -3523,6 +3523,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wist-api"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "826d68d2871496274d081cdc7b59a6ec6e152e9196042be66e0d82caacf37eb7"
+dependencies = [
+ "serde",
+ "wist-contracts",
+]
+
+[[package]]
 name = "wist-artifact"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3588,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "wist-gateway"
-version = "0.77.0"
+version = "0.78.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3619,7 +3629,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tower",
- "wist-api",
+ "wist-api 0.18.0",
  "wist-auth",
  "wist-config",
  "wist-contracts",
@@ -3688,7 +3698,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a9b1339930f0fe89035c57000173ec839d369c85f41cb689d28edbc2f30a299"
 dependencies = [
  "time",
- "wist-api",
+ "wist-api 0.17.0",
  "wist-contracts",
 ]
 

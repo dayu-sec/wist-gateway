@@ -2,7 +2,7 @@
 
 [package]
 name = "wist-gateway"
-version = "0.77.0" #@gxl:set(version)
+version = "0.78.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -27,7 +27,7 @@ wist-contracts = { version = "0.18" }
 # 本地联调：指向 ../wist-contracts 时解开下一行（与上面二选一）
 #wist-contracts = { version = "0.12", path = "../wist-contracts" }
 # 控制面 wire 类型（enrollment / agent_status / gateway / work / agent_uplink 都在这一层）。
-wist-api = { version = "0.17" }
+wist-api = { version = "0.18" }
 # 本地联调：指向 ../wist-api 时解开下一行
 #wist-api = { version = "0.13", path = "../wist-api" }
 # 控制面 wire 类型（enrollment / agent_status / gateway / work / agent_uplink 都在这一层）。

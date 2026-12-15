@@ -289,6 +289,21 @@ pub struct HarvestWorker {
     pub last_seen_at: Option<String>,
     pub revoked_at: Option<String>,
     pub revoked_by: String,
+    // ── 客户端上报的常驻调度状态（`/api/v1/harvest/schedule:report`） ──
+    // 旧客户端 / 旧库没有这些字段时为 None；`last_auto_run_*` 是一次自动轮次
+    // （定时 / 重试，不含手动）的结果摘要，`next_auto_run_at` 含抖动。
+    #[serde(default)]
+    pub last_auto_run_started_at: Option<String>,
+    #[serde(default)]
+    pub last_auto_run_finished_at: Option<String>,
+    #[serde(default)]
+    pub last_auto_run_status: Option<String>,
+    #[serde(default)]
+    pub last_auto_run_detail: Option<String>,
+    #[serde(default)]
+    pub next_auto_run_at: Option<String>,
+    #[serde(default)]
+    pub schedule_reported_at: Option<String>,
 }
 
 /// 一张签出去的客户端证书（吊销与审计用）。
@@ -1727,6 +1742,18 @@ pub trait Store: Send + Sync + fmt::Debug {
 
     /// `pending → active`：只改状态与心跳，**不整行覆盖**（否则会把并发写入的吊销擦掉）。
     async fn promote_harvest_worker(&self, worker_id: &str, at: &str) -> StoreResult<()>;
+
+    /// 写入采集器上报的调度状态（上次自动轮次 / 下次定点 / 上报时间）。
+    ///
+    /// `last_auto_run` 为 `None` 时**保留**已记录的上次轮次（进程重启后的首份上报
+    /// 只刷新 `next_run_at`，不能把历史擦掉）。已吊销的 worker 不会被更新。
+    async fn record_harvest_schedule(
+        &self,
+        worker_id: &str,
+        last_auto_run: Option<&wist_api::harvest_work::HarvestAutoRun>,
+        next_run_at: Option<&str>,
+        reported_at: &str,
+    ) -> StoreResult<()>;
 
     /// 读一个 worker 的常驻工作；没有授权过返回 `None`。
     async fn harvest_standing(&self, worker_id: &str)

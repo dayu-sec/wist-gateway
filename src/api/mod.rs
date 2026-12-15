@@ -529,6 +529,10 @@ pub fn router_with_state(state: ApiState) -> Router {
             post(harvest_work::report_result),
         )
         .route(
+            "/api/v1/harvest/schedule:report",
+            post(harvest_work::report_schedule),
+        )
+        .route(
             "/api/v1/admin/harvest/enroll-ticket",
             post(harvest_work::create_ticket),
         )

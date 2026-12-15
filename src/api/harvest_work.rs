@@ -20,8 +20,9 @@ use serde_json::json;
 use wist_api::harvest_work::{
     AckHarvestWork, FAMILY_INVENTORY, HarvestCertificateRenewal, HarvestCertificateRenewed,
     HarvestEnrollmentEnvelope, HarvestEnrollmentOutcome, HarvestEnrollmentRequest, HarvestRegions,
-    HarvestResultAccepted, HarvestSpec, HarvestWorkAccepted, HarvestWorkGrant, OneShotHarvestSpec,
-    OneShotHarvestWork, PollHarvestWork, ReportHarvestResult, STATUS_ACTIVE, STATUS_PAUSED,
+    HarvestResultAccepted, HarvestScheduleAccepted, HarvestSpec, HarvestWorkAccepted,
+    HarvestWorkGrant, OneShotHarvestSpec, OneShotHarvestWork, PollHarvestWork,
+    REPORT_SCHEDULE_KIND, ReportHarvestResult, ReportHarvestSchedule, STATUS_ACTIVE, STATUS_PAUSED,
     STATUS_REVOKED, StandingHarvestWork,
 };
 
@@ -52,6 +53,10 @@ const ONE_SHOT_ACTIONS: &[&str] = &["inventory.run", "inventory.rescan"];
 
 /// 一次性工作允许上报的状态（终态由网关根据工作行判定，客户端不能自己宣布 `timed_out`）。
 const REPORTABLE_STATUSES: &[&str] = &["running", "succeeded", "failed"];
+
+/// 常驻调度回报里自动轮次允许的状态 / 触发方式。
+const AUTO_RUN_STATUSES: &[&str] = &["succeeded", "failed"];
+const AUTO_RUN_TRIGGERS: &[&str] = &["scheduled", "retry"];
 
 /// 一次性工作的默认时长：1 小时；上限 24 小时（全量采集可能很久，但不能无限挂）。
 const DEFAULT_ONE_SHOT_TIMEOUT_SECONDS: i64 = 3600;
@@ -384,6 +389,77 @@ pub async fn report_result(
     .into_response()
 }
 
+/// `POST /api/v1/harvest/schedule:report` —— 常驻调度状态（上次自动轮次 / 下次定点）。
+///
+/// 独立端点而不是往 `work:poll` / `work:ack` 里加字段：那两份 v1 报文是
+/// `deny_unknown_fields`，旧读取方遇到新字段会整份拒收。
+pub async fn report_schedule(
+    State(state): State<ApiState>,
+    identity: Option<Extension<VerifiedHarvestIdentity>>,
+    Json(input): Json<ReportHarvestSchedule>,
+) -> Response {
+    if input.api_version != API_VERSION_V1 || input.kind != REPORT_SCHEDULE_KIND {
+        return ApiError::bad_request("invalid_harvest_schedule", "invalid schedule report")
+            .into_response();
+    }
+    let Some(Extension(identity)) = identity else {
+        return ApiError::unauthorized(
+            "harvest_worker_unauthenticated",
+            "missing or invalid client certificate",
+        )
+        .into_response();
+    };
+    if let Err(response) = authorize_worker(&state, &identity, &input.worker_id).await {
+        return response;
+    }
+    if let Some(run) = &input.last_auto_run {
+        if !AUTO_RUN_STATUSES.contains(&run.status.as_str()) {
+            return ApiError::bad_request(
+                "invalid_harvest_schedule_status",
+                format!(
+                    "last_auto_run.status 只接受 {}，收到 {:?}",
+                    AUTO_RUN_STATUSES.join(" / "),
+                    run.status
+                ),
+            )
+            .into_response();
+        }
+        if !AUTO_RUN_TRIGGERS.contains(&run.trigger.as_str()) {
+            return ApiError::bad_request(
+                "invalid_harvest_schedule_trigger",
+                format!(
+                    "last_auto_run.trigger 只接受 {}，收到 {:?}",
+                    AUTO_RUN_TRIGGERS.join(" / "),
+                    run.trigger
+                ),
+            )
+            .into_response();
+        }
+    }
+    let reported_at = if input.reported_at.trim().is_empty() {
+        now_rfc3339()
+    } else {
+        input.reported_at.clone()
+    };
+    if let Err(err) = state
+        .store
+        .record_harvest_schedule(
+            &identity.worker_id,
+            input.last_auto_run.as_ref(),
+            input.next_run_at.as_deref(),
+            &reported_at,
+        )
+        .await
+    {
+        return store_failed(err, "record harvest schedule");
+    }
+    Json(HarvestScheduleAccepted {
+        status: "accepted".to_string(),
+        accepted_at: now_rfc3339(),
+    })
+    .into_response()
+}
+
 /// `POST /api/v1/harvest/enroll` —— 接入券换客户端证书（与 agentd 同一套纪律）。
 pub async fn enroll(
     State(state): State<ApiState>,
@@ -448,6 +524,12 @@ pub async fn enroll(
         last_seen_at: None,
         revoked_at: None,
         revoked_by: String::new(),
+        last_auto_run_started_at: None,
+        last_auto_run_finished_at: None,
+        last_auto_run_status: None,
+        last_auto_run_detail: None,
+        next_auto_run_at: None,
+        schedule_reported_at: None,
     };
     if let Err(err) = state.store.upsert_harvest_worker(&worker).await {
         return store_failed(err, "enroll harvest worker");

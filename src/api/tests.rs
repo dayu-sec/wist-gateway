@@ -22888,6 +22888,7 @@ async fn harvest_revoked_worker_is_cut_off() {
             last_seen_at: None,
             revoked_at: Some("2026-11-14T02:00:00Z".to_string()),
             revoked_by: "admin:test".to_string(),
+            ..Default::default()
         })
         .await
         .expect("seed revoked worker");
@@ -22919,6 +22920,7 @@ async fn harvest_certificate_from_another_site_is_rejected() {
             last_seen_at: None,
             revoked_at: None,
             revoked_by: String::new(),
+            ..Default::default()
         })
         .await
         .expect("seed worker");
@@ -22988,6 +22990,7 @@ async fn harvest_poll_returns_grant_for_enrolled_worker() {
             last_seen_at: None,
             revoked_at: None,
             revoked_by: String::new(),
+            ..Default::default()
         })
         .await
         .expect("seed worker");
@@ -23054,6 +23057,197 @@ async fn harvest_poll_returns_grant_for_enrolled_worker() {
     assert_eq!(payload["standing"]["plan_version"], 1);
     assert_eq!(payload["standing"]["spec"]["cadence"]["mode"], "on_demand");
     assert_eq!(payload["one_shot"].as_array().expect("array").len(), 0);
+}
+
+fn harvest_schedule_body(
+    worker_id: &str,
+    last_auto_run: Option<serde_json::Value>,
+    next_run_at: Option<&str>,
+    reported_at: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "api_version": "v1",
+        "kind": "report_harvest_schedule",
+        "worker_id": worker_id,
+        "instance_id": "hinst-1",
+        "last_auto_run": last_auto_run,
+        "next_run_at": next_run_at,
+        "reported_at": reported_at,
+    })
+}
+
+#[tokio::test]
+async fn harvest_schedule_report_updates_last_and_next_auto_run() {
+    let state = test_state().await;
+    let worker_id = "harvest:tencent-cloud-prod";
+    seed_harvest_worker(&state, worker_id, "tencent-cloud-prod").await;
+    let identity = || {
+        harvest_identity(
+            worker_id,
+            "tencent-cloud-prod",
+            &state.config.tenant_id,
+            &state.config.environment_id,
+        )
+    };
+
+    let run = serde_json::json!({
+        "started_at": "2026-12-15T16:30:05Z",
+        "finished_at": "2026-12-15T16:30:36Z",
+        "status": "succeeded",
+        "trigger": "scheduled",
+        "detail": ""
+    });
+    let first = harvest_worker_post(
+        &state,
+        "/api/v1/harvest/schedule:report",
+        Some(identity()),
+        &harvest_schedule_body(
+            worker_id,
+            Some(run),
+            Some("2026-12-16T16:31:58Z"),
+            "2026-12-15T16:30:36Z",
+        ),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let accepted: serde_json::Value = decode_json_response(first).await;
+    assert_eq!(accepted["status"], "accepted");
+
+    let worker = state
+        .store
+        .get_harvest_worker(worker_id)
+        .await
+        .expect("worker")
+        .expect("seeded worker");
+    assert_eq!(
+        worker.last_auto_run_started_at.as_deref(),
+        Some("2026-12-15T16:30:05Z")
+    );
+    assert_eq!(
+        worker.last_auto_run_finished_at.as_deref(),
+        Some("2026-12-15T16:30:36Z")
+    );
+    assert_eq!(worker.last_auto_run_status.as_deref(), Some("succeeded"));
+    assert_eq!(worker.last_auto_run_detail.as_deref(), Some(""));
+    assert_eq!(
+        worker.next_auto_run_at.as_deref(),
+        Some("2026-12-16T16:31:58Z")
+    );
+    assert_eq!(
+        worker.schedule_reported_at.as_deref(),
+        Some("2026-12-15T16:30:36Z")
+    );
+
+    // 进程重启后的首份上报只带 next_run_at（last_auto_run=null）：不能把历史擦掉。
+    let second = harvest_worker_post(
+        &state,
+        "/api/v1/harvest/schedule:report",
+        Some(identity()),
+        &harvest_schedule_body(
+            worker_id,
+            None,
+            Some("2026-12-17T16:32:10Z"),
+            "2026-12-15T17:00:00Z",
+        ),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let worker = state
+        .store
+        .get_harvest_worker(worker_id)
+        .await
+        .expect("worker")
+        .expect("seeded worker");
+    assert_eq!(
+        worker.last_auto_run_started_at.as_deref(),
+        Some("2026-12-15T16:30:05Z"),
+        "last_auto_run 为 null 时应保留历史"
+    );
+    assert_eq!(
+        worker.next_auto_run_at.as_deref(),
+        Some("2026-12-17T16:32:10Z")
+    );
+    assert_eq!(
+        worker.schedule_reported_at.as_deref(),
+        Some("2026-12-15T17:00:00Z")
+    );
+
+    // 页面读的 worker 列表带上这两个字段（新前端直接读；旧前端忽略多出来的键）。
+    let listed: serde_json::Value = decode_json_response(
+        get_to_router(
+            &state.config,
+            &state.store,
+            "/api/v1/admin/harvest/workers",
+            Some(TEST_ADMIN_API_TOKEN),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed["workers"][0]["last_auto_run_status"], "succeeded");
+    assert_eq!(
+        listed["workers"][0]["next_auto_run_at"],
+        "2026-12-17T16:32:10Z"
+    );
+}
+
+#[tokio::test]
+async fn harvest_schedule_report_rejects_bad_status_and_revoked_worker() {
+    let state = test_state().await;
+    let worker_id = "harvest:tencent-cloud-prod";
+    seed_harvest_worker(&state, worker_id, "tencent-cloud-prod").await;
+    let identity = || {
+        harvest_identity(
+            worker_id,
+            "tencent-cloud-prod",
+            &state.config.tenant_id,
+            &state.config.environment_id,
+        )
+    };
+    let bad = serde_json::json!({
+        "started_at": "2026-12-15T16:30:05Z",
+        "finished_at": "2026-12-15T16:30:36Z",
+        "status": "weird",
+        "trigger": "scheduled",
+        "detail": ""
+    });
+    let response = harvest_worker_post(
+        &state,
+        "/api/v1/harvest/schedule:report",
+        Some(identity()),
+        &harvest_schedule_body(worker_id, Some(bad), None, "t"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let bad_trigger = serde_json::json!({
+        "started_at": "2026-12-15T16:30:05Z",
+        "finished_at": "2026-12-15T16:30:36Z",
+        "status": "succeeded",
+        "trigger": "manual",
+        "detail": ""
+    });
+    let response = harvest_worker_post(
+        &state,
+        "/api/v1/harvest/schedule:report",
+        Some(identity()),
+        &harvest_schedule_body(worker_id, Some(bad_trigger), None, "t"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    state
+        .store
+        .revoke_harvest_worker(worker_id, "admin", "2026-11-14T01:00:00Z")
+        .await
+        .expect("revoke");
+    let response = harvest_worker_post(
+        &state,
+        "/api/v1/harvest/schedule:report",
+        Some(identity()),
+        &harvest_schedule_body(worker_id, None, Some("2026-12-16T16:30:00Z"), "t"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 // ── 采集器（harvest）接入 / 续期 / 授权顺序（docs/design/harvest-work-grant.md）──
@@ -23272,6 +23466,7 @@ async fn harvest_renewal_issues_a_new_certificate_for_the_same_worker() {
             last_seen_at: None,
             revoked_at: None,
             revoked_by: String::new(),
+            ..Default::default()
         })
         .await
         .expect("seed worker");
@@ -23322,6 +23517,7 @@ async fn harvest_renewal_is_refused_for_a_revoked_worker() {
             last_seen_at: None,
             revoked_at: None,
             revoked_by: String::new(),
+            ..Default::default()
         })
         .await
         .expect("seed worker");
@@ -23373,6 +23569,7 @@ async fn seed_harvest_worker(state: &super::ApiState, worker_id: &str, source_co
             last_seen_at: None,
             revoked_at: None,
             revoked_by: String::new(),
+            ..Default::default()
         })
         .await
         .expect("seed worker");

@@ -677,6 +677,12 @@ fn harvest_worker_from_row(row: &SqliteRow) -> StoreResult<HarvestWorker> {
         last_seen_at: column!(row, "last_seen_at"),
         revoked_at: column!(row, "revoked_at"),
         revoked_by: column!(row, "revoked_by"),
+        last_auto_run_started_at: column!(row, "last_auto_run_started_at"),
+        last_auto_run_finished_at: column!(row, "last_auto_run_finished_at"),
+        last_auto_run_status: column!(row, "last_auto_run_status"),
+        last_auto_run_detail: column!(row, "last_auto_run_detail"),
+        next_auto_run_at: column!(row, "next_auto_run_at"),
+        schedule_reported_at: column!(row, "schedule_reported_at"),
     })
 }
 
@@ -1534,7 +1540,9 @@ impl Store for SqliteStore {
     async fn get_harvest_worker(&self, worker_id: &str) -> StoreResult<Option<HarvestWorker>> {
         let row = sqlx::query(
             "SELECT worker_id, source_code, instance_id, status, enrolled_at, last_seen_at, \
-             revoked_at, revoked_by FROM harvest_worker WHERE worker_id = ?1",
+             revoked_at, revoked_by, last_auto_run_started_at, last_auto_run_finished_at, \
+             last_auto_run_status, last_auto_run_detail, next_auto_run_at, schedule_reported_at \
+             FROM harvest_worker WHERE worker_id = ?1",
         )
         .bind(worker_id)
         .fetch_optional(&self.pool)
@@ -1546,7 +1554,9 @@ impl Store for SqliteStore {
     async fn list_harvest_workers(&self) -> StoreResult<Vec<HarvestWorker>> {
         let rows = sqlx::query(
             "SELECT worker_id, source_code, instance_id, status, enrolled_at, last_seen_at, \
-             revoked_at, revoked_by FROM harvest_worker ORDER BY worker_id",
+             revoked_at, revoked_by, last_auto_run_started_at, last_auto_run_finished_at, \
+             last_auto_run_status, last_auto_run_detail, next_auto_run_at, schedule_reported_at \
+             FROM harvest_worker ORDER BY worker_id",
         )
         .fetch_all(&self.pool)
         .await
@@ -1651,6 +1661,45 @@ impl Store for SqliteStore {
         .execute(&self.pool)
         .await
         .map_err(|err| sql_error(err, "promote harvest worker"))?;
+        Ok(())
+    }
+
+    async fn record_harvest_schedule(
+        &self,
+        worker_id: &str,
+        last_auto_run: Option<&wist_api::harvest_work::HarvestAutoRun>,
+        next_run_at: Option<&str>,
+        reported_at: &str,
+    ) -> StoreResult<()> {
+        if let Some(run) = last_auto_run {
+            sqlx::query(
+                "UPDATE harvest_worker SET last_auto_run_started_at = ?2, \
+                 last_auto_run_finished_at = ?3, last_auto_run_status = ?4, \
+                 last_auto_run_detail = ?5, next_auto_run_at = ?6, schedule_reported_at = ?7 \
+                 WHERE worker_id = ?1 AND status <> 'revoked'",
+            )
+            .bind(worker_id)
+            .bind(&run.started_at)
+            .bind(&run.finished_at)
+            .bind(&run.status)
+            .bind(&run.detail)
+            .bind(next_run_at)
+            .bind(reported_at)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| sql_error(err, "record harvest schedule"))?;
+        } else {
+            sqlx::query(
+                "UPDATE harvest_worker SET next_auto_run_at = ?2, schedule_reported_at = ?3 \
+                 WHERE worker_id = ?1 AND status <> 'revoked'",
+            )
+            .bind(worker_id)
+            .bind(next_run_at)
+            .bind(reported_at)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| sql_error(err, "record harvest schedule"))?;
+        }
         Ok(())
     }
 
@@ -5028,6 +5077,7 @@ mod tests {
             last_seen_at: None,
             revoked_at: None,
             revoked_by: String::new(),
+            ..Default::default()
         }
     }
 
