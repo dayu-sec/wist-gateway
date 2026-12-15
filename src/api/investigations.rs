@@ -85,6 +85,8 @@ const TOPICS: &[&str] = &[
     // 全量本机诊断（`wist-agentd diagnose` 的检查搬成调查）：本机文件才看得见的东西
     // （服务定义 / spool 积压 / 流采集计数）在这里一次性看全。
     "diagnose",
+    // 登录历史（wtmp / btmp / lastlog / utmp）：成功/失败登录、最后登录、当前会话。
+    "logins",
 ];
 
 /// 报告目录的**缺省**位置（与 `business.d/agent_ivsrep.toml` 的 `base` 对齐）。
@@ -123,6 +125,15 @@ pub struct LaunchInvestigationRequest {
     pub depth: Option<u32>,
     #[serde(default)]
     pub max_seconds: Option<u64>,
+    /// `logins`：只看该 unix 秒（含）之后的事件。
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// `logins`：每节最多返回多少条（1..=200，与 agentd 的 MAX_LIMIT 同值）。
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// `logins`：只看命中的来源（IP 或 CIDR）。
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 /// 中心下发（gateway-plane）的一次调查：admin 请求体 + 中心铸的 `command_id`。
@@ -150,6 +161,12 @@ pub struct GatewayLaunchInvestigationRequest {
     pub depth: Option<u32>,
     #[serde(default)]
     pub max_seconds: Option<u64>,
+    #[serde(default)]
+    pub since: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 impl GatewayLaunchInvestigationRequest {
@@ -161,6 +178,9 @@ impl GatewayLaunchInvestigationRequest {
             min_size: self.min_size,
             depth: self.depth,
             max_seconds: self.max_seconds,
+            since: self.since,
+            limit: self.limit,
+            source: self.source,
         }
     }
 }
@@ -241,7 +261,47 @@ fn build_params(request: &LaunchInvestigationRequest) -> Result<(String, String)
     if let Some(min_size) = request.min_size {
         params.insert("min_size".to_string(), Value::from(min_size));
     }
+    if let Some(since) = request.since {
+        params.insert("since".to_string(), Value::from(since));
+    }
+    if let Some(limit) = request.limit {
+        params.insert("limit".to_string(), Value::from(limit.clamp(1, 200)));
+    }
+    if let Some(source) = request.source.as_deref() {
+        let source = source.trim();
+        if source.is_empty() || !is_source_ip_or_cidr(source) {
+            return Err(Box::new(ApiError::bad_request(
+                codes::INVESTIGATION_BAD_PARAMS,
+                format!("source must be an IP address or CIDR (e.g. 10.0.0.0/24): {source:?}"),
+            )));
+        }
+        params.insert("source".to_string(), Value::String(source.to_string()));
+    }
     Ok((Value::Object(params).to_string(), topic.to_string()))
+}
+
+/// `logins` 的 `source` 参数：IP 或 CIDR（与 agentd 同口径）。
+fn is_source_ip_or_cidr(text: &str) -> bool {
+    let (address, prefix) = match text.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (text, None),
+    };
+    let Ok(address) = address.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Some(prefix) = prefix else {
+        return true;
+    };
+    if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(prefix) = prefix.parse::<u16>() else {
+        return false;
+    };
+    match address {
+        std::net::IpAddr::V4(_) => prefix <= 32,
+        std::net::IpAddr::V6(_) => prefix <= 128,
+    }
 }
 
 /// 本网关**允许**触发的工作面（配置 ∩ 词表）。
@@ -1684,6 +1744,7 @@ mod tests {
             min_size: None,
             depth: Some(0),
             max_seconds: Some(10_000),
+            ..Default::default()
         })
         .expect("params");
         assert_eq!(topic, "disk");
@@ -1697,6 +1758,59 @@ mod tests {
             "与 agentd 的 MAX_SCAN_SECONDS 同值"
         );
         assert!(value.get("min_size").is_none(), "没给就不发");
+    }
+
+    #[test]
+    fn logins_params_are_forwarded_and_source_is_validated() {
+        let (params, topic) = build_params(&LaunchInvestigationRequest {
+            topic: Some("logins".to_string()),
+            since: Some(1_800_000_000),
+            limit: Some(9999),
+            source: Some("10.0.0.0/24".to_string()),
+            ..Default::default()
+        })
+        .expect("params");
+        assert_eq!(topic, "logins");
+        let value: Value = serde_json::from_str(&params).expect("json");
+        assert_eq!(value["since"], 1_800_000_000);
+        assert_eq!(value["limit"], 200, "limit 与 agentd 的 MAX_LIMIT 同值夹紧");
+        assert_eq!(value["source"], "10.0.0.0/24");
+
+        let (params, _) = build_params(&LaunchInvestigationRequest {
+            topic: Some("logins".to_string()),
+            source: Some(" 2001:db8::/32 ".to_string()),
+            ..Default::default()
+        })
+        .expect("trimmed ipv6 source");
+        let value: Value = serde_json::from_str(&params).expect("json");
+        assert_eq!(value["source"], "2001:db8::/32");
+
+        for bad in ["", "bad", "10.0.0.0/33", "2001:db8::/129"] {
+            let err = build_params(&LaunchInvestigationRequest {
+                topic: Some("logins".to_string()),
+                source: Some(bad.to_string()),
+                ..Default::default()
+            });
+            assert!(err.is_err(), "非法 source {bad:?} 必须被拒绝");
+        }
+    }
+
+    #[test]
+    fn gateway_launch_forwards_logins_params() {
+        let request: GatewayLaunchInvestigationRequest = serde_json::from_str(
+            r#"{"topic":"logins","since":1800000000,"limit":20,"source":"10.0.0.0/24"}"#,
+        )
+        .expect("request");
+        let launch = request.into_launch();
+        assert_eq!(launch.since, Some(1_800_000_000));
+        assert_eq!(launch.limit, Some(20));
+        assert_eq!(launch.source.as_deref(), Some("10.0.0.0/24"));
+        let (params, topic) = build_params(&launch).expect("params");
+        assert_eq!(topic, "logins");
+        let value: Value = serde_json::from_str(&params).expect("json");
+        assert_eq!(value["since"], 1_800_000_000);
+        assert_eq!(value["limit"], 20);
+        assert_eq!(value["source"], "10.0.0.0/24");
     }
 
     #[test]
@@ -1730,6 +1844,7 @@ mod tests {
             "exposure",
             "telemetry-health",
             "diagnose",
+            "logins",
         ] {
             assert!(TOPICS.contains(&topic), "缺 {topic}: {TOPICS:?}");
         }

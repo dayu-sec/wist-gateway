@@ -3,6 +3,12 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.79.0-alpha] - 2026-12-15
+
+### 新增
+
+- **调查面新增 `logins`**：网关可下发登录历史调查（成功/失败登录、最后登录与当前会话），并支持 `since` / `limit` / `source`（IP 或 CIDR）参数；与 agentd `0.63.0-alpha` 配套。
+
 ## [0.78.0-alpha] - 2026-12-15
 
 **云资产采集：显示上次 / 下次自动采集时间。**
