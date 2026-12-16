@@ -3943,6 +3943,29 @@ impl Store for SqliteStore {
         rows.iter().map(agent_command_from_row).collect()
     }
 
+    async fn list_pending_agent_commands_of_kind(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        requested_after_ms: i64,
+    ) -> StoreResult<Vec<StoredAgentCommand>> {
+        let rows = sqlx::query(
+            "SELECT command_id, agent_id, kind, params, requested_at_ms, acked_at, outcome, detail, \
+             requested_by, claimed_at \
+             FROM agent_commands \
+             WHERE agent_id = ?1 AND kind = ?2 AND acked_at IS NULL \
+               AND requested_at_ms >= ?3 \
+             ORDER BY requested_at_ms ASC, command_id ASC",
+        )
+        .bind(agent_id)
+        .bind(kind)
+        .bind(requested_after_ms)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select pending agent commands of kind"))?;
+        rows.iter().map(agent_command_from_row).collect()
+    }
+
     async fn expire_pending_agent_commands(
         &self,
         agent_id: &str,
@@ -4137,6 +4160,25 @@ impl Store for SqliteStore {
         .await
         .map_err(|err| sql_error(err, "count agent commands"))?;
         Ok(count.max(0) as u64)
+    }
+
+    async fn oldest_agent_command_since(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        since_ms: i64,
+    ) -> StoreResult<Option<i64>> {
+        let oldest: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(requested_at_ms) FROM agent_commands \
+             WHERE agent_id = ?1 AND kind = ?2 AND requested_at_ms >= ?3",
+        )
+        .bind(agent_id)
+        .bind(kind)
+        .bind(since_ms)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select oldest agent command"))?;
+        Ok(oldest)
     }
 
     async fn save_standing_work(&self, work: &StandingWork) -> StoreResult<()> {

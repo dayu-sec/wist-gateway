@@ -2304,6 +2304,17 @@ pub trait Store: Send + Sync + fmt::Debug {
         limit: usize,
     ) -> StoreResult<Vec<StoredAgentCommand>>;
 
+    /// 某台 agent 某种 kind 在待执行窗口内的未确认命令（按 `requested_at_ms` 升序）。
+    ///
+    /// 调查用它在两个地方：G4 在飞闸（第一条 = 在飞，其余 = 排队等待），
+    /// 以及投递时的串行化（同一时刻只把最早一条调查交给 agentd）。
+    async fn list_pending_agent_commands_of_kind(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        requested_after_ms: i64,
+    ) -> StoreResult<Vec<StoredAgentCommand>>;
+
     /// 把超过待执行窗口、仍未确认的命令标成 `expired`（不再下发）。
     ///
     /// 只靠 agent 侧 stale 不够：旧 agent 根本不解析回执，命令会每 3s 被重发一次、永不结束。
@@ -2481,6 +2492,17 @@ pub trait Store: Send + Sync + fmt::Debug {
         kind: &str,
         since_ms: i64,
     ) -> StoreResult<u64>;
+
+    /// 某台 agent 在 `since_ms` 之后最早一条某种 kind 命令的 `requested_at_ms`。
+    ///
+    /// 配额响应里的 `reset_at`（最早一条滑出 1 小时窗口的时刻）靠它算出来；
+    /// 没有记录返回 `None`（此时配额本来就没有消耗，也没有可重置的时间点）。
+    async fn oldest_agent_command_since(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        since_ms: i64,
+    ) -> StoreResult<Option<i64>>;
 
     /// 写入最近一次状态上报；返回 `false` 表示该 Agent 不存在（不再静默丢弃）。
     async fn record_agent_status(&self, update: &AgentStatusUpdate<'_>) -> StoreResult<bool>;

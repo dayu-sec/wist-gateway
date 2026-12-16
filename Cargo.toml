@@ -2,7 +2,7 @@
 
 [package]
 name = "wist-gateway"
-version = "0.79.0" #@gxl:set(version)
+version = "0.80.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -31,7 +31,7 @@ wist-api = { version = "0.18" }
 # 本地联调：指向 ../wist-api 时解开下一行
 #wist-api = { version = "0.13", path = "../wist-api" }
 # 控制面 wire 类型（enrollment / agent_status / gateway / work / agent_uplink 都在这一层）。
-wist-control = { version = "0.23" }
+wist-control = { version = "0.26" }
 wist-error = { version = "0.2" }
 #wist-error = { version = "0.2", path = "../wist-error" }
 # 分层配置（主配置 + 接口层声明 `${VAR}` + 同目录 `.env`），与 center / gwlinkd 共用。

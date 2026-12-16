@@ -3,6 +3,23 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.80.0-alpha] - 2026-12-16
+
+**调查支持在飞时排队，回执带上配额与重试时间。**
+
+### 新增
+
+- 中心下发调查支持 `on_busy=queue`：同一主机已有未回执调查时按 FIFO 排队（最多 3 条等待，
+  不取代在飞那条），队列满仍回 `409 investigation_in_flight`；缺省仍直接拒绝。
+- `409 investigation_in_flight` 返回 `retry_after_seconds`、在飞命令 `command_id` / `topic`；
+  `202`、`409`、`429` 统一返回 `quota.limit / remaining / reset_at`。
+- 机队视图新增 `investigation_runtime`（在飞命令、等待容量与排队数、配额快照），
+  中心与开放面可以事前看到每台 Agent 的调查运行态。
+
+### 变更
+
+- 升级 `wist-control` 到 0.26。
+
 ## [0.79.0-alpha] - 2026-12-15
 
 ### 新增

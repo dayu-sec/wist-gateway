@@ -11526,6 +11526,256 @@ async fn gateway_plane_investigation_is_loopback_idempotent_and_serialized() {
     );
 }
 
+/// 在飞时可选排队（`on_busy=queue`）：保留各自的 command_id，FIFO 等待，不取代在飞那条。
+///
+/// 同时钉住三件事：队列满仍回 409；被 G4 拒绝的调用不消耗配额；
+/// agentd 同一时刻只拿到最早一条调查（其余等终态后再下发）。
+#[tokio::test]
+async fn gateway_plane_investigation_can_queue_behind_the_in_flight_one() {
+    let mut env = TestEnv::new().await;
+    let credential = enroll_agent_credential(&env).await;
+    report_investigation_capabilities(&env, "agent-node-a", &["disk", "load"], true).await;
+    let response = put_grant(&env, serde_json::json!({ "topics": ["disk", "load"] })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    env.config.data_plane_work_dir = Some(env._root.clone());
+
+    let uri = "/api/v1/gateway/agents/agent-node-a/investigations";
+    let loopback = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)));
+    // 1) 第一条受理：配额余量按受理次数递减，reset_at 给出滑出窗口的时间。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        loopback,
+        &serde_json::json!({
+            "command_id": "cmd_q1",
+            "topic": "disk",
+            "on_busy": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let receipt: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(receipt["quota"]["limit"], 12);
+    assert_eq!(receipt["quota"]["remaining"], 11);
+    assert!(receipt["quota"]["reset_at"].is_string());
+
+    // 2) 第二条在飞时仍受理（排队），保留自己的 id，不取代第一条。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        loopback,
+        &serde_json::json!({
+            "command_id": "cmd_q2",
+            "topic": "load",
+            "on_busy": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let receipt: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(receipt["command_id"], "cmd_q2");
+    assert_eq!(receipt["quota"]["remaining"], 10);
+    let pending = env
+        .store
+        .list_pending_agent_commands_of_kind("agent-node-a", "investigate", 0)
+        .await
+        .expect("pending commands");
+    assert_eq!(
+        pending
+            .iter()
+            .map(|row| row.command_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cmd_q1", "cmd_q2"],
+        "FIFO 按受理顺序排队，且两条都在"
+    );
+
+    // 3) 默认（reject）仍 409：带重试时间、在飞命令与配额；这次调用不消耗配额。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        loopback,
+        &serde_json::json!({
+            "command_id": "cmd_reject",
+            "topic": "disk",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let error: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(error["error"]["code"], "investigation_in_flight");
+    let retry_after = error["retry_after_seconds"]
+        .as_u64()
+        .expect("409 要给出重试时间");
+    assert!(retry_after > 0 && retry_after <= 120, "{retry_after}");
+    assert_eq!(error["in_flight"]["command_id"], "cmd_q1");
+    assert_eq!(error["in_flight"]["topic"], "disk");
+    assert_eq!(error["quota"]["limit"], 12);
+    assert_eq!(error["quota"]["remaining"], 10, "被 G4 拒绝不减配额");
+    let count = env
+        .store
+        .count_agent_commands_since("agent-node-a", "investigate", 0)
+        .await
+        .expect("count");
+    assert_eq!(count, 2, "只有被受理的才计数");
+
+    // 4) 队列深度固定为 3（不含在飞那条）：再排两条凑满 3 条等待后，下一条回 409。
+    for id in ["cmd_q3", "cmd_q4"] {
+        let response = post_loopback_to_router(
+            &env.config,
+            &env.store_handle,
+            uri,
+            loopback,
+            &serde_json::json!({
+                "command_id": id,
+                "topic": "disk",
+                "on_busy": "queue",
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        loopback,
+        &serde_json::json!({
+            "command_id": "cmd_q5",
+            "topic": "disk",
+            "on_busy": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let error: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(error["error"]["code"], "investigation_in_flight");
+    assert_eq!(error["in_flight"]["command_id"], "cmd_q1");
+
+    // 5) 投递串行：agentd 同一时刻只拿到第一条调查；第一条终态后才轮到第二条。
+    let status_report = |acks: serde_json::Value| {
+        serde_json::json!({
+            "agent_id": "agent-node-a",
+            "instance_id": "node-a",
+            "version": "0.18.4",
+            "command_acks": acks,
+        })
+    };
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/status",
+        Some(&credential),
+        &status_report(serde_json::json!([])),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let ack: AgentStatusAck = decode_json_response(response).await;
+    assert_eq!(
+        ack.commands
+            .iter()
+            .map(|command| command.command_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cmd_q1"],
+        "排队中的调查不得与在飞那条同时下发"
+    );
+
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/status",
+        Some(&credential),
+        &status_report(serde_json::json!([{
+            "command_id": "cmd_q1",
+            "outcome": "succeeded",
+            "detail": "ok",
+        }])),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let ack: AgentStatusAck = decode_json_response(response).await;
+    assert_eq!(
+        ack.commands
+            .iter()
+            .map(|command| command.command_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cmd_q2"],
+        "第一条终态后立刻轮到队列里的下一条"
+    );
+
+    // 6) 非法 on_busy：400（不是静默按 reject 处理）。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        loopback,
+        &serde_json::json!({
+            "command_id": "cmd_bad",
+            "topic": "disk",
+            "on_busy": "wait",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(error["error"]["code"], "investigation_bad_params");
+}
+
+/// 配额用尽（429）与受理回执（202）带同一组 `quota` 字段；被拒的调用不新增计数。
+#[tokio::test]
+async fn gateway_plane_quota_exceeded_and_receipt_share_quota_fields() {
+    let mut env = TestEnv::new().await;
+    let _credential = enroll_agent_credential(&env).await;
+    report_investigation_capabilities(&env, "agent-node-a", &["disk"], true).await;
+    let response = put_grant(&env, serde_json::json!({ "topics": ["disk"] })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    env.config.data_plane_work_dir = Some(env._root.clone());
+    env.config.investigation_max_per_agent_per_hour = 1;
+
+    let uri = "/api/v1/gateway/agents/agent-node-a/investigations";
+    let loopback = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)));
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        loopback,
+        &serde_json::json!({ "command_id": "cmd_quota_1", "topic": "disk" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let receipt: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(receipt["quota"]["limit"], 1);
+    assert_eq!(receipt["quota"]["remaining"], 0);
+    assert!(receipt["quota"]["reset_at"].is_string());
+
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        loopback,
+        &serde_json::json!({
+            "command_id": "cmd_quota_2",
+            "topic": "disk",
+            "on_busy": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let error: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(error["error"]["code"], "investigation_quota_exceeded");
+    assert_eq!(error["quota"]["limit"], 1);
+    assert_eq!(error["quota"]["remaining"], 0);
+    assert!(error["quota"]["reset_at"].is_string());
+    let count = env
+        .store
+        .count_agent_commands_since("agent-node-a", "investigate", 0)
+        .await
+        .expect("count");
+    assert_eq!(count, 1, "429 被拒不得再计数");
+}
+
 /// 命令队列（只读）：来源、状态、计数、状态词表都要说清楚。
 #[tokio::test]
 async fn command_queue_shows_source_state_and_counts() {
@@ -12464,6 +12714,7 @@ impl TestEnv {
             investigation_allowed_topics: None,
             investigation_max_per_agent_per_hour:
                 crate::infra::config::DEFAULT_INVESTIGATION_MAX_PER_AGENT_PER_HOUR,
+
             investigation_report_retention_days:
                 crate::infra::config::DEFAULT_INVESTIGATION_REPORT_RETENTION_DAYS,
             investigation_report_dir: None,
@@ -21246,6 +21497,8 @@ async fn gateway_agents_lists_the_fleet_over_a_loopback_socket() {
         "ip_addresses",
         // 数据清单：网关每台都派生一份（空表 ≠ 缺字段）。
         "data_manifest",
+        // 调查运行态：在飞 / 容量 / 配额快照（旧中心忽略即可）。
+        "investigation_runtime",
     ] {
         assert!(agents[0].get(key).is_some(), "missing key {key}: {body}");
     }
@@ -21489,6 +21742,67 @@ async fn gateway_agents_report_the_data_manifest_end_to_end() {
     assert_eq!(settled["outcome"], "succeeded");
     assert!(settled["acked_at"].is_string());
     assert_eq!(settled["detail"], "load: 无异常");
+
+    // 调查运行态：中心事前就能看到在飞队列头、等待容量与配额快照。
+    let runtime = &json["agents"][0]["investigation_runtime"];
+    assert_eq!(runtime["in_flight"]["command_id"], "cmd-disk");
+    assert_eq!(runtime["queue_depth"], 3);
+    assert_eq!(runtime["queued"], 0);
+    assert_eq!(runtime["quota"]["limit"], 12);
+    assert_eq!(runtime["quota"]["remaining"], 10);
+}
+
+/// 调查运行态（端到端）：在飞队列头 + 等待条数 + 容量 + 配额都从真实待执行行派生。
+#[tokio::test]
+async fn gateway_agents_reports_investigation_runtime_with_queued_commands() {
+    let env = env_with_enrolled_agent().await;
+    let agent_id = "agent-node-a";
+    let now = chrono::Utc::now().timestamp_millis();
+    for (id, offset, topic) in [
+        ("cmd-head", -3_000, "disk"),
+        ("cmd-wait-1", -2_000, "load"),
+        ("cmd-wait-2", -1_000, "accounts"),
+    ] {
+        env.store
+            .enqueue_agent_command(
+                &StoredAgentCommand {
+                    command_id: id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    kind: wist_api::status::command_kind::INVESTIGATE.to_string(),
+                    params: format!(r#"{{"topic":"{topic}"}}"#),
+                    requested_at_ms: now + offset,
+                    acked_at: None,
+                    claimed_at: None,
+                    outcome: None,
+                    detail: None,
+                    requested_by: "center".to_string(),
+                },
+                false,
+            )
+            .await
+            .expect("enqueue investigation command");
+    }
+
+    let (addr, server) = spawn_gateway_on_loopback(&env).await;
+    let response = reqwest::Client::new()
+        .get(format!(
+            "http://{addr}/api/v1/gateway/agents?gateway_id=gw-1"
+        ))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = response.json().await.expect("json");
+    server.abort();
+
+    let runtime = &json["agents"][0]["investigation_runtime"];
+    assert_eq!(runtime["in_flight"]["command_id"], "cmd-head");
+    assert_eq!(runtime["in_flight"]["topic"], "disk");
+    assert_eq!(runtime["queue_depth"], 3);
+    assert_eq!(runtime["queued"], 2);
+    assert_eq!(runtime["quota"]["limit"], 12);
+    assert_eq!(runtime["quota"]["remaining"], 9);
+    assert!(runtime["quota"]["reset_at"].is_string());
 }
 
 /// 非环回 / 取不到 peer 一律拒绝（fail-closed）—— 与自述面 / agent-package 同一护栏。

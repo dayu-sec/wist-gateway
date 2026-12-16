@@ -106,6 +106,12 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// 一次最多返回多少条报告。
 const MAX_REPORTS: usize = 50;
 
+/// 每台 agent 在飞调查之外最多还能排几条等待（固定值，不做配置开关）。
+///
+/// 队列是 FIFO、不取代：中心一次调查要连发几题，上一题未回执时后面的按序等待。
+/// 深度只兜住“脚本无限排队”，不是配额；队满仍回 `409 investigation_in_flight`。
+const MAX_QUEUED_INVESTIGATIONS: usize = 3;
+
 // ── 下发 ─────────────────────────────────────────────────────────────────
 
 /// 一次调查请求（`topic` 缺省 = `disk`；其余字段缺省由题目自己定）。
@@ -167,6 +173,26 @@ pub struct GatewayLaunchInvestigationRequest {
     pub limit: Option<u32>,
     #[serde(default)]
     pub source: Option<String>,
+    /// 在飞时怎么办：缺省 `reject`；`queue` = 排进 FIFO 等待队列（不取代在飞那条）。
+    #[serde(default)]
+    pub on_busy: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnBusy {
+    Reject,
+    Queue,
+}
+
+fn parse_on_busy(raw: Option<&str>) -> Result<OnBusy, Box<ApiError>> {
+    match raw.map(str::trim) {
+        None | Some("reject") => Ok(OnBusy::Reject),
+        Some("queue") => Ok(OnBusy::Queue),
+        Some(other) => Err(Box::new(ApiError::bad_request(
+            codes::INVESTIGATION_BAD_PARAMS,
+            format!("unknown on_busy {other:?} (known: reject, queue)"),
+        ))),
+    }
 }
 
 impl GatewayLaunchInvestigationRequest {
@@ -422,42 +448,93 @@ async fn load_grant(
         })
 }
 
+/// 配额快照：`202` / `409` / `429` 统一用这一组字段，调用方不必从文案里猜。
+#[derive(Debug, Clone, Serialize)]
+struct InvestigationQuotaSnapshot {
+    /// 每小时上限（`[investigations] max_per_agent_per_hour`；`0` = 不限）。
+    limit: u32,
+    /// 剩余可受理次数；`limit = 0`（不限）时为 `null`。
+    remaining: Option<u64>,
+    /// 最早一条滑出 1 小时窗口的时刻（RFC 3339）；窗口内没有受理过调查时为 `null`。
+    reset_at: Option<String>,
+}
+
+struct QuotaState {
+    snapshot: InvestigationQuotaSnapshot,
+    used: u64,
+}
+
+fn quota_value(quota: &InvestigationQuotaSnapshot) -> Value {
+    serde_json::to_value(quota).unwrap_or(Value::Null)
+}
+
 /// 每台 agent 每小时的额度（`[investigations] max_per_agent_per_hour`；`0` = 不限）。
 ///
-/// 数的是**发起次数**（含已被覆盖、已确认的）—— 额度拦的是“连点 / 脚本误触”，不是成果。
+/// 数的是**已受理（202/200）的行**：被 G1/G2/G4 拒绝的调用从未入队，自然不消耗配额；
+/// 幂等重放也不新增行。额度拦的是“连点 / 脚本误触”，不是成果。
 #[allow(clippy::result_large_err)]
-async fn ensure_quota(
+async fn evaluate_quota(
     state: &ApiState,
     agent_id: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<(), Response> {
+) -> Result<QuotaState, Response> {
     let limit = state.config.investigation_max_per_agent_per_hour;
     if limit == 0 {
-        return Ok(());
+        return Ok(QuotaState {
+            snapshot: InvestigationQuotaSnapshot {
+                limit,
+                remaining: None,
+                reset_at: None,
+            },
+            used: 0,
+        });
     }
     let since = now.timestamp_millis() - 60 * 60 * 1000;
-    match state
+    let used = match state
         .store
         .count_agent_commands_since(agent_id, INVESTIGATE_KIND, since)
         .await
     {
-        Ok(count) if count >= u64::from(limit) => Err(ApiError::new(
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
-            codes::INVESTIGATION_QUOTA_EXCEEDED,
-            format!(
-                "agent {agent_id} already has {count} investigations in the last hour \
-                 (limit {limit}); check the existing reports before retrying"
-            ),
-        )
-        .into_response()),
-        Ok(_) => Ok(()),
-        Err(err) => Err(ApiError::internal(
-            codes::AGENT_COMMAND_LOAD_FAILED,
-            "failed to count recent investigations",
-            err,
-        )
-        .into_response()),
-    }
+        Ok(count) => count,
+        Err(err) => {
+            return Err(ApiError::internal(
+                codes::AGENT_COMMAND_LOAD_FAILED,
+                "failed to count recent investigations",
+                err,
+            )
+            .into_response());
+        }
+    };
+    let oldest = if used > 0 {
+        match state
+            .store
+            .oldest_agent_command_since(agent_id, INVESTIGATE_KIND, since)
+            .await
+        {
+            Ok(oldest) => oldest,
+            Err(err) => {
+                return Err(ApiError::internal(
+                    codes::AGENT_COMMAND_LOAD_FAILED,
+                    "failed to read quota window",
+                    err,
+                )
+                .into_response());
+            }
+        }
+    } else {
+        None
+    };
+    let reset_at = oldest
+        .and_then(|ms| chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms + 60 * 60 * 1000))
+        .map(|at| at.to_rfc3339());
+    Ok(QuotaState {
+        snapshot: InvestigationQuotaSnapshot {
+            limit,
+            remaining: Some(u64::from(limit).saturating_sub(used)),
+            reset_at,
+        },
+        used,
+    })
 }
 
 /// 报告是否还在**可见保留期**内（`[investigations] report_retention_days`；`0` = 不限）。
@@ -578,6 +655,8 @@ struct LaunchOutcome {
     granted: Vec<&'static str>,
     /// 同 `command_id` 同参数二次到达：没有入第二行。
     replayed: bool,
+    /// 受理后的配额快照（已受理的新命令余量已减 1；重放不变）。
+    quota: InvestigationQuotaSnapshot,
 }
 
 /// 两道平面共用的「闸门 + 入队」内核。
@@ -593,8 +672,10 @@ async fn launch_investigation(
     command_id: Option<String>,
     requested_by: Option<String>,
     source: LaunchSource,
+    on_busy: OnBusy,
 ) -> Result<LaunchOutcome, Response> {
     let (params, topic) = build_params(request).map_err(|err| (*err).into_response())?;
+    let now = chrono::Utc::now();
 
     // 幂等先行：gwlinkd 的租约 / 回执都会重试，同一个 id 二次到达时不能又入一行。
     // 也刻意放在三道闸之前 —— 授权后来被收紧，不该把一个“已经受理过”的重试变成 403。
@@ -605,6 +686,7 @@ async fn launch_investigation(
                     && existing.kind == INVESTIGATE_KIND
                     && same_params(&existing.params, &params)
                 {
+                    let quota = evaluate_quota(state, agent_id, now).await?;
                     return Ok(LaunchOutcome {
                         command: existing,
                         topic,
@@ -612,6 +694,7 @@ async fn launch_investigation(
                         allowed: Vec::new(),
                         granted: Vec::new(),
                         replayed: true,
+                        quota: quota.snapshot,
                     });
                 }
                 // 同一个 id 意味着同一次下发意图：参数不同 / 换了机器只能是调用方出错，
@@ -643,34 +726,35 @@ async fn launch_investigation(
     let grant = load_grant(state, agent_id).await?;
     let granted = granted_topics(&allowed, grant.as_ref());
     ensure_granted(&granted, &topic, agent_id).map_err(|err| (*err).into_response())?;
-    let now = chrono::Utc::now();
-    ensure_quota(state, agent_id, now).await?;
+    let quota = evaluate_quota(state, agent_id, now).await?;
+    if quota.snapshot.limit != 0 && quota.used >= u64::from(quota.snapshot.limit) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            codes::INVESTIGATION_QUOTA_EXCEEDED,
+            format!(
+                "agent {agent_id} already has {} investigations in the last hour \
+                 (limit {}); check the existing reports before retrying",
+                quota.used, quota.snapshot.limit
+            ),
+        )
+        .with_extra_field("quota", quota_value(&quota.snapshot))
+        .into_response());
+    }
 
     // G4（在飞闸）：中心铸号的调用不取代同 kind 的未确认命令，就必须有人显式拦住并发 ——
     // 否则两条调查同时下发，报告只能靠 id 区分，页面上的「最近一条」也会错位。
     // 幂等重试在前一步已经返回（同 id 不会走到这里），所以不会把自己闸住。
+    let mut next_requested_at_ms = now.timestamp_millis();
     if source == LaunchSource::GatewayPlane {
         // 只把**还在下发窗口内**的行算作在飞：离线机器上一条过窗的 `queued` 行（回收只跑在
         // 状态上报与管理面读取两个入口）本来就不会再下发，拿它拦新下发就是死锁。
         let requested_after_ms = now.timestamp_millis() - PENDING_COMMAND_TTL_MS;
-        match state
+        let pending = match state
             .store
-            .has_pending_agent_command(
-                agent_id,
-                INVESTIGATE_KIND,
-                requested_after_ms,
-                command_id.as_deref(),
-            )
+            .list_pending_agent_commands_of_kind(agent_id, INVESTIGATE_KIND, requested_after_ms)
             .await
         {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(ApiError::conflict(
-                    codes::INVESTIGATION_IN_FLIGHT,
-                    format!("agent {agent_id} still has an unacknowledged investigation"),
-                )
-                .into_response());
-            }
+            Ok(rows) => rows,
             Err(err) => {
                 return Err(ApiError::internal(
                     codes::AGENT_COMMAND_LOAD_FAILED,
@@ -678,6 +762,24 @@ async fn launch_investigation(
                     err,
                 )
                 .into_response());
+            }
+        };
+        if let Some(head) = pending.first() {
+            let waiting = pending.len().saturating_sub(1);
+            let queue_full = on_busy == OnBusy::Queue && waiting >= MAX_QUEUED_INVESTIGATIONS;
+            if on_busy == OnBusy::Reject || queue_full {
+                return Err(in_flight_response(
+                    agent_id,
+                    head,
+                    &quota.snapshot,
+                    now.timestamp_millis(),
+                ));
+            }
+            // FIFO 次序靠 `requested_at_ms` 升序：同一毫秒内连续入队时把时间戳排开后一位，
+            // 避免同毫秒靠 command_id 字典序把后发的那条排到前面。
+            if let Some(last) = pending.last() {
+                next_requested_at_ms =
+                    next_requested_at_ms.max(last.requested_at_ms.saturating_add(1));
             }
         }
     }
@@ -695,7 +797,7 @@ async fn launch_investigation(
         agent_id: agent_id.to_string(),
         kind: INVESTIGATE_KIND.to_string(),
         params,
-        requested_at_ms: now.timestamp_millis(),
+        requested_at_ms: next_requested_at_ms,
         acked_at: None,
         claimed_at: None,
         outcome: None,
@@ -718,6 +820,17 @@ async fn launch_investigation(
         )
         .into_response());
     }
+    let mut quota = quota.snapshot;
+    if let Some(remaining) = quota.remaining {
+        quota.remaining = Some(remaining.saturating_sub(1));
+        if quota.reset_at.is_none() {
+            // 首条受理前窗口内没有记录，受理后就有一条了：它的 1 小时期满即 reset_at。
+            quota.reset_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+                command.requested_at_ms + 60 * 60 * 1000,
+            )
+            .map(|at| at.to_rfc3339());
+        }
+    }
     Ok(LaunchOutcome {
         command,
         topic,
@@ -725,7 +838,63 @@ async fn launch_investigation(
         allowed,
         granted,
         replayed: false,
+        quota,
     })
+}
+
+/// 在飞拒绝（`409 investigation_in_flight`）：带上重试建议、在飞那条是谁、以及当前配额。
+fn in_flight_response(
+    agent_id: &str,
+    head: &StoredAgentCommand,
+    quota: &InvestigationQuotaSnapshot,
+    now_ms: i64,
+) -> Response {
+    let topic = command_topic(&head.params);
+    let retry_after_seconds = estimate_retry_after_seconds(head, now_ms);
+    let requested_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(head.requested_at_ms)
+        .map(|at| at.to_rfc3339());
+    ApiError::conflict(
+        codes::INVESTIGATION_IN_FLIGHT,
+        format!(
+            "agent {agent_id} still has an unacknowledged investigation {topic:?} \
+             (command_id {})",
+            head.command_id
+        ),
+    )
+    .with_extra_field("retry_after_seconds", Value::from(retry_after_seconds))
+    .with_extra_field(
+        "in_flight",
+        serde_json::json!({
+            "command_id": head.command_id.clone(),
+            "topic": topic,
+            "requested_at": requested_at,
+            "claimed_at": head.claimed_at.clone(),
+        }),
+    )
+    .with_extra_field("quota", quota_value(quota))
+    .into_response()
+}
+
+/// 在飞命令的预计剩余时间：`claimed_at`（未认领则 `requested_at_ms`）+ 题目预算（缺省 120s）。
+fn estimate_retry_after_seconds(command: &StoredAgentCommand, now_ms: i64) -> u64 {
+    const DEFAULT_BUDGET_SECONDS: u64 = 120;
+    let budget_seconds = serde_json::from_str::<Value>(&command.params)
+        .ok()
+        .and_then(|value| value.get("max_seconds").and_then(Value::as_u64))
+        .unwrap_or(DEFAULT_BUDGET_SECONDS);
+    let started_ms = command
+        .claimed_at
+        .as_deref()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|at| at.timestamp_millis())
+        .unwrap_or(command.requested_at_ms);
+    let budget_ms = (budget_seconds as i64).saturating_mul(1000);
+    let remaining_ms = started_ms.saturating_add(budget_ms).saturating_sub(now_ms);
+    if remaining_ms <= 0 {
+        1
+    } else {
+        ((remaining_ms + 999) / 1000) as u64
+    }
 }
 
 /// `POST /api/v1/admin/agents/{agent_id}/investigations`：下发一次调查。
@@ -747,7 +916,17 @@ pub async fn launch_agent_investigation(
         return response;
     }
     let request = body.map(|Json(request)| request).unwrap_or_default();
-    match launch_investigation(&state, &agent_id, &request, None, None, LaunchSource::Admin).await {
+    match launch_investigation(
+        &state,
+        &agent_id,
+        &request,
+        None,
+        None,
+        LaunchSource::Admin,
+        OnBusy::Reject,
+    )
+    .await
+    {
         Ok(outcome) => Json(InvestigationLaunchResponse {
             agent_id,
             capabilities: capabilities_view(outcome.capabilities.as_ref()),
@@ -762,8 +941,8 @@ pub async fn launch_agent_investigation(
 
 /// `POST /api/v1/gateway/agents/{agent_id}/investigations`（环回；中心 → gwlinkd → 网关）。
 ///
-/// 与 admin 端点的差别只有三件：调用方是 gwlinkd（环回而非 bearer）、`command_id` 可传入、
-/// 不取代在飞命令（改成 G4 闸）。
+/// 与 admin 端点的差别：调用方是 gwlinkd（环回而非 bearer）、`command_id` 可传入、
+/// 不取代在飞命令（改成 G4 闸，可用 `on_busy=queue` 排 FIFO 等待）。
 pub async fn gateway_launch_agent_investigation(
     State(state): State<ApiState>,
     rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
@@ -794,6 +973,10 @@ pub async fn gateway_launch_agent_investigation(
             .into_response();
         }
     };
+    let on_busy = match parse_on_busy(request.on_busy.as_deref()) {
+        Ok(on_busy) => on_busy,
+        Err(err) => return (*err).into_response(),
+    };
     let requested_by = request.requested_by.clone();
     let launch = request.into_launch();
     match launch_investigation(
@@ -803,6 +986,7 @@ pub async fn gateway_launch_agent_investigation(
         command_id,
         requested_by,
         LaunchSource::GatewayPlane,
+        on_busy,
     )
     .await
     {
@@ -812,6 +996,7 @@ pub async fn gateway_launch_agent_investigation(
                 command_id: outcome.command.command_id.clone(),
                 topic: outcome.topic,
                 requested_by: outcome.command.requested_by.clone(),
+                quota: outcome.quota,
             };
             let status = if outcome.replayed {
                 StatusCode::OK
@@ -908,6 +1093,8 @@ struct GatewayInvestigationReceipt {
     command_id: String,
     topic: String,
     requested_by: String,
+    /// 受理后的配额快照（与 409 / 429 的 `quota` 同一组字段）。
+    quota: InvestigationQuotaSnapshot,
 }
 
 /// 一条报告的**列表视图**（不带正文：列表不该为几十 KB 的报告付费）。
@@ -1402,6 +1589,66 @@ pub(super) fn manifest_entries(
             Vec::new()
         }
     }
+}
+
+/// 调查运行态（中心事前就知道在飞、容量、配额）：与队列表/配额响应同口径。
+///
+/// `in_flight` = 当前队列头（已认领则在执行，未认领则等待 agentd 取走）；
+/// `queued` = 等待条数（不含队列头）；`queue_depth` = 固定等待上限。
+pub(super) async fn investigation_runtime(
+    state: &ApiState,
+    agent_id: &str,
+    now_ms: i64,
+) -> Result<wist_control::AgentInvestigationRuntime, crate::infra::StoreError> {
+    let pending = state
+        .store
+        .list_pending_agent_commands_of_kind(
+            agent_id,
+            INVESTIGATE_KIND,
+            now_ms - PENDING_COMMAND_TTL_MS,
+        )
+        .await?;
+    let in_flight = pending.first().map(investigation_task);
+    let queued = pending.len().saturating_sub(1) as i64;
+    let limit = state.config.investigation_max_per_agent_per_hour;
+    let quota = if limit == 0 {
+        wist_control::AgentInvestigationQuota {
+            limit: 0,
+            remaining: None,
+            reset_at: None,
+        }
+    } else {
+        let since = now_ms - 60 * 60 * 1000;
+        let used = state
+            .store
+            .count_agent_commands_since(agent_id, INVESTIGATE_KIND, since)
+            .await?;
+        let oldest = if used > 0 {
+            state
+                .store
+                .oldest_agent_command_since(agent_id, INVESTIGATE_KIND, since)
+                .await?
+        } else {
+            None
+        };
+        let remaining = u64::from(limit).saturating_sub(used);
+        let reset_at = oldest
+            .and_then(|ms| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms + 60 * 60 * 1000)
+            })
+            .and_then(|at| DateTime::from_rfc3339(&at.to_rfc3339()));
+        wist_control::AgentInvestigationQuota {
+            limit: i64::from(limit),
+            remaining: Some(remaining.min(i64::MAX as u64) as i64),
+            reset_at,
+        }
+    };
+    Ok(wist_control::AgentInvestigationRuntime {
+        in_flight,
+        queue_depth: MAX_QUEUED_INVESTIGATIONS as i64,
+        queued,
+        quota,
+    })
 }
 
 /// 机队视图里的「最近几条调查任务」：网关 `agent_commands` 里本来就有。

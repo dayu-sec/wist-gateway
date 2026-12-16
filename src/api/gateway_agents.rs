@@ -122,6 +122,14 @@ async fn gateway_agents(
                 MAX_INVESTIGATION_TASKS,
             )
             .await?,
+            investigation_runtime: Some(
+                crate::api::investigations::investigation_runtime(
+                    state,
+                    &agent.agent_id,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .await?,
+            ),
         });
     }
     Ok(GatewayAgentsReport {
@@ -301,6 +309,7 @@ mod tests {
                     investigation_capabilities: None,
                 }),
                 investigations: Vec::new(),
+                investigation_runtime: None,
             }],
         };
         let value: serde_json::Value = serde_json::to_value(&report).expect("serialize");
@@ -329,6 +338,7 @@ mod tests {
                 "health",
                 "hostname",
                 "instance_id",
+                "investigation_runtime",
                 "investigations",
                 "ip_addresses",
                 "last_seen_at",

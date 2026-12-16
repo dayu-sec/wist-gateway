@@ -30,7 +30,7 @@ use wist_api::facts::{
     FactSummaryAccepted, FactSummaryAckStatus, REPORT_AGENT_FACT_SUMMARY_KIND,
     ReportAgentFactSummary,
 };
-use wist_api::status::{AgentCommand, AgentStatusAck, AgentStatusReport};
+use wist_api::status::{AgentCommand, AgentStatusAck, AgentStatusReport, command_kind};
 use wist_api::uplink::{AgentUplinkGrant, POLL_AGENT_UPLINK_KIND, PollAgentUplink};
 use wist_api::work::{
     ACK_WORK_KIND, AckWork, POLL_WORK_KIND, PollWork, REPORT_WORK_RESULT_KIND, ReportWorkResult,
@@ -199,15 +199,28 @@ pub async fn submit_agent_status(
                 .list_pending_agent_commands(&agent.agent_id, MAX_PENDING_COMMANDS_PER_ACK)
                 .await
             {
-                Ok(rows) => rows
-                    .into_iter()
-                    .map(|row| AgentCommand {
-                        command_id: row.command_id,
-                        requested_at_ms: row.requested_at_ms,
-                        kind: row.kind,
-                        params: row.params,
-                    })
-                    .collect(),
+                Ok(rows) => {
+                    // 调查按 FIFO 串行：同一时刻只把最早一条 `investigate` 交给 agentd，
+                    // 后面的排队行留着等第一条回执终态后再下发（agentd 不会替我们串行）。
+                    // 其它 kind 不受影响，照旧并行下发。
+                    let mut investigation_delivered = false;
+                    rows.into_iter()
+                        .filter_map(|row| {
+                            if row.kind == command_kind::INVESTIGATE {
+                                if investigation_delivered {
+                                    return None;
+                                }
+                                investigation_delivered = true;
+                            }
+                            Some(AgentCommand {
+                                command_id: row.command_id,
+                                requested_at_ms: row.requested_at_ms,
+                                kind: row.kind,
+                                params: row.params,
+                            })
+                        })
+                        .collect()
+                }
                 Err(err) => {
                     log::warn!(
                         "event=AgentCommandLoadFailed agent_id={} detail=\"{err}\"",

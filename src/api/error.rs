@@ -24,6 +24,9 @@ pub struct ApiError {
     body: ProtocolError,
     /// 是否已经因内部错误记过日志 —— 避免 `into_response` 的 5xx 兜底重复记。
     logged: bool,
+    /// 与 `error` 平级的加性字段（结构化配额 / 重试时间 / 在飞命令）。
+    /// 只在下发结果需要机器可直接读取的上下文时使用；普通错误仍只出 `error`。
+    extras: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ApiError {
@@ -41,6 +44,7 @@ impl ApiError {
             headers: Vec::new(),
             body,
             logged: false,
+            extras: None,
         }
     }
 
@@ -171,6 +175,17 @@ impl ApiError {
         self
     }
 
+    /// 追加一个与 `error` 平级的结构化字段（如 `quota` / `retry_after_seconds` / `in_flight`）。
+    ///
+    /// 与 [`Self::with_field`] 的区别：`fields` 里的值只能是字符串；配额与在飞命令是对象 /
+    /// 数字，调用方需要直接解析它们，而不是再拆一次字符串。
+    pub fn with_extra_field(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
+        self.extras
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(key.into(), value);
+        self
+    }
+
     /// 追加一个响应头。错误响应同样可能带头（如凭据 / 配置类必须 `no-store`）。
     pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.headers.push((name, value));
@@ -189,8 +204,18 @@ impl IntoResponse for ApiError {
         if !self.logged && self.status.is_server_error() {
             self.log_internal(format!("{} (no explicit cause)", self.body.message));
         }
-        let mut response =
-            (self.status, Json(ProtocolErrorEnvelope::new(self.body))).into_response();
+        let mut response = if self.extras.is_some() {
+            let mut body = serde_json::to_value(ProtocolErrorEnvelope::new(self.body))
+                .unwrap_or_else(|_| serde_json::json!({}));
+            if let (Some(extras), Some(object)) = (self.extras, body.as_object_mut()) {
+                for (key, value) in extras {
+                    object.insert(key, value);
+                }
+            }
+            (self.status, Json(body)).into_response()
+        } else {
+            (self.status, Json(ProtocolErrorEnvelope::new(self.body))).into_response()
+        };
         for (name, value) in self.headers {
             response.headers_mut().insert(name, value);
         }
