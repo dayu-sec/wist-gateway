@@ -3,6 +3,17 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.81.0-alpha] - 2026-12-17
+
+**调查面词表补齐 `process` 与 Windows 专用的 `sessions` / `packages`（issue #6）。**
+
+### 新增
+
+- 调查下发与按面授权新增 `process`：配套 agentd `0.66.0-alpha` 产出进程扩展事实（经 ` DSNAP: `
+  路由到 Atlas 合并进进程视图）。
+- 调查面词表补齐 `sessions` / `packages`（Windows 专用面，与 agentd 能力位对齐）。
+- 词表测试逐题验证可下发/可授权，并锁定词表题目集合。
+
 ## [0.80.0-alpha] - 2026-12-16
 
 **调查支持在飞时排队，回执带上配额与重试时间。**
