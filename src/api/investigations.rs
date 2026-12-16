@@ -80,6 +80,10 @@ const TOPICS: &[&str] = &[
     "load",
     "accounts",
     "persistence",
+    // 会话面（Windows）：此刻有谁在这台机器上、从哪进来的。
+    "sessions",
+    // 软件清单（Windows：Win32 注册表 + Appx + Get-HotFix）。
+    "packages",
     "exposure",
     "telemetry-health",
     // 全量本机诊断（`wist-agentd diagnose` 的检查搬成调查）：本机文件才看得见的东西
@@ -87,6 +91,8 @@ const TOPICS: &[&str] = &[
     "diagnose",
     // 登录历史（wtmp / btmp / lastlog / utmp）：成功/失败登录、最后登录、当前会话。
     "logins",
+    // 进程面：agentd 产出进程扩展事实（`wist.extfact.process/v1`）合并进 Atlas 进程视图。
+    "process",
 ];
 
 /// 报告目录的**缺省**位置（与 `business.d/agent_ivsrep.toml` 的 `base` 对齐）。
@@ -2077,24 +2083,69 @@ mod tests {
         }
     }
 
+    /// 词表里的每个题目都要能下发、能授权：光登记进 `TOPICS` 但被参数校验挡下
+    /// （或上界/授权收敛漏掉）同样是“页面点不了”。
+    #[test]
+    fn every_vocabulary_topic_is_dispatchable_and_grantable() {
+        for topic in TOPICS {
+            let (params, parsed_topic) = build_params(&LaunchInvestigationRequest {
+                topic: Some((*topic).to_string()),
+                ..Default::default()
+            })
+            .unwrap_or_else(|err| panic!("题目 {topic} 应能下发: {err:?}"));
+            assert_eq!(parsed_topic, *topic);
+            let value: Value = serde_json::from_str(&params).expect("json");
+            assert_eq!(value["topic"], *topic);
+
+            let ceiling = effective_allowed_topics(None);
+            assert!(ceiling.contains(topic), "默认上界缺 {topic}");
+            let normalized = normalize_grant_topics(&ceiling, &[(*topic).to_string()])
+                .unwrap_or_else(|err| panic!("题目 {topic} 应能授权: {err:?}"));
+            assert_eq!(normalized, vec![(*topic).to_string()]);
+        }
+    }
+
+    /// 配置里的 `allowed_topics` 对新增面逐个收窄时按词表顺序输出。
+    #[test]
+    fn new_topics_can_be_narrowed_by_gateway_config() {
+        let configured = vec![
+            "process".to_string(),
+            "sessions".to_string(),
+            "packages".to_string(),
+        ];
+        assert_eq!(
+            effective_allowed_topics(Some(&configured)),
+            vec!["sessions", "packages", "process"]
+        );
+    }
+
     /// 题目词表：加题目是**跨仓**动作，这里钉住本网关认识的那几个。
     ///
     /// 漏改这里、只改了 agentd 的表现是：页面能选到题目但一下发就 400
     /// （`unknown investigation topic`）—— 所以让测试比人先发现。
     #[test]
     fn the_vocabulary_covers_the_topics_the_agents_implement() {
-        for topic in [
+        let expected = [
             "disk",
             "load",
             "accounts",
             "persistence",
+            "sessions",
+            "packages",
             "exposure",
             "telemetry-health",
             "diagnose",
             "logins",
-        ] {
+            "process",
+        ];
+        for topic in expected {
             assert!(TOPICS.contains(&topic), "缺 {topic}: {TOPICS:?}");
         }
+        assert_eq!(
+            TOPICS.len(),
+            expected.len(),
+            "词表多出未登记的题目: {TOPICS:?}"
+        );
     }
 
     /// 新契约的两个字段必须被保留：`unknown` 计数与 `judged`。
