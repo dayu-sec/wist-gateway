@@ -3,6 +3,23 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.83.0-alpha] - 2026-12-17
+
+**依赖 `wist-contracts 0.19`：内网关注来源 `InternalFlow` 改名 `WatchFlow`（#68）。**
+
+### 变更
+
+- 契约词表 `WatchFlow`（原 `InternalFlow`）与知识库单元 `linux-watch-flow`
+  （原 `linux-internal-flow`）同步；target 语法不变
+  （`rule:<id>|cidr:<cidr>[|port:<n>][|iface:<name>]`）。
+- 依赖抬版：`wist-contracts` 0.19 / `wist-api` 0.19 / `wist-metrics` 0.26 /
+  `wist-validate` 0.17。
+
+### 兼容性
+
+- **破坏性**：旧知识库（`kind = "InternalFlow"` / `linux-internal-flow`）在本版会被
+  报 unknown source kind，需配套 `wist-knowledge >= 0.21.0`。
+
 ## [0.82.0-alpha] - 2026-12-17
 
 **依赖 `wist-contracts 0.18.2`：来源词表直接复用契约，识别 `InternalFlow` 内网关注来源（#68）。**
