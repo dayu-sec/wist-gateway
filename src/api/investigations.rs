@@ -93,6 +93,8 @@ const TOPICS: &[&str] = &[
     "logins",
     // 进程面：agentd 产出进程扩展事实（`wist.extfact.process/v1`）合并进 Atlas 进程视图。
     "process",
+    // 限时流量观测（WatchFlow）：按规则在一段时间内采内网会话，到期自动停止。
+    "flow-watch",
 ];
 
 /// 报告目录的**缺省**位置（与 `business.d/agent_ivsrep.toml` 的 `base` 对齐）。
@@ -146,6 +148,18 @@ pub struct LaunchInvestigationRequest {
     /// `logins`：只看命中的来源（IP 或 CIDR）。
     #[serde(default)]
     pub source: Option<String>,
+    /// `flow-watch`：观测时长（秒，1..=1800；缺省 600）。
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
+    /// `flow-watch`：关注网段（缺省 RFC1918 + IPv6 ULA）。
+    #[serde(default)]
+    pub cidrs: Option<Vec<String>>,
+    /// `flow-watch`：关注端口（缺省常见横向移动端口）。
+    #[serde(default)]
+    pub ports: Option<Vec<u16>>,
+    /// `flow-watch`：限定网卡名（缺省全部物理网卡）。
+    #[serde(default)]
+    pub ifname: Option<String>,
 }
 
 /// 中心下发（gateway-plane）的一次调查：admin 请求体 + 中心铸的 `command_id`。
@@ -179,6 +193,14 @@ pub struct GatewayLaunchInvestigationRequest {
     pub limit: Option<u32>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
+    #[serde(default)]
+    pub cidrs: Option<Vec<String>>,
+    #[serde(default)]
+    pub ports: Option<Vec<u16>>,
+    #[serde(default)]
+    pub ifname: Option<String>,
     /// 在飞时怎么办：缺省 `reject`；`queue` = 排进 FIFO 等待队列（不取代在飞那条）。
     #[serde(default)]
     pub on_busy: Option<String>,
@@ -213,6 +235,10 @@ impl GatewayLaunchInvestigationRequest {
             since: self.since,
             limit: self.limit,
             source: self.source,
+            duration_seconds: self.duration_seconds,
+            cidrs: self.cidrs,
+            ports: self.ports,
+            ifname: self.ifname,
         }
     }
 }
@@ -308,6 +334,79 @@ fn build_params(request: &LaunchInvestigationRequest) -> Result<(String, String)
             )));
         }
         params.insert("source".to_string(), Value::String(source.to_string()));
+    }
+    if topic == "flow-watch" {
+        let cidrs: Vec<String> = request
+            .cidrs
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        let ports = request.ports.clone().unwrap_or_default();
+        let ifname = request
+            .ifname
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if request
+            .cidrs
+            .as_ref()
+            .is_some_and(|values| values.iter().any(|v| v.trim().is_empty()))
+        {
+            return Err(Box::new(ApiError::bad_request(
+                codes::INVESTIGATION_BAD_PARAMS,
+                "cidrs must not contain blank items",
+            )));
+        }
+        if let Some(ifname) = request.ifname.as_deref()
+            && ifname.trim().is_empty()
+        {
+            return Err(Box::new(ApiError::bad_request(
+                codes::INVESTIGATION_BAD_PARAMS,
+                "ifname must not be blank",
+            )));
+        }
+        // 以占位 rule id 拼成 WatchFlow target，复用契约解析器做 CIDR/端口/网卡校验。
+        let mut target = vec!["rule:flow-watch".to_string()];
+        for cidr in &cidrs {
+            target.push(format!("cidr:{cidr}"));
+        }
+        if cidrs.is_empty() {
+            // 缺省网段由 agentd 补；这里只为校验 ports/ifname 格式。
+            target.push("cidr:10.0.0.0/8".to_string());
+        }
+        for port in &ports {
+            target.push(format!("port:{port}"));
+        }
+        if let Some(ifname) = ifname.as_deref() {
+            target.push(format!("iface:{ifname}"));
+        }
+        wist_contracts::watch_flow_rule::parse_watch_flow_target(&target.join("|")).map_err(
+            |err| {
+                Box::new(ApiError::bad_request(
+                    codes::INVESTIGATION_BAD_PARAMS,
+                    format!("invalid flow-watch rule: {}", err.as_message()),
+                ))
+            },
+        )?;
+        if let Some(duration) = request.duration_seconds {
+            params.insert(
+                "duration_seconds".to_string(),
+                Value::from(duration.clamp(1, 1800)),
+            );
+        }
+        if !cidrs.is_empty() {
+            params.insert("cidrs".to_string(), serde_json::json!(cidrs));
+        }
+        if !ports.is_empty() {
+            params.insert("ports".to_string(), serde_json::json!(ports));
+        }
+        if let Some(ifname) = ifname {
+            params.insert("ifname".to_string(), Value::String(ifname));
+        }
     }
     Ok((Value::Object(params).to_string(), topic.to_string()))
 }
@@ -2067,6 +2166,61 @@ mod tests {
     }
 
     #[test]
+    fn flow_watch_params_are_validated_and_clamped() {
+        let (params, topic) = build_params(&LaunchInvestigationRequest {
+            topic: Some("flow-watch".to_string()),
+            duration_seconds: Some(9999),
+            cidrs: Some(vec![
+                "10.0.0.0/8".to_string(),
+                " 192.168.0.0/16 ".to_string(),
+            ]),
+            ports: Some(vec![22, 3389]),
+            ifname: Some("eth0".to_string()),
+            ..Default::default()
+        })
+        .expect("flow-watch params");
+        assert_eq!(topic, "flow-watch");
+        let value: Value = serde_json::from_str(&params).expect("json");
+        assert_eq!(value["duration_seconds"], 1800);
+        assert_eq!(
+            value["cidrs"],
+            serde_json::json!(["10.0.0.0/8", "192.168.0.0/16"])
+        );
+        assert_eq!(value["ports"], serde_json::json!([22, 3389]));
+        assert_eq!(value["ifname"], "eth0");
+
+        // 缺省参数（全部省略）也要能下发：默认网段/端口由 agentd 补。
+        let (params, _) = build_params(&LaunchInvestigationRequest {
+            topic: Some("flow-watch".to_string()),
+            ..Default::default()
+        })
+        .expect("flow-watch defaults");
+        let value: Value = serde_json::from_str(&params).expect("json");
+        assert_eq!(value["topic"], "flow-watch");
+        assert!(value.get("cidrs").is_none());
+
+        for bad in [
+            LaunchInvestigationRequest {
+                topic: Some("flow-watch".to_string()),
+                cidrs: Some(vec!["10.0.0.1/8".to_string()]),
+                ..Default::default()
+            },
+            LaunchInvestigationRequest {
+                topic: Some("flow-watch".to_string()),
+                ports: Some(vec![0]),
+                ..Default::default()
+            },
+            LaunchInvestigationRequest {
+                topic: Some("flow-watch".to_string()),
+                ifname: Some("auto".to_string()),
+                ..Default::default()
+            },
+        ] {
+            assert!(build_params(&bad).is_err(), "非法 flow-watch 参数应被拒绝");
+        }
+    }
+
+    #[test]
     fn unknown_topics_and_unsafe_paths_are_rejected() {
         let unknown = build_params(&LaunchInvestigationRequest {
             topic: Some("memory".to_string()),
@@ -2137,6 +2291,7 @@ mod tests {
             "diagnose",
             "logins",
             "process",
+            "flow-watch",
         ];
         for topic in expected {
             assert!(TOPICS.contains(&topic), "缺 {topic}: {TOPICS:?}");

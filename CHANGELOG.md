@@ -3,6 +3,17 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.84.0-alpha] - 2026-12-17
+
+**调查新增限时流量观测题目 `flow-watch`（#68）。**
+
+### 新增
+
+- 调查题目词表新增 `flow-watch`：下发限时内网流量观测（WatchFlow）调查，
+  支持参数 `duration_seconds`（1..=1800，缺省 600）、`cidrs`、`ports`、`ifname`。
+- `build_params` 用契约 `parse_watch_flow_target` 校验关注网段/端口/网卡；
+  gateway-plane 入口与主调查入口透传上述参数。
+
 ## [0.83.0-alpha] - 2026-12-17
 
 **依赖 `wist-contracts 0.19`：内网关注来源 `InternalFlow` 改名 `WatchFlow`（#68）。**
