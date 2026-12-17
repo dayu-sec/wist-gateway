@@ -3342,6 +3342,8 @@ target = "/var/log/x.log"
                 ("linux-suricata-eve", "fact_not_collected"),
                 // 覆盖网全流量面（知识库 0.18.0 起）：单元带 `min_agentd_version = "0.61.1"`，
                 // 本夹具没上报 agentd 版本 → 在派下之前就被裁掉（与容器指标同一种姿态）。
+                // 内网关注面（知识库 0.20.0 起，issue #68）同理，要求 agentd 0.67.0。
+                ("linux-internal-flow", "agent_too_old"),
                 ("linux-overlay-flow", "agent_too_old"),
                 // `linux-flow`（`linux-host-flow`）自知识库 0.15.0 起是 active：不再出现在排除名单里，
                 // 它已经作为 `NetworkFlow` 面展开（见上面 `works` 的期望）。
@@ -4790,6 +4792,27 @@ target = "/var/log/x.log"
             assert!(
                 !is_collectable_source(COLLECT_LOGS, "InterfaceFlow", target),
                 "{target} 不该被当作可执行来源"
+            );
+        }
+    }
+
+    /// #68 内网关注来源同理：升 `wist-contracts` 到 0.18.2 后网关零代码改动就能识别，
+    /// target 语法（`rule` / `cidr` / `port` / `iface`）仍由契约解析器把关。
+    #[test]
+    fn accepts_the_internal_flow_plane_from_the_contracts_vocabulary() {
+        use wist_contracts::work::capability::COLLECT_LOGS;
+
+        assert!(is_known_source_kind("InternalFlow"));
+        assert!(is_collectable_source(
+            COLLECT_LOGS,
+            "InternalFlow",
+            "rule:internal-watch|cidr:10.0.0.0/8|port:22|iface:eth0"
+        ));
+        // 非法 target 由契约拒：`auto` / `platform` 没有规则语义；缺 rule / 缺 cidr 也不行。
+        for target in ["auto", "platform", "", "rule:r1", "cidr:10.0.0.0/8"] {
+            assert!(
+                !is_collectable_source(COLLECT_LOGS, "InternalFlow", target),
+                "{target:?} 不该被当作可执行来源"
             );
         }
     }

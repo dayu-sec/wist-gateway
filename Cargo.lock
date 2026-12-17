@@ -3565,9 +3565,9 @@ dependencies = [
 
 [[package]]
 name = "wist-contracts"
-version = "0.18.0"
+version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97732726d32449d36557e6fb3d726fc716cb3eb69b0c3461d1ab256cef0f4cbb"
+checksum = "9cdfbe89fe67fc38c9ed880e14e5787e0d10fa44f47a14f85446054f6b8bd427"
 dependencies = [
  "jumo-derive",
  "serde",
@@ -3598,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "wist-gateway"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "async-trait",
  "axum",

@@ -2,7 +2,7 @@
 
 [package]
 name = "wist-gateway"
-version = "0.81.0" #@gxl:set(version)
+version = "0.82.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -23,7 +23,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 rustls-pki-types = "1"
 rustls-webpki = "0.103"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-wist-contracts = { version = "0.18" }
+wist-contracts = { version = "0.18.2" }
 # 本地联调：指向 ../wist-contracts 时解开下一行（与上面二选一）
 #wist-contracts = { version = "0.12", path = "../wist-contracts" }
 # 控制面 wire 类型（enrollment / agent_status / gateway / work / agent_uplink 都在这一层）。
@@ -128,6 +128,8 @@ tower = { version = "0.5", features = ["util"] }
 # 2026-12-11（issue #61 第二轮）：`InterfaceFlow:platform`（网卡按主机指定）—— contracts
 # **0.17.6 已发布**，patch 已切回 registry（保留注释，否则 CI 报
 # `patch location ... does not contain packages`）。
+# 2026-12-17（#68 / initiator v2）：`InternalFlow` / `wist.internal_flow/v1` /
+# `wist.host_flow/v2` 是 contracts **0.18.2** 的新增内容（已发布），patch 保持注释。
 # wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }
 # wist-metrics = { path = "../wist-metrics" }

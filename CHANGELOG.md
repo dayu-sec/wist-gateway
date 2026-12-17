@@ -3,6 +3,13 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.82.0-alpha] - 2026-12-17
+
+**依赖 `wist-contracts 0.18.2`：来源词表直接复用契约，识别 `InternalFlow` 内网关注来源（#68）。**
+
+- 网关零代码改动即可装载/派发 `InternalFlow` 来源与
+  `rule:<id>|cidr:<cidr>[|port:<n>][|iface:<name>]` target 语法；新增词汇表/可采集性测试钉住行为。
+
 ## [0.81.0-alpha] - 2026-12-17
 
 **调查面词表补齐 `process` 与 Windows 专用的 `sessions` / `packages`（issue #6）。**
