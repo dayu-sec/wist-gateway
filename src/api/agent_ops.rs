@@ -119,6 +119,25 @@ pub async fn submit_agent_status(
                     exec_capabilities: input.exec_capabilities.clone(),
                 },
             );
+            // 迁出通道能力：事实抽取（与调查能力同口径，`None` 不清上一次的值）。
+            if input.fact_extraction_capabilities.is_some() {
+                state.runtime_plane.record_fact_extraction_capabilities(
+                    &agent.agent_id,
+                    input.fact_extraction_capabilities.as_ref(),
+                );
+            }
+            if input.self_check_capabilities.is_some() {
+                state.runtime_plane.record_self_check_capabilities(
+                    &agent.agent_id,
+                    input.self_check_capabilities.as_ref(),
+                );
+            }
+            if input.watch_flow_capabilities.is_some() {
+                state.runtime_plane.record_watch_flow_capabilities(
+                    &agent.agent_id,
+                    input.watch_flow_capabilities.as_ref(),
+                );
+            }
             // 机器画像回填（机器名 / node_id / 网卡地址）：凭证书首触重建登记时是空的，靠这里补齐。
             // 与心跳同口径：只写内存（重启后靠库里的上次已知值垫着）。
             if let Some(profile) = input.machine_profile.as_ref() {

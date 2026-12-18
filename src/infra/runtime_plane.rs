@@ -137,6 +137,48 @@ impl RuntimePlane {
         }
     }
 
+    /// 记录自检能力（迁出通道）；`None` 不清上一次的值（与其它能力同口径）。
+    pub fn record_self_check_capabilities(
+        &self,
+        agent_id: &str,
+        capabilities: Option<&wist_contracts::capability_report::SelfCheckCapabilities>,
+    ) {
+        let Some(capabilities) = capabilities else {
+            return;
+        };
+        let mut agents = self.agents.write().unwrap_or_else(|err| err.into_inner());
+        let runtime = agents.entry(agent_id.to_string()).or_default();
+        runtime.reported.self_check_capabilities = Some(capabilities.clone());
+    }
+
+    /// 记录事实抽取能力（迁出通道）；`None` 不清上一次的值（与其它能力同口径）。
+    pub fn record_fact_extraction_capabilities(
+        &self,
+        agent_id: &str,
+        capabilities: Option<&wist_contracts::capability_report::FactExtractionCapabilities>,
+    ) {
+        let Some(capabilities) = capabilities else {
+            return;
+        };
+        let mut agents = self.agents.write().unwrap_or_else(|err| err.into_inner());
+        let runtime = agents.entry(agent_id.to_string()).or_default();
+        runtime.reported.fact_extraction_capabilities = Some(capabilities.clone());
+    }
+
+    /// 记录限时观测能力（迁出通道）；`None` 不清上一次的值（与其它能力同口径）。
+    pub fn record_watch_flow_capabilities(
+        &self,
+        agent_id: &str,
+        capabilities: Option<&wist_contracts::capability_report::WatchFlowCapabilities>,
+    ) {
+        let Some(capabilities) = capabilities else {
+            return;
+        };
+        let mut agents = self.agents.write().unwrap_or_else(|err| err.into_inner());
+        let runtime = agents.entry(agent_id.to_string()).or_default();
+        runtime.reported.watch_flow_capabilities = Some(capabilities.clone());
+    }
+
     /// 记录机器画像（旧实现里 `record_agent_machine_profile` 的那段 SQL：空值不清）。
     pub fn record_machine_profile(&self, update: &AgentMachineProfileUpdate<'_>) {
         let mut agents = self.agents.write().unwrap_or_else(|err| err.into_inner());
@@ -229,6 +271,15 @@ impl RuntimePlane {
         }
         if reported.investigation_capabilities.is_some() {
             agent.investigation_capabilities = reported.investigation_capabilities.clone();
+        }
+        if reported.fact_extraction_capabilities.is_some() {
+            agent.fact_extraction_capabilities = reported.fact_extraction_capabilities.clone();
+        }
+        if reported.self_check_capabilities.is_some() {
+            agent.self_check_capabilities = reported.self_check_capabilities.clone();
+        }
+        if reported.watch_flow_capabilities.is_some() {
+            agent.watch_flow_capabilities = reported.watch_flow_capabilities.clone();
         }
         if reported.exec_capabilities.is_some() {
             agent.exec_capabilities = reported.exec_capabilities.clone();

@@ -639,6 +639,10 @@ fn agent_from_row(row: &SqliteRow) -> StoreResult<StoredAgentRegistration> {
         investigation_capabilities: deserialize_investigation_capabilities(
             investigation_capabilities,
         ),
+        // 迁移期：运行态在内存（`runtime_plane::overlay` 填）；库表不新增列（与其它运行态同口径）。
+        fact_extraction_capabilities: None,
+        self_check_capabilities: None,
+        watch_flow_capabilities: None,
         exec_capabilities: deserialize_exec_capabilities(exec_capabilities),
     })
 }

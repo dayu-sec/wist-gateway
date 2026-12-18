@@ -12,6 +12,7 @@ use axum::{
 use crate::app::knowledge::LoadedKnowledge;
 use crate::app::metrics_registry::RegistrySource;
 use crate::infra::{AdminConfig, AgentCa, LocalPeers, Store};
+use wist_contracts::agent_channel::{FACT_EXTRACT_SEGMENT, SELF_CHECK_SEGMENT, WATCH_FLOW_SEGMENT};
 
 mod admin_auth;
 mod admin_ops;
@@ -39,13 +40,18 @@ mod approver_install;
 mod approver_package;
 // NOTE(hand-added): 执行结果的管理面读取（agentd 上报的 `ReportActionResult` 落库后从这里取）。
 mod action_results;
+// NOTE(hand-added): 迁出通道（自检 / 限时观测 / 事实抽取）的公共装配。
+mod agent_channel;
 // NOTE(hand-added): 响应授权单（时间窗授权）。与 `action_approval` 并列的第二条授权来源：
 // 窗口内满足风险上限的动作可免逐次审批。见 api/response_grants.rs。
+mod facts;
 mod install;
 mod investigations;
 /// 命令队列（只读）：agentd 待执行 / 执行中 / 已回执，含来源（中心下发 / 页面发起）。
 mod queue;
 mod response_grants;
+mod self_check;
+mod watch_flow;
 // NOTE(hand-added): 安装包的拉取/本地缓存（管理面设置来源地址后网关先拉到本地，
 // 之后统一从网关分发）。对应 jumo 模型 WistGatewayManagementInterface 的
 // AdminSetAgentInstallPackageAddress 与 AgentInstallPackageAddress；新路由未变，
@@ -186,6 +192,9 @@ use custom_log_sources::{
 use data_plane::{
     list_data_plane_files, list_data_plane_outputs, read_data_plane_file, tail_data_plane_output,
 };
+use facts::{
+    gateway_launch_agent_fact_extraction, get_agent_fact_extraction, launch_agent_fact_extraction,
+};
 use flow_interface::{
     delete_agent_flow_interface, put_agent_flow_interface, view_agent_flow_interface,
 };
@@ -221,7 +230,9 @@ use rollout_ops::{
     advance_rollout_plan, approve_rollout_plan, create_rollout_plan, list_rollout_plans,
     retry_rollout_plan, view_rollout_plan,
 };
+use self_check::{gateway_launch_agent_self_check, get_agent_self_check, launch_agent_self_check};
 use version::gateway_version;
+use watch_flow::{gateway_launch_agent_watch_flow, get_agent_watch_flow, launch_agent_watch_flow};
 
 pub mod work_expiry;
 pub use work_expiry::{
@@ -465,6 +476,20 @@ pub fn router_with_state(state: ApiState) -> Router {
             "/api/v1/gateway/agents/{agent_id}/investigations",
             post(gateway_launch_agent_investigation),
         )
+        // NOTE(hand-added): 中心下发三条迁出通道（环回；gwlinkd → 网关）。与 admin 端点共用内核，
+        // 差别是 `command_id` 由中心铸、审计来源为 `center`。
+        .route(
+            &format!("/api/v1/gateway/agents/{{agent_id}}/{SELF_CHECK_SEGMENT}"),
+            post(gateway_launch_agent_self_check),
+        )
+        .route(
+            &format!("/api/v1/gateway/agents/{{agent_id}}/{WATCH_FLOW_SEGMENT}"),
+            post(gateway_launch_agent_watch_flow),
+        )
+        .route(
+            &format!("/api/v1/gateway/agents/{{agent_id}}/{FACT_EXTRACT_SEGMENT}"),
+            post(gateway_launch_agent_fact_extraction),
+        )
         // NOTE(hand-added): 接入请求通道（环回；CR-003）。见上方 `mod link_request` 说明。
         .route(
             "/api/v1/gateway/link-request",
@@ -627,6 +652,24 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/agents/{agent_id}/investigations/grant",
             put(set_agent_investigation_grant).delete(reset_agent_investigation_grant),
+        )
+        // NOTE(hand-added): 事实抽取通道（`kind = extract_fact`）：下发 / 查最近一次。
+        // 产出 `ProcessExtendedFact` 走数据面 DSNAP，不进调查报告与证据服务。
+        .route(
+            &format!("/api/v1/admin/agents/{{agent_id}}/{FACT_EXTRACT_SEGMENT}"),
+            get(get_agent_fact_extraction).post(launch_agent_fact_extraction),
+        )
+        // NOTE(hand-added): 自检通道（`kind = diagnose`）：agent 自身配置/身份/服务/连通。
+        // 报告 schema `wist.selfcheck.agent/v1`，证据 kind `agent_diagnose_report`。
+        .route(
+            &format!("/api/v1/admin/agents/{{agent_id}}/{SELF_CHECK_SEGMENT}"),
+            get(get_agent_self_check).post(launch_agent_self_check),
+        )
+        // NOTE(hand-added): 限时观测通道（`kind = watch_flow`）：临时 WatchFlow 会话。
+        // 结束摘要 schema `wist.watchflow.report/v1`，证据 kind `watch_flow_report`。
+        .route(
+            &format!("/api/v1/admin/agents/{{agent_id}}/{WATCH_FLOW_SEGMENT}"),
+            get(get_agent_watch_flow).post(launch_agent_watch_flow),
         )
         // NOTE(hand-added): 下发一条 ActionPlan（`kind = action_plan`）。只投递不审批；
         // 本地终审在 agentd（结构 / 过期 / 目标 / 能力 / 审批）——见 api/action_plans.rs。

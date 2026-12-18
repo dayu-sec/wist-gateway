@@ -188,6 +188,15 @@ pub struct StoredAgentRegistration {
     /// **不可用**处理：调查是一次性只读操作，发一条注定被回 `unsupported` 的命令没有价值。
     pub investigation_capabilities:
         Option<wist_contracts::capability_report::InvestigationCapabilities>,
+    /// 最近一次上报的**事实抽取能力**（迁出通道：`extract_fact` → `fact_kind=process`）。
+    ///
+    /// `None` = 旧版本 agentd 没报 / 重启后还没新上报（运行态在内存，与其它能力同口径）。
+    pub fact_extraction_capabilities:
+        Option<wist_contracts::capability_report::FactExtractionCapabilities>,
+    /// 最近一次上报的**自检能力**（迁出通道：`diagnose` → `command_kind=diagnose`）。
+    pub self_check_capabilities: Option<wist_contracts::capability_report::SelfCheckCapabilities>,
+    /// 最近一次上报的**限时观测能力**（迁出通道：`flow-watch` → `command_kind=watch_flow`）。
+    pub watch_flow_capabilities: Option<wist_contracts::capability_report::WatchFlowCapabilities>,
     /// 最近一次上报的**执行能力**（能跑哪些 opcode、支持哪些执行 profile）。
     ///
     /// 与 `investigation_capabilities` 同口径：`None` = 还没报过（E2 之前的 agentd），

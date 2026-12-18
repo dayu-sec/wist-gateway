@@ -55,12 +55,14 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wist_contracts::capability_report::InvestigationCapabilities;
+use wist_contracts::command_id::{command_id_error, valid_command_id};
 use wist_control::AgentInvestigationEntry;
 use wist_control::AgentInvestigationTask;
 use wist_control::types::DateTime;
 
 use super::admin_auth::{admin_actor, require_admin_bearer};
 use super::admin_ops::agent_not_found_response;
+use super::agent_channel::launch_request_pair;
 use super::agent_ops::PENDING_COMMAND_TTL_MS;
 use super::{ApiError, ApiState, codes, rate_limit};
 use crate::infra::{StoredAgentCommand, StoredInvestigationGrant};
@@ -71,31 +73,30 @@ use crate::infra::{StoredAgentCommand, StoredInvestigationGrant};
 /// 两处字面量迟早会漂（漂了以后只会在回执侧表现为一条没人认的 kind）。
 const INVESTIGATE_KIND: &str = wist_api::status::command_kind::INVESTIGATE;
 
-/// 调查题目词表（与 agentd `investigate::TOPICS` 同源口径：只增不改名）。
+/// 调查题目词表：直接引用 `wist-contracts` 注册表（不再手写第二份）。
 ///
-/// 新增题目=两侧一起加：这里加 id，agentd 加实现；**不要在网关猜一个题目下发**
-/// （agentd 对不认识的题目回 `failed`，页面会看到一条没法解释的失败）。
-const TOPICS: &[&str] = &[
-    "disk",
-    "load",
-    "accounts",
-    "persistence",
-    // 会话面（Windows）：此刻有谁在这台机器上、从哪进来的。
-    "sessions",
-    // 软件清单（Windows：Win32 注册表 + Appx + Get-HotFix）。
-    "packages",
-    "exposure",
-    "telemetry-health",
-    // 全量本机诊断（`wist-agentd diagnose` 的检查搬成调查）：本机文件才看得见的东西
-    // （服务定义 / spool 积压 / 流采集计数）在这里一次性看全。
-    "diagnose",
-    // 登录历史（wtmp / btmp / lastlog / utmp）：成功/失败登录、最后登录、当前会话。
-    "logins",
-    // 进程面：agentd 产出进程扩展事实（`wist.extfact.process/v1`）合并进 Atlas 进程视图。
-    "process",
-    // 限时流量观测（WatchFlow）：按规则在一段时间内采内网会话，到期自动停止。
-    "flow-watch",
-];
+/// `sessions` / `packages` / `diagnose` / `process` / `flow-watch` 已迁出到各自通道：
+/// 下发返回 `investigation_topic_moved` 并指向新端点。
+const TOPICS: &[&str] = wist_contracts::investigation::INVESTIGATION_TOPIC_IDS;
+
+/// 已迁出调查通道的旧题面 → 新入口提示（下发时显式返回 `investigation_topic_moved`）。
+fn moved_topic_hint(topic: &str) -> Option<String> {
+    let channel_endpoint = |segment: &str| format!("/api/v1/admin/agents/{{agent_id}}/{segment}");
+    match topic {
+        "diagnose" => Some(channel_endpoint(
+            wist_contracts::agent_channel::SELF_CHECK_SEGMENT,
+        )),
+        "sessions" => Some("discovery aspect session（主机清单）".to_string()),
+        "packages" => Some("discovery aspect package（主机清单）".to_string()),
+        "flow-watch" => Some(channel_endpoint(
+            wist_contracts::agent_channel::WATCH_FLOW_SEGMENT,
+        )),
+        "process" => Some(channel_endpoint(
+            wist_contracts::agent_channel::FACT_EXTRACT_SEGMENT,
+        )),
+        _ => None,
+    }
+}
 
 /// 报告目录的**缺省**位置（与 `business.d/agent_ivsrep.toml` 的 `base` 对齐）。
 ///
@@ -122,88 +123,43 @@ const MAX_QUEUED_INVESTIGATIONS: usize = 3;
 
 // ── 下发 ─────────────────────────────────────────────────────────────────
 
-/// 一次调查请求（`topic` 缺省 = `disk`；其余字段缺省由题目自己定）。
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LaunchInvestigationRequest {
-    #[serde(default)]
-    pub topic: Option<String>,
-    /// 扫描根（绝对路径）。`None` = 由题目挑（磁盘题：最紧张的文件系统挂载点）。
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub top: Option<u32>,
-    #[serde(default)]
-    pub min_size: Option<u64>,
-    #[serde(default)]
-    pub depth: Option<u32>,
-    #[serde(default)]
-    pub max_seconds: Option<u64>,
-    /// `logins`：只看该 unix 秒（含）之后的事件。
-    #[serde(default)]
-    pub since: Option<u64>,
-    /// `logins`：每节最多返回多少条（1..=200，与 agentd 的 MAX_LIMIT 同值）。
-    #[serde(default)]
-    pub limit: Option<u32>,
-    /// `logins`：只看命中的来源（IP 或 CIDR）。
-    #[serde(default)]
-    pub source: Option<String>,
-    /// `flow-watch`：观测时长（秒，1..=1800；缺省 600）。
-    #[serde(default)]
-    pub duration_seconds: Option<u64>,
-    /// `flow-watch`：关注网段（缺省 RFC1918 + IPv6 ULA）。
-    #[serde(default)]
-    pub cidrs: Option<Vec<String>>,
-    /// `flow-watch`：关注端口（缺省常见横向移动端口）。
-    #[serde(default)]
-    pub ports: Option<Vec<u16>>,
-    /// `flow-watch`：限定网卡名（缺省全部物理网卡）。
-    #[serde(default)]
-    pub ifname: Option<String>,
-}
-
-/// 中心下发（gateway-plane）的一次调查：admin 请求体 + 中心铸的 `command_id`。
-///
-/// 单独一个类型而不是给 [`LaunchInvestigationRequest`] 加字段：admin 端点**不允许**
-/// 调用方指定 id（它自己铸号），同一个结构体“既收又不理”会让「这条 id 是谁的」说不清。
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GatewayLaunchInvestigationRequest {
-    /// 中心铸的号（`cmd_…`）。缺省 = 网关自己铸（与 admin 同口径）。
-    #[serde(default)]
-    pub command_id: Option<String>,
-    /// 审计用来源（`center:<actor>`）；缺省 `center`。
-    #[serde(default)]
-    pub requested_by: Option<String>,
-    #[serde(default)]
-    pub topic: Option<String>,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub top: Option<u32>,
-    #[serde(default)]
-    pub min_size: Option<u64>,
-    #[serde(default)]
-    pub depth: Option<u32>,
-    #[serde(default)]
-    pub max_seconds: Option<u64>,
-    #[serde(default)]
-    pub since: Option<u64>,
-    #[serde(default)]
-    pub limit: Option<u32>,
-    #[serde(default)]
-    pub source: Option<String>,
-    #[serde(default)]
-    pub duration_seconds: Option<u64>,
-    #[serde(default)]
-    pub cidrs: Option<Vec<String>>,
-    #[serde(default)]
-    pub ports: Option<Vec<u16>>,
-    #[serde(default)]
-    pub ifname: Option<String>,
-    /// 在飞时怎么办：缺省 `reject`；`queue` = 排进 FIFO 等待队列（不取代在飞那条）。
-    #[serde(default)]
-    pub on_busy: Option<String>,
+launch_request_pair! {
+    attrs: #[derive(Debug, Default, Deserialize)] #[serde(deny_unknown_fields)],
+    launch:
+        /// 一次调查请求（`topic` 缺省 = `disk`；其余字段缺省由题目自己定）。
+        LaunchInvestigationRequest,
+    gateway:
+        /// 中心下发（gateway-plane）的一次调查：admin 请求体 + 中心铸的 `command_id`。
+        GatewayLaunchInvestigationRequest,
+    common: {
+        #[serde(default)]
+        pub topic: Option<String>,
+        /// 扫描根（绝对路径）。`None` = 由题目挑（磁盘题：最紧张的文件系统挂载点）。
+        #[serde(default)]
+        pub path: Option<String>,
+        #[serde(default)]
+        pub top: Option<u32>,
+        #[serde(default)]
+        pub min_size: Option<u64>,
+        #[serde(default)]
+        pub depth: Option<u32>,
+        #[serde(default)]
+        pub max_seconds: Option<u64>,
+        /// `logins`：只看该 unix 秒（含）之后的事件。
+        #[serde(default)]
+        pub since: Option<u64>,
+        /// `logins`：每节最多返回多少条（1..=200，与 agentd 的 MAX_LIMIT 同值）。
+        #[serde(default)]
+        pub limit: Option<u32>,
+        /// `logins`：只看命中的来源（IP 或 CIDR）。
+        #[serde(default)]
+        pub source: Option<String>,
+    },
+    extra: {
+        /// 在飞时怎么办：缺省 `reject`；`queue` = 排进 FIFO 等待队列（不取代在飞那条）。
+        #[serde(default)]
+        pub on_busy: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,48 +169,15 @@ enum OnBusy {
 }
 
 fn parse_on_busy(raw: Option<&str>) -> Result<OnBusy, Box<ApiError>> {
-    match raw.map(str::trim) {
-        None | Some("reject") => Ok(OnBusy::Reject),
-        Some("queue") => Ok(OnBusy::Queue),
-        Some(other) => Err(Box::new(ApiError::bad_request(
+    match wist_contracts::investigation::normalize_investigation_on_busy(raw) {
+        Ok(None) | Ok(Some("reject")) => Ok(OnBusy::Reject),
+        Ok(Some("queue")) => Ok(OnBusy::Queue),
+        Ok(Some(_)) => unreachable!("contracts 的 on_busy 闭集只包含 reject / queue"),
+        Err(message) => Err(Box::new(ApiError::bad_request(
             codes::INVESTIGATION_BAD_PARAMS,
-            format!("unknown on_busy {other:?} (known: reject, queue)"),
+            message,
         ))),
     }
-}
-
-impl GatewayLaunchInvestigationRequest {
-    fn into_launch(self) -> LaunchInvestigationRequest {
-        LaunchInvestigationRequest {
-            topic: self.topic,
-            path: self.path,
-            top: self.top,
-            min_size: self.min_size,
-            depth: self.depth,
-            max_seconds: self.max_seconds,
-            since: self.since,
-            limit: self.limit,
-            source: self.source,
-            duration_seconds: self.duration_seconds,
-            cidrs: self.cidrs,
-            ports: self.ports,
-            ifname: self.ifname,
-        }
-    }
-}
-
-/// 中心铸号的长度上限（与中心侧校验同一个数）。
-const MAX_COMMAND_ID_BYTES: usize = 80;
-
-/// `command_id` 合法性：非空、≤ 80 字节、`[A-Za-z0-9_.:-]`。
-///
-/// 它会被当作证据库的索引键与对象路径的一段：可以宽，但不能带 `/`、空白或控制字符。
-fn valid_command_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_COMMAND_ID_BYTES
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
 }
 
 /// 同一个 id 二次到达时比参数：解析失败就退回字面比较（不因脏数据把它当成“不一致”）。
@@ -274,6 +197,12 @@ fn same_params(left: &str, right: &str) -> bool {
 /// 允许集（`[investigations] allowed_topics`）对一遍。
 fn build_params(request: &LaunchInvestigationRequest) -> Result<(String, String), Box<ApiError>> {
     let topic = request.topic.as_deref().unwrap_or("disk").trim();
+    if let Some(target) = moved_topic_hint(topic) {
+        return Err(Box::new(ApiError::bad_request(
+            codes::INVESTIGATION_TOPIC_MOVED,
+            format!("investigation topic {topic:?} moved to {target}"),
+        )));
+    }
     if !TOPICS.contains(&topic) {
         return Err(Box::new(ApiError::bad_request(
             codes::INVESTIGATION_UNKNOWN_TOPIC,
@@ -281,6 +210,28 @@ fn build_params(request: &LaunchInvestigationRequest) -> Result<(String, String)
                 "unknown investigation topic {topic:?} (known: {})",
                 TOPICS.join(", ")
             ),
+        )));
+    }
+    // 参数按题面 `params` 元数据校验：跨题 / 未知参数直接 400，不静默透传。
+    let present = [
+        ("path", request.path.is_some()),
+        ("top", request.top.is_some()),
+        ("min_size", request.min_size.is_some()),
+        ("depth", request.depth.is_some()),
+        ("max_seconds", request.max_seconds.is_some()),
+        ("since", request.since.is_some()),
+        ("limit", request.limit.is_some()),
+        ("source", request.source.is_some()),
+    ];
+    if let Err(detail) = wist_contracts::investigation::validate_investigation_params(
+        topic,
+        present
+            .into_iter()
+            .filter_map(|(name, given)| given.then_some(name)),
+    ) {
+        return Err(Box::new(ApiError::bad_request(
+            codes::INVESTIGATION_BAD_PARAMS,
+            detail,
         )));
     }
     let mut params = serde_json::Map::new();
@@ -302,18 +253,26 @@ fn build_params(request: &LaunchInvestigationRequest) -> Result<(String, String)
         }
         params.insert("path".to_string(), Value::String(path.to_string()));
     }
+    use wist_contracts::investigation::{
+        INVESTIGATION_MAX_DEPTH, INVESTIGATION_MAX_LIMIT, INVESTIGATION_MAX_SECONDS,
+        INVESTIGATION_MAX_TOP,
+    };
     if let Some(top) = request.top {
-        params.insert("top".to_string(), Value::from(top.clamp(1, 50)));
+        params.insert(
+            "top".to_string(),
+            Value::from(top.clamp(1, INVESTIGATION_MAX_TOP)),
+        );
     }
     if let Some(depth) = request.depth {
-        params.insert("depth".to_string(), Value::from(depth.clamp(1, 64)));
+        params.insert(
+            "depth".to_string(),
+            Value::from(depth.clamp(1, INVESTIGATION_MAX_DEPTH)),
+        );
     }
     if let Some(max_seconds) = request.max_seconds {
-        // 与 agentd 的 `MAX_SCAN_SECONDS` 同值：磁盘调查在真实机器上（几百万条）
-        // 需要几分钟才能扫完，夹到 30s 等于“永远给不出完整答案”。
         params.insert(
             "max_seconds".to_string(),
-            Value::from(max_seconds.clamp(1, 300)),
+            Value::from(max_seconds.clamp(1, INVESTIGATION_MAX_SECONDS)),
         );
     }
     if let Some(min_size) = request.min_size {
@@ -323,116 +282,22 @@ fn build_params(request: &LaunchInvestigationRequest) -> Result<(String, String)
         params.insert("since".to_string(), Value::from(since));
     }
     if let Some(limit) = request.limit {
-        params.insert("limit".to_string(), Value::from(limit.clamp(1, 200)));
+        params.insert(
+            "limit".to_string(),
+            Value::from(limit.clamp(1, INVESTIGATION_MAX_LIMIT)),
+        );
     }
     if let Some(source) = request.source.as_deref() {
-        let source = source.trim();
-        if source.is_empty() || !is_source_ip_or_cidr(source) {
-            return Err(Box::new(ApiError::bad_request(
-                codes::INVESTIGATION_BAD_PARAMS,
-                format!("source must be an IP address or CIDR (e.g. 10.0.0.0/24): {source:?}"),
-            )));
-        }
-        params.insert("source".to_string(), Value::String(source.to_string()));
-    }
-    if topic == "flow-watch" {
-        let cidrs: Vec<String> = request
-            .cidrs
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .collect();
-        let ports = request.ports.clone().unwrap_or_default();
-        let ifname = request
-            .ifname
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        if request
-            .cidrs
-            .as_ref()
-            .is_some_and(|values| values.iter().any(|v| v.trim().is_empty()))
-        {
-            return Err(Box::new(ApiError::bad_request(
-                codes::INVESTIGATION_BAD_PARAMS,
-                "cidrs must not contain blank items",
-            )));
-        }
-        if let Some(ifname) = request.ifname.as_deref()
-            && ifname.trim().is_empty()
-        {
-            return Err(Box::new(ApiError::bad_request(
-                codes::INVESTIGATION_BAD_PARAMS,
-                "ifname must not be blank",
-            )));
-        }
-        // 以占位 rule id 拼成 WatchFlow target，复用契约解析器做 CIDR/端口/网卡校验。
-        let mut target = vec!["rule:flow-watch".to_string()];
-        for cidr in &cidrs {
-            target.push(format!("cidr:{cidr}"));
-        }
-        if cidrs.is_empty() {
-            // 缺省网段由 agentd 补；这里只为校验 ports/ifname 格式。
-            target.push("cidr:10.0.0.0/8".to_string());
-        }
-        for port in &ports {
-            target.push(format!("port:{port}"));
-        }
-        if let Some(ifname) = ifname.as_deref() {
-            target.push(format!("iface:{ifname}"));
-        }
-        wist_contracts::watch_flow_rule::parse_watch_flow_target(&target.join("|")).map_err(
-            |err| {
+        let source = wist_contracts::investigation::normalize_investigation_source(source)
+            .map_err(|detail| {
                 Box::new(ApiError::bad_request(
                     codes::INVESTIGATION_BAD_PARAMS,
-                    format!("invalid flow-watch rule: {}", err.as_message()),
+                    detail,
                 ))
-            },
-        )?;
-        if let Some(duration) = request.duration_seconds {
-            params.insert(
-                "duration_seconds".to_string(),
-                Value::from(duration.clamp(1, 1800)),
-            );
-        }
-        if !cidrs.is_empty() {
-            params.insert("cidrs".to_string(), serde_json::json!(cidrs));
-        }
-        if !ports.is_empty() {
-            params.insert("ports".to_string(), serde_json::json!(ports));
-        }
-        if let Some(ifname) = ifname {
-            params.insert("ifname".to_string(), Value::String(ifname));
-        }
+            })?;
+        params.insert("source".to_string(), Value::String(source));
     }
     Ok((Value::Object(params).to_string(), topic.to_string()))
-}
-
-/// `logins` 的 `source` 参数：IP 或 CIDR（与 agentd 同口径）。
-fn is_source_ip_or_cidr(text: &str) -> bool {
-    let (address, prefix) = match text.split_once('/') {
-        Some((address, prefix)) => (address, Some(prefix)),
-        None => (text, None),
-    };
-    let Ok(address) = address.parse::<std::net::IpAddr>() else {
-        return false;
-    };
-    let Some(prefix) = prefix else {
-        return true;
-    };
-    if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    let Ok(prefix) = prefix.parse::<u16>() else {
-        return false;
-    };
-    match address {
-        std::net::IpAddr::V4(_) => prefix <= 32,
-        std::net::IpAddr::V6(_) => prefix <= 128,
-    }
 }
 
 /// 本网关**允许**触发的工作面（配置 ∩ 词表）。
@@ -1065,25 +930,19 @@ pub async fn gateway_launch_agent_investigation(
         return response;
     }
     let request = body.map(|Json(request)| request).unwrap_or_default();
-    let command_id = match request.command_id.as_deref().map(str::trim) {
-        None => None,
-        Some(id) if valid_command_id(id) => Some(id.to_string()),
-        Some(id) => {
-            return ApiError::bad_request(
-                codes::INVESTIGATION_BAD_PARAMS,
-                format!(
-                    "invalid command_id {id:?}: 1..={MAX_COMMAND_ID_BYTES} bytes of [A-Za-z0-9_.:-]"
-                ),
-            )
-            .into_response();
-        }
-    };
     let on_busy = match parse_on_busy(request.on_busy.as_deref()) {
         Ok(on_busy) => on_busy,
         Err(err) => return (*err).into_response(),
     };
-    let requested_by = request.requested_by.clone();
-    let launch = request.into_launch();
+    let (launch, command_id, requested_by) = request.into_parts();
+    let command_id = match command_id.as_deref().map(str::trim) {
+        None => None,
+        Some(id) if valid_command_id(id) => Some(id.to_string()),
+        Some(id) => {
+            return ApiError::bad_request(codes::INVESTIGATION_BAD_PARAMS, command_id_error(id))
+                .into_response();
+        }
+    };
     match launch_investigation(
         &state,
         &agent_id,
@@ -2153,7 +2012,7 @@ mod tests {
             r#"{"topic":"logins","since":1800000000,"limit":20,"source":"10.0.0.0/24"}"#,
         )
         .expect("request");
-        let launch = request.into_launch();
+        let (launch, _, _) = request.into_parts();
         assert_eq!(launch.since, Some(1_800_000_000));
         assert_eq!(launch.limit, Some(20));
         assert_eq!(launch.source.as_deref(), Some("10.0.0.0/24"));
@@ -2165,59 +2024,71 @@ mod tests {
         assert_eq!(value["source"], "10.0.0.0/24");
     }
 
+    /// D5：参数按题强类型 —— 跨题 / 未知参数一律拒绝，不能透传给 agentd。
     #[test]
-    fn flow_watch_params_are_validated_and_clamped() {
-        let (params, topic) = build_params(&LaunchInvestigationRequest {
-            topic: Some("flow-watch".to_string()),
-            duration_seconds: Some(9999),
-            cidrs: Some(vec![
-                "10.0.0.0/8".to_string(),
-                " 192.168.0.0/16 ".to_string(),
-            ]),
-            ports: Some(vec![22, 3389]),
-            ifname: Some("eth0".to_string()),
-            ..Default::default()
-        })
-        .expect("flow-watch params");
-        assert_eq!(topic, "flow-watch");
-        let value: Value = serde_json::from_str(&params).expect("json");
-        assert_eq!(value["duration_seconds"], 1800);
-        assert_eq!(
-            value["cidrs"],
-            serde_json::json!(["10.0.0.0/8", "192.168.0.0/16"])
-        );
-        assert_eq!(value["ports"], serde_json::json!([22, 3389]));
-        assert_eq!(value["ifname"], "eth0");
-
-        // 缺省参数（全部省略）也要能下发：默认网段/端口由 agentd 补。
-        let (params, _) = build_params(&LaunchInvestigationRequest {
-            topic: Some("flow-watch".to_string()),
-            ..Default::default()
-        })
-        .expect("flow-watch defaults");
-        let value: Value = serde_json::from_str(&params).expect("json");
-        assert_eq!(value["topic"], "flow-watch");
-        assert!(value.get("cidrs").is_none());
-
-        for bad in [
-            LaunchInvestigationRequest {
-                topic: Some("flow-watch".to_string()),
-                cidrs: Some(vec!["10.0.0.1/8".to_string()]),
-                ..Default::default()
-            },
-            LaunchInvestigationRequest {
-                topic: Some("flow-watch".to_string()),
-                ports: Some(vec![0]),
-                ..Default::default()
-            },
-            LaunchInvestigationRequest {
-                topic: Some("flow-watch".to_string()),
-                ifname: Some("auto".to_string()),
-                ..Default::default()
-            },
+    fn cross_topic_and_unknown_params_are_rejected() {
+        for (topic, request) in [
+            (
+                "disk",
+                LaunchInvestigationRequest {
+                    topic: Some("disk".to_string()),
+                    since: Some(1_800_000_000),
+                    ..Default::default()
+                },
+            ),
+            (
+                "logins",
+                LaunchInvestigationRequest {
+                    topic: Some("logins".to_string()),
+                    top: Some(10),
+                    ..Default::default()
+                },
+            ),
+            (
+                "logins",
+                LaunchInvestigationRequest {
+                    topic: Some("logins".to_string()),
+                    path: Some("/var".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "load",
+                LaunchInvestigationRequest {
+                    topic: Some("load".to_string()),
+                    max_seconds: Some(30),
+                    ..Default::default()
+                },
+            ),
         ] {
-            assert!(build_params(&bad).is_err(), "非法 flow-watch 参数应被拒绝");
+            let err = build_params(&request).expect_err("cross-topic params must be rejected");
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{topic}");
+            assert_eq!(err.code(), codes::INVESTIGATION_BAD_PARAMS, "{topic}");
+            let rendered = format!("{err:?}");
+            assert!(rendered.contains(topic), "{rendered}");
         }
+    }
+
+    #[test]
+    fn moved_topics_return_topic_moved_with_the_new_endpoint() {
+        for (topic, endpoint) in [
+            ("diagnose", "self-check"),
+            ("sessions", "discovery"),
+            ("packages", "discovery"),
+            ("flow-watch", "watch-flows"),
+            ("process", "facts/extract"),
+        ] {
+            let hint = moved_topic_hint(topic).unwrap_or_else(|| panic!("{topic} 应有迁移提示"));
+            assert!(hint.contains(endpoint), "{topic}: {hint}");
+            let error = build_params(&LaunchInvestigationRequest {
+                topic: Some(topic.to_string()),
+                ..Default::default()
+            })
+            .expect_err("moved topic must be rejected");
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{topic}");
+            assert_eq!(error.code(), codes::INVESTIGATION_TOPIC_MOVED, "{topic}");
+        }
+        assert!(moved_topic_hint("disk").is_none());
     }
 
     #[test]
@@ -2263,13 +2134,13 @@ mod tests {
     #[test]
     fn new_topics_can_be_narrowed_by_gateway_config() {
         let configured = vec![
-            "process".to_string(),
-            "sessions".to_string(),
-            "packages".to_string(),
+            "logins".to_string(),
+            "accounts".to_string(),
+            "exposure".to_string(),
         ];
         assert_eq!(
             effective_allowed_topics(Some(&configured)),
-            vec!["sessions", "packages", "process"]
+            vec!["accounts", "exposure", "logins"]
         );
     }
 
@@ -2284,14 +2155,9 @@ mod tests {
             "load",
             "accounts",
             "persistence",
-            "sessions",
-            "packages",
             "exposure",
-            "telemetry-health",
-            "diagnose",
             "logins",
-            "process",
-            "flow-watch",
+            "telemetry-health",
         ];
         for topic in expected {
             assert!(TOPICS.contains(&topic), "缺 {topic}: {TOPICS:?}");
@@ -2301,6 +2167,9 @@ mod tests {
             expected.len(),
             "词表多出未登记的题目: {TOPICS:?}"
         );
+        for moved in ["sessions", "packages", "diagnose", "process", "flow-watch"] {
+            assert!(!TOPICS.contains(&moved), "已迁出题目 {moved} 不应还在词表");
+        }
     }
 
     /// 新契约的两个字段必须被保留：`unknown` 计数与 `judged`。

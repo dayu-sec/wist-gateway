@@ -3,6 +3,28 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.85.0-alpha] - 2026-12-18
+
+**调查定义正交化：保留 7 个 `EvidenceTable` 题面，迁出诊断 / 限时观测 / 事实抽取三条独立通道。**
+
+### 新增
+
+- 新增三条迁出通道端点（admin + gateway-plane，环回）：
+  - 自检：`/api/v1/admin/agents/{agent_id}/self-check`（`kind=diagnose`）
+  - 限时观测：`/api/v1/admin/agents/{agent_id}/watch-flows`（`kind=watch_flow`）
+  - 事实抽取：`/api/v1/admin/agents/{agent_id}/facts/extract`（`kind=extract_fact`）
+- 解析并记录 agentd 上报的 `self_check_capabilities` / `watch_flow_capabilities` /
+  `fact_extraction_capabilities`，入队前按能力拒绝。
+
+### 变更
+
+- 调查词表收敛到 7 题：`disk` / `load` / `accounts` / `persistence` / `exposure` /
+  `logins` / `telemetry-health`；`diagnose` / `sessions` / `packages` /
+  `flow-watch` / `process` 返回迁移提示。
+- 按题强类型参数：跨题/未知参数返回 400（`investigation_bad_params`）；
+  `path` 仅 `disk` 可用。
+- 升级依赖 `wist-contracts` / `wist-api` 到 0.20。
+
 ## [0.84.0-alpha] - 2026-12-17
 
 **调查新增限时流量观测题目 `flow-watch`（#68）。**
