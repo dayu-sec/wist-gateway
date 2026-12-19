@@ -615,3 +615,328 @@ pub async fn view_knowledge_locks(
         Err(err) => store_failure("统计工作版本失败", err.display_chain()),
     }
 }
+
+// ── 目录版本对齐：把锁在旧版目录的常驻工作重算到当前生效目录 ─────────────────
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileKnowledgeLocksRequest {
+    /// 只出报告不写库；**缺省 true**（确认后再显式传 `dry_run: false`）。
+    #[serde(default = "reconcile_default_dry_run")]
+    pub dry_run: bool,
+    /// 是否应用「范围扩张」项（缺省 false：保留旧锁、等人确认）。
+    #[serde(default)]
+    pub allow_expand: bool,
+    /// 只处理指定 Agent（缺省 = 全机队）。
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// 只处理指定采集面（缺省 = 全部面）。
+    #[serde(default)]
+    pub family: Option<String>,
+    /// 审计主体（只用于日志留痕）。
+    #[serde(default)]
+    pub requested_by: Option<String>,
+}
+
+fn reconcile_default_dry_run() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+struct KnowledgeLocksReconcileView {
+    active_catalog_version: i64,
+    dry_run: bool,
+    allow_expand: bool,
+    total: usize,
+    applied: usize,
+    same: usize,
+    narrowed: usize,
+    expanded: usize,
+    failed: usize,
+    items: Vec<KnowledgeLockReconcileItem>,
+}
+
+#[derive(Debug, Serialize)]
+struct KnowledgeLockReconcileItem {
+    work_id: String,
+    agent_id: String,
+    family: String,
+    from_catalog_version: i64,
+    to_catalog_version: i64,
+    /// `same` | `narrowed` | `expanded` | `failed`
+    action: &'static str,
+    applied: bool,
+    added_units: Vec<String>,
+    removed_units: Vec<String>,
+    changed_units: Vec<String>,
+    reason: Option<String>,
+}
+
+/// 把锁在旧版目录的常驻工作对齐到当前生效目录版本（`POST …/knowledge/locks:reconcile`）。
+///
+/// 语义（设计 I3 的受控落地）：
+///   * **不静默扩大采集范围**：重算后的 spec 只有「等价」或「收缩」才自动应用；
+///     新增单元/来源、权限升级、规则/来源改写都归为 `expanded`，默认保留旧锁并列出待确认；
+///     确实要应用需显式传 `allow_expand: true`。
+///   * **等价只重贴版本号**：spec 语义一致时只更新 `catalog_version`，不动 `plan_version`、
+///     不 bump `work_sequence`，Agent 无需重新确认。
+///   * **派生失败保留原锁**：无事实、单元被事实裁空、能力不支持、自定义日志面无目录等
+///     都列成 `failed` 并给出原因，不清空、不改写工作。
+///   * 幂等可重入：第二次跑 `total` 只剩仍未对齐的（正常为 0）。
+pub async fn reconcile_knowledge_locks(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Json(input): Json<ReconcileKnowledgeLocksRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let knowledge = state.knowledge();
+    let Some(content) = knowledge.content.clone() else {
+        return ApiError::unavailable(
+            codes::COLLECTION_CONTENT_UNAVAILABLE,
+            "collection content is not loaded: 配置 [content] 三件套后重启网关",
+        )
+        .into_response();
+    };
+    let active_catalog_version = content.catalog_version;
+    let agent_filter = input
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let family_filter = input
+        .family
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let works = match state.store.list_effective_standing_work().await {
+        Ok(works) => works,
+        Err(err) => return store_failure("读取常驻工作失败", err.display_chain()),
+    };
+    let mut targets_by_agent: std::collections::BTreeMap<
+        String,
+        Vec<wist_contracts::work::StandingWork>,
+    > = std::collections::BTreeMap::new();
+    for work in works {
+        if work.catalog_version == active_catalog_version {
+            continue;
+        }
+        if agent_filter.is_some_and(|agent_id| work.agent_id != agent_id) {
+            continue;
+        }
+        if family_filter.is_some_and(|family| work.family != family) {
+            continue;
+        }
+        targets_by_agent
+            .entry(work.agent_id.clone())
+            .or_default()
+            .push(work);
+    }
+    let total: usize = targets_by_agent.values().map(Vec::len).sum();
+    let now = chrono::Utc::now().to_rfc3339();
+    let actor = input
+        .requested_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("admin");
+    let mut items = Vec::with_capacity(total);
+    let mut applied = 0usize;
+    let mut same = 0usize;
+    let mut narrowed = 0usize;
+    let mut expanded = 0usize;
+    let mut failed = 0usize;
+
+    for (agent_id, agent_works) in targets_by_agent {
+        let families: std::collections::BTreeSet<String> =
+            agent_works.iter().map(|work| work.family.clone()).collect();
+        let (specs, skipped) = match super::agent_ops::derive_agent_family_specs(
+            &state,
+            content.as_ref(),
+            &agent_id,
+            None,
+            &families,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(reason) => {
+                for work in agent_works {
+                    failed += 1;
+                    items.push(KnowledgeLockReconcileItem {
+                        work_id: work.work_id,
+                        agent_id: work.agent_id,
+                        family: work.family,
+                        from_catalog_version: work.catalog_version,
+                        to_catalog_version: active_catalog_version,
+                        action: "failed",
+                        applied: false,
+                        added_units: Vec::new(),
+                        removed_units: Vec::new(),
+                        changed_units: Vec::new(),
+                        reason: Some(reason.clone()),
+                    });
+                }
+                continue;
+            }
+        };
+        let mut sequence_dirty = false;
+        for work in agent_works {
+            let from_catalog_version = work.catalog_version;
+            let item_base =
+                |action: &'static str,
+                 applied: bool,
+                 added_units: Vec<String>,
+                 removed_units: Vec<String>,
+                 changed_units: Vec<String>,
+                 reason: Option<String>| KnowledgeLockReconcileItem {
+                    work_id: work.work_id.clone(),
+                    agent_id: work.agent_id.clone(),
+                    family: work.family.clone(),
+                    from_catalog_version,
+                    to_catalog_version: active_catalog_version,
+                    action,
+                    applied,
+                    added_units,
+                    removed_units,
+                    changed_units,
+                    reason,
+                };
+            let Some((new_spec, new_version)) = specs.get(&work.family) else {
+                let reason = skipped
+                    .get(&work.family)
+                    .cloned()
+                    .unwrap_or_else(|| "当前目录没有为该面派生出可用单元".to_string());
+                failed += 1;
+                items.push(item_base(
+                    "failed",
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some(reason),
+                ));
+                continue;
+            };
+            let diff = match crate::app::work::classify_scope(&work.spec, new_spec) {
+                Ok(diff) => diff,
+                Err(reason) => {
+                    failed += 1;
+                    items.push(item_base(
+                        "failed",
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Some(reason),
+                    ));
+                    continue;
+                }
+            };
+            let action = match diff.relation {
+                crate::app::work::ScopeRelation::Same => "same",
+                crate::app::work::ScopeRelation::Narrowed => "narrowed",
+                crate::app::work::ScopeRelation::Expanded => "expanded",
+            };
+            let may_apply = !input.dry_run
+                && match diff.relation {
+                    crate::app::work::ScopeRelation::Same
+                    | crate::app::work::ScopeRelation::Narrowed => true,
+                    crate::app::work::ScopeRelation::Expanded => input.allow_expand,
+                };
+            let mut applied_now = false;
+            let mut reason = None;
+            if may_apply {
+                let spec_changed = diff.relation != crate::app::work::ScopeRelation::Same;
+                let updated = wist_contracts::work::StandingWork {
+                    spec: if spec_changed {
+                        new_spec.clone()
+                    } else {
+                        work.spec.clone()
+                    },
+                    catalog_version: *new_version,
+                    plan_version: if spec_changed {
+                        work.plan_version + 1
+                    } else {
+                        work.plan_version
+                    },
+                    updated_at: now.clone(),
+                    ..work.clone()
+                };
+                match state.store.save_standing_work(&updated).await {
+                    Ok(()) => {
+                        applied_now = true;
+                        if spec_changed {
+                            sequence_dirty = true;
+                        }
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        items.push(item_base(
+                            "failed",
+                            false,
+                            diff.added_units.clone(),
+                            diff.removed_units.clone(),
+                            diff.changed_units.clone(),
+                            Some(format!("写库失败：{err}")),
+                        ));
+                        continue;
+                    }
+                }
+            } else if diff.relation == crate::app::work::ScopeRelation::Expanded {
+                reason = Some(if input.dry_run {
+                    if input.allow_expand {
+                        "范围有新增/变更：预演；apply 时会应用（已 allow_expand=true）".to_string()
+                    } else {
+                        "范围有新增/变更：需人工确认；apply 时未传 allow_expand 会跳过".to_string()
+                    }
+                } else {
+                    "范围有新增/变更：需要 allow_expand=true（或人工重新授权确认）".to_string()
+                });
+            }
+            match diff.relation {
+                crate::app::work::ScopeRelation::Same => same += 1,
+                crate::app::work::ScopeRelation::Narrowed => narrowed += 1,
+                crate::app::work::ScopeRelation::Expanded => expanded += 1,
+            }
+            if applied_now {
+                applied += 1;
+            }
+            items.push(item_base(
+                action,
+                applied_now,
+                diff.added_units,
+                diff.removed_units,
+                diff.changed_units,
+                reason,
+            ));
+        }
+        if sequence_dirty && let Err(err) = state.store.next_work_sequence(&agent_id, &now).await {
+            log::warn!(
+                "warn knowledge locks reconcile sequence bump failed agent_id={agent_id}: {err}"
+            );
+        }
+    }
+
+    log::info!(
+        "event=KnowledgeLocksReconciled actor={actor} active_catalog_version={active_catalog_version} dry_run={} allow_expand={} total={total} applied={applied} same={same} narrowed={narrowed} expanded={expanded} failed={failed}",
+        input.dry_run,
+        input.allow_expand
+    );
+    Json(KnowledgeLocksReconcileView {
+        active_catalog_version,
+        dry_run: input.dry_run,
+        allow_expand: input.allow_expand,
+        total,
+        applied,
+        same,
+        narrowed,
+        expanded,
+        failed,
+        items,
+    })
+    .into_response()
+}

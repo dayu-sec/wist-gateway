@@ -225,6 +225,7 @@ CREATE TABLE IF NOT EXISTS knowledge_activation_log (
 | `GET` | `/api/v1/admin/knowledge/packages/{package_id}` | 单包明细（含副本里实际有哪些文件、各自 sha256） | ✓ |
 | `POST` | `/api/v1/admin/knowledge/packages/{package_id}/activate` | **切生效指针**：`{reason?: activate\|rollback\|repair, requested_by?}` → 热换成这一版，`generation += 1`，写审计 | ✓ |
 | `GET` | `/api/v1/admin/knowledge/locks` | **谁还锁在旧版**：按 `catalog_version` 分组统计**在跑**的常驻工作数 | ✓ |
+| `POST` | `/api/v1/admin/knowledge/locks:reconcile` | **目录版本对齐**：按当前生效目录重算旧锁工作；`{dry_run?: bool（缺省 true）, allow_expand?: bool, agent_id?, family?, requested_by?}`。等价/收缩自动应用，扩张默认只报告（需 `allow_expand`），失败保留原锁 | ✓ |
 | `GET` | `/api/v1/admin/content` | 保留（`api/mod.rs`）："当前生效内容集"的只读视图 —— 激活后就地反映新版，**不重启** | ✓ |
 
 **为什么 activate 是独立动作而不是录入的副作用**：安装包是"录入即生效"（只有一份要分发出去的东西），
@@ -298,6 +299,13 @@ CREATE TABLE IF NOT EXISTS knowledge_activation_log (
 - 激活新版**不动**任何已授权的 `standing_work`：它们继续按自己的 `catalog_version` 展开、下发。
 - **新**的授权/提案用新版本的目录展开。
 - `GET /admin/knowledge/locks` 回答"还有多少工作锁在旧版"，让人能决定什么时候清理旧包。
+- `POST /admin/knowledge/locks:reconcile` 是**受控对齐**（不破坏 I3 的合规边界）：
+  - 按当前生效目录 + Agent 最新事实/能力/日志源/网卡重新派生 spec；
+  - **等价**（spec 语义一致）只重贴 `catalog_version`，不动 `plan_version` / `work_sequence`，Agent 无感；
+  - **收缩**（少单元/少来源/降权）自动应用；
+  - **扩张**（新增单元/来源、权限升级、规则/来源改写）默认保留旧锁并列出待确认，显式 `allow_expand: true` 才应用；
+  - **派生失败**（无事实、单元被事实裁空、能力不支持、自定义日志面无目录）保留原锁并给出原因；
+  - 缺省 `dry_run: true`（先看报告），幂等可重入；保留 `paused` 状态与 `effective_from`。
 
 ### 8.4 回滚
 

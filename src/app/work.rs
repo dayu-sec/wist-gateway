@@ -224,6 +224,144 @@ pub(crate) fn derive_family_specs(
     Ok((specs, skipped))
 }
 
+/// 目录版本对齐（`POST /api/v1/admin/knowledge/locks:reconcile`）看到的**范围关系**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeRelation {
+    /// spec 语义一致，只是锁在旧目录版本号上。
+    Same,
+    /// 新范围是旧范围的严格子集（少采 / 降权），可自动应用。
+    Narrowed,
+    /// 范围有任何新增或改写（新增单元/来源、权限升级、规则/能力变化等）：
+    /// 采集范围是合规边界，必须人确认，不能自动扩大。
+    Expanded,
+}
+
+/// 旧/新 `WorkSpec` 的对比结果（dry-run 展示与落地判定共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeDiff {
+    pub relation: ScopeRelation,
+    pub added_units: Vec<String>,
+    pub removed_units: Vec<String>,
+    pub changed_units: Vec<String>,
+}
+
+/// 比较两份 `WorkSpec`：等价 / 收窄 / 扩张。
+///
+/// 口径刻意保守：只有「新单元是旧单元的子集，且共享单元的权限不升、规则与能力不变、
+/// 来源集合不增」才算收窄；其它任何变化（新增单元、新增或改写来源、权限升级、
+/// 规则/能力变化）都算扩张 —— 采集范围是合规边界，自动对齐不能悄悄放大。
+///
+/// 返回 `Err` 仅当旧/新 spec 解析失败：旧 spec 损坏的工作应保留原样并报给人，
+/// 而不是被当成空工作或直接覆盖。
+pub fn classify_scope(old_spec: &str, new_spec: &str) -> Result<ScopeDiff, String> {
+    let old = WorkSpec::parse(old_spec).map_err(|err| format!("旧 spec 解析失败：{err}"))?;
+    let new = WorkSpec::parse(new_spec).map_err(|err| format!("新 spec 解析失败：{err}"))?;
+    if old == new {
+        return Ok(ScopeDiff {
+            relation: ScopeRelation::Same,
+            added_units: Vec::new(),
+            removed_units: Vec::new(),
+            changed_units: Vec::new(),
+        });
+    }
+
+    let old_units: BTreeMap<&str, &WorkSpecUnit> = old
+        .units
+        .iter()
+        .map(|unit| (unit.unit_id.as_str(), unit))
+        .collect();
+    let new_units: BTreeMap<&str, &WorkSpecUnit> = new
+        .units
+        .iter()
+        .map(|unit| (unit.unit_id.as_str(), unit))
+        .collect();
+
+    let mut added_units: Vec<String> = new_units
+        .keys()
+        .filter(|id| !old_units.contains_key(*id))
+        .map(|id| (*id).to_string())
+        .collect();
+    added_units.sort();
+    let mut removed_units: Vec<String> = old_units
+        .keys()
+        .filter(|id| !new_units.contains_key(*id))
+        .map(|id| (*id).to_string())
+        .collect();
+    removed_units.sort();
+
+    let mut changed_units = Vec::new();
+    let mut narrowed = false;
+    let mut expanded = !added_units.is_empty();
+    for (unit_id, new_unit) in &new_units {
+        let Some(old_unit) = old_units.get(unit_id) else {
+            continue;
+        };
+        let mut changed = false;
+        if old_unit.capability != new_unit.capability || old_unit.rule_ref != new_unit.rule_ref {
+            changed = true;
+        }
+        match (
+            privilege_rank(&old_unit.requires_privilege),
+            privilege_rank(&new_unit.requires_privilege),
+        ) {
+            (Some(old_rank), Some(new_rank)) if new_rank > old_rank => changed = true,
+            (Some(old_rank), Some(new_rank)) if new_rank < old_rank => narrowed = true,
+            (Some(_), Some(_)) => {}
+            _ if old_unit.requires_privilege != new_unit.requires_privilege => changed = true,
+            _ => {}
+        }
+
+        // 来源按**多重集合**比较：新来源必须在旧来源里出现过，缺一个就是扩源/改写；
+        // 旧来源多出来的部分才是收窄。
+        let mut remaining: Vec<&WorkSpecSource> = old_unit.sources.iter().collect();
+        let mut added_source = false;
+        for source in &new_unit.sources {
+            if let Some(position) = remaining
+                .iter()
+                .position(|old_source| *old_source == source)
+            {
+                remaining.remove(position);
+            } else {
+                added_source = true;
+            }
+        }
+        if added_source {
+            changed = true;
+        } else if !remaining.is_empty() {
+            narrowed = true;
+        }
+        if changed {
+            changed_units.push((*unit_id).to_string());
+            expanded = true;
+        }
+    }
+    changed_units.sort();
+    let relation = if expanded {
+        ScopeRelation::Expanded
+    } else if narrowed || !removed_units.is_empty() {
+        ScopeRelation::Narrowed
+    } else {
+        // 仅顺序等序列化差异，语义上仍是同一份工作。
+        ScopeRelation::Same
+    };
+    Ok(ScopeDiff {
+        relation,
+        added_units,
+        removed_units,
+        changed_units,
+    })
+}
+
+/// 权限等级：`none < root < fda`；未知取值不猜，交给调用方按「变了 = 需确认」处理。
+fn privilege_rank(value: &str) -> Option<u8> {
+    match value.trim() {
+        "none" => Some(0),
+        "root" => Some(1),
+        "fda" => Some(2),
+        _ => None,
+    }
+}
+
 /// 容器过滤器的**减法维度**：缺能力时去掉该维度是安全的（只会多采，不会少采）。
 ///
 /// 入参是 `missing_log_capabilities` 的形状（`filters:<维度名>`）。
@@ -2613,5 +2751,206 @@ status = "active"
             .expect("has sources");
         assert!(!spec.contains("drop_if_contains"), "{spec}");
         assert!(spec.contains("\"suffixes\":[\"log\"]"), "{spec}");
+    }
+
+    // ── 目录版本对齐：旧/新 spec 的范围关系 ──
+
+    fn scope_source(target: &str) -> WorkSpecSource {
+        WorkSpecSource {
+            kind: "FileGlob".to_string(),
+            target: target.to_string(),
+            multiline: "none".to_string(),
+            exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
+            filters: Default::default(),
+            drop_if_contains: Vec::new(),
+        }
+    }
+
+    fn scope_unit(
+        id: &str,
+        requires_privilege: &str,
+        sources: Vec<WorkSpecSource>,
+    ) -> WorkSpecUnit {
+        WorkSpecUnit {
+            unit_id: id.to_string(),
+            capability: "collect_logs".to_string(),
+            rule_ref: "agent_uplink".to_string(),
+            requires_privilege: requires_privilege.to_string(),
+            sources,
+        }
+    }
+
+    fn encode_units(units: Vec<WorkSpecUnit>) -> String {
+        WorkSpec { units }.encode().expect("encode spec")
+    }
+
+    #[test]
+    fn classify_scope_relabels_an_identical_spec() {
+        let spec = encode_units(vec![scope_unit(
+            "auth-log",
+            "root",
+            vec![scope_source("/var/log/auth.log")],
+        )]);
+        let diff = super::classify_scope(&spec, &spec).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Same);
+        assert!(diff.added_units.is_empty());
+        assert!(diff.removed_units.is_empty());
+        assert!(diff.changed_units.is_empty());
+    }
+
+    #[test]
+    fn classify_scope_accepts_a_strict_subset_as_narrowed() {
+        let old_spec = encode_units(vec![
+            scope_unit(
+                "auth-log",
+                "root",
+                vec![
+                    scope_source("/var/log/auth.log"),
+                    scope_source("/var/log/secure"),
+                ],
+            ),
+            scope_unit("kernel", "root", vec![scope_source("/var/log/kern.log")]),
+        ]);
+        let new_spec = encode_units(vec![scope_unit(
+            "auth-log",
+            "root",
+            vec![scope_source("/var/log/auth.log")],
+        )]);
+        let diff = super::classify_scope(&old_spec, &new_spec).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Narrowed);
+        assert_eq!(diff.removed_units, vec!["kernel".to_string()]);
+        assert!(diff.added_units.is_empty());
+        assert!(diff.changed_units.is_empty());
+
+        // 权限降级也属于收窄。
+        let old_spec = encode_units(vec![scope_unit(
+            "auth-log",
+            "root",
+            vec![scope_source("/var/log/auth.log")],
+        )]);
+        let new_spec = encode_units(vec![scope_unit(
+            "auth-log",
+            "none",
+            vec![scope_source("/var/log/auth.log")],
+        )]);
+        let diff = super::classify_scope(&old_spec, &new_spec).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Narrowed);
+    }
+
+    #[test]
+    fn classify_scope_requires_confirmation_for_any_expansion() {
+        let base = encode_units(vec![scope_unit(
+            "auth-log",
+            "none",
+            vec![scope_source("/var/log/auth.log")],
+        )]);
+        // ① 新增单元
+        let added_unit = encode_units(vec![
+            scope_unit("auth-log", "none", vec![scope_source("/var/log/auth.log")]),
+            scope_unit("kernel", "root", vec![scope_source("/var/log/kern.log")]),
+        ]);
+        let diff = super::classify_scope(&base, &added_unit).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Expanded);
+        assert_eq!(diff.added_units, vec!["kernel".to_string()]);
+
+        // ② 新增来源
+        let added_source = encode_units(vec![scope_unit(
+            "auth-log",
+            "none",
+            vec![
+                scope_source("/var/log/auth.log"),
+                scope_source("/var/log/secure"),
+            ],
+        )]);
+        let diff = super::classify_scope(&base, &added_source).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Expanded);
+        assert_eq!(diff.changed_units, vec!["auth-log".to_string()]);
+
+        // ③ 权限升级
+        let elevated = encode_units(vec![scope_unit(
+            "auth-log",
+            "root",
+            vec![scope_source("/var/log/auth.log")],
+        )]);
+        let diff = super::classify_scope(&base, &elevated).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Expanded);
+        assert_eq!(diff.changed_units, vec!["auth-log".to_string()]);
+
+        // ④ 来源改写（不是子集也不是新增）
+        let rewritten = encode_units(vec![scope_unit(
+            "auth-log",
+            "none",
+            vec![scope_source("/var/log/audit.log")],
+        )]);
+        let diff = super::classify_scope(&base, &rewritten).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Expanded);
+    }
+
+    #[test]
+    fn classify_scope_treats_order_only_differences_as_same() {
+        let first = encode_units(vec![
+            scope_unit(
+                "auth-log",
+                "root",
+                vec![
+                    scope_source("/var/log/auth.log"),
+                    scope_source("/var/log/secure"),
+                ],
+            ),
+            scope_unit("kernel", "root", vec![scope_source("/var/log/kern.log")]),
+        ]);
+        // 单元顺序、来源顺序都换一下，语义与 first 完全一致。
+        let second = encode_units(vec![
+            scope_unit("kernel", "root", vec![scope_source("/var/log/kern.log")]),
+            scope_unit(
+                "auth-log",
+                "root",
+                vec![
+                    scope_source("/var/log/secure"),
+                    scope_source("/var/log/auth.log"),
+                ],
+            ),
+        ]);
+        assert_ne!(first, second, "序列化字节不同，才能验证语义比较");
+        let diff = super::classify_scope(&first, &second).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Same);
+    }
+
+    #[test]
+    fn classify_scope_treats_rule_or_capability_change_as_expanded() {
+        let base = encode_units(vec![scope_unit(
+            "auth-log",
+            "none",
+            vec![scope_source("/var/log/auth.log")],
+        )]);
+        let mut changed_rule =
+            scope_unit("auth-log", "none", vec![scope_source("/var/log/auth.log")]);
+        changed_rule.rule_ref = "host_audit_v2".to_string();
+        let diff =
+            super::classify_scope(&base, &encode_units(vec![changed_rule])).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Expanded);
+        assert_eq!(diff.changed_units, vec!["auth-log".to_string()]);
+
+        let mut changed_capability =
+            scope_unit("auth-log", "none", vec![scope_source("/var/log/auth.log")]);
+        changed_capability.capability = "collect_metrics".to_string();
+        let diff = super::classify_scope(&base, &encode_units(vec![changed_capability]))
+            .expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Expanded);
+        assert_eq!(diff.changed_units, vec!["auth-log".to_string()]);
+    }
+
+    #[test]
+    fn classify_scope_reports_unparseable_specs_instead_of_guessing() {
+        let good = encode_units(vec![scope_unit(
+            "auth-log",
+            "none",
+            vec![scope_source("/var/log/auth.log")],
+        )]);
+        let err = super::classify_scope("not-json", &good).expect_err("old spec broken");
+        assert!(err.contains("旧 spec"), "{err}");
+        let err = super::classify_scope(&good, "{bad").expect_err("new spec broken");
+        assert!(err.contains("新 spec"), "{err}");
     }
 }

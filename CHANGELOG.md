@@ -3,6 +3,16 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.87.0-alpha] - 2026-12-19
+
+### 新增
+
+- 知识库旧版目录工作批量对齐：`POST /api/v1/admin/knowledge/locks:reconcile`。
+  按当前生效目录版本重算锁在旧版目录的常驻工作：等价只重贴 `catalog_version`（不动
+  `plan_version` / 授权序号，Agent 无感），范围收缩自动应用，范围扩张（新增单元/来源、
+  权限升级等）默认仅报告、显式 `allow_expand: true` 才应用，派生失败保留原锁并给出原因。
+  支持 `dry_run`（缺省 true）与 `agent_id` / `family` 过滤，保留 `paused` 状态与 `effective_from`。
+
 ## [0.86.0-alpha] - 2026-12-19
 
 ### 新增

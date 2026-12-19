@@ -1745,6 +1745,157 @@ pub(crate) async fn reconcile_family_specs(state: &ApiState, agent_id: &str, fam
     reconcile_standing_specs(state, agent_id, &platform, Some(family)).await;
 }
 
+/// 读取某台 Agent 的派生上下文并重算指定面的 spec（模板面 + 自定义日志面）。
+///
+/// 供两处共用：
+///   * 事实/平台输入变化时的自动刷新（[`refresh_baseline_specs`] / [`reconcile_family_specs`]）；
+///   * 管理面「锁在旧版目录」的批量对齐（`api::knowledge_ops::reconcile_knowledge_locks`）。
+///
+/// 返回 `(specs, skipped)`：
+///   * `specs`：面 -> `(spec, catalog_version)`，只有派生出可用单元的才在里面；
+///   * `skipped`：面 -> 原因（没选到单元 / 能力不支持 / 自定义日志面没有采集目录）。
+///
+/// `Err(reason)` 表示这台 Agent 整体无法派生（无事实 / 平台未知 / 取数失败）——
+/// 调用方据此跳过整台机器（或把它记成对齐失败）。单个面裁不出来（含模板展开失败、
+/// 单元被事实裁空、自定义日志面无采集目录）记在 `skipped` 里，不连坐同机其它面。
+pub(crate) async fn derive_agent_family_specs(
+    state: &ApiState,
+    content: &crate::app::content::ContentSet,
+    agent_id: &str,
+    platform_hint: Option<&str>,
+    families: &std::collections::BTreeSet<String>,
+) -> Result<crate::app::work::FamilySpecs, String> {
+    if families.is_empty() {
+        return Ok(Default::default());
+    }
+    let facts = match crate::api::preflight::evaluation_facts(state, agent_id).await {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return Err("还没有事实摘要（无事实就无从裁剪）".to_string()),
+        Err(err) => return Err(format!("读取事实摘要失败：{err}")),
+    };
+    let classification = state
+        .store
+        .get_agent_classification(agent_id)
+        .await
+        .ok()
+        .flatten();
+    let platform = platform_hint
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!facts.os.trim().is_empty()).then(|| facts.os.clone()))
+        .or_else(|| {
+            classification.as_ref().and_then(|item| {
+                crate::app::content::platform_for_machine_class(&item.machine_class)
+                    .map(str::to_string)
+            })
+        })
+        .ok_or_else(|| "平台未知：事实摘要里没有操作系统，也没有可用的机器判定".to_string())?;
+    let machine_class = content
+        .effective_machine_class(
+            &platform,
+            classification
+                .as_ref()
+                .map(|item| item.machine_class.as_str()),
+        )
+        .ok_or_else(|| format!("平台 {platform} 没有基线模板（内容缺配）"))?;
+    let (capabilities, agent_version) = match state
+        .store
+        .get_agent(agent_id)
+        .await
+        .map_err(|err| format!("读取 Agent 登记失败：{err}"))?
+    {
+        Some(agent) => (agent.logs_capabilities, agent.version),
+        None => (None, String::new()),
+    };
+    let log_sources = state
+        .store
+        .list_agent_log_sources(agent_id)
+        .await
+        .map_err(|err| format!("读取 Agent 日志源失败：{err}"))?;
+    // 平台为这台主机指定的网卡；基线刷新本来按 best-effort 处理，读不到就当没配。
+    let flow_interface =
+        crate::app::flow_interface::effective_ifname(state.store.as_ref(), agent_id)
+            .await
+            .map_err(|err| format!("读取平台网卡配置失败：{err}"))?;
+    let source_context = crate::app::log_source::SourceContext {
+        log_sources: &log_sources,
+        roots: &state.config.allowed_source_roots,
+        agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
+        flow_interface: flow_interface.as_deref(),
+    };
+
+    let mut template_families = std::collections::BTreeSet::new();
+    let mut custom_families = Vec::new();
+    for family in families {
+        if crate::app::work::is_host_configured_family(family) {
+            custom_families.push(family.clone());
+        } else {
+            template_families.insert(family.clone());
+        }
+    }
+    let mut specs = std::collections::BTreeMap::new();
+    let mut skipped = std::collections::BTreeMap::new();
+    if !template_families.is_empty() {
+        match crate::app::work::derive_family_specs(
+            content,
+            &machine_class,
+            &platform,
+            &template_families,
+            &facts,
+            capabilities.as_ref(),
+            source_context,
+        ) {
+            Ok((template_specs, template_skipped)) => {
+                specs.extend(template_specs);
+                skipped.extend(template_skipped);
+            }
+            // 模板展开失败不应连坐同机的自定义日志面（反之亦然）：记到每个模板面的
+            // `skipped` 里，调用方按面报原因。
+            Err(rejection) => {
+                for family in template_families {
+                    skipped.insert(family, rejection.message().to_string());
+                }
+            }
+        }
+    }
+    if !custom_families.is_empty() {
+        let custom_sources = match state.store.list_agent_custom_log_sources(agent_id).await {
+            Ok(sources) => sources,
+            Err(err) => {
+                for family in custom_families {
+                    skipped.insert(family, format!("读取自定义采集目录失败：{err}"));
+                }
+                return Ok((specs, skipped));
+            }
+        };
+        for family in custom_families {
+            if custom_sources.is_empty() {
+                skipped.insert(
+                    family,
+                    "还没有采集目录：先在「采集目录」页配置至少一条再授权".to_string(),
+                );
+                continue;
+            }
+            match crate::app::work::materialize_custom_log_spec(
+                &custom_sources,
+                capabilities.as_ref(),
+            ) {
+                Ok(Some(spec)) => {
+                    specs.insert(family, (spec, content.catalog_version));
+                }
+                Ok(None) => {
+                    skipped.insert(family, "no collectable custom log source".to_string());
+                }
+                Err(rejection) => {
+                    skipped.insert(family, rejection.message().to_string());
+                }
+            }
+        }
+    }
+    Ok((specs, skipped))
+}
+
 /// 重算已授权工作的 spec。
 ///
 /// `only_family = None` → 基线行为：只碰 `auto:baseline` 的面。
@@ -1782,74 +1933,18 @@ async fn reconcile_standing_specs(
     }
     let families: std::collections::BTreeSet<String> =
         targets.iter().map(|work| work.family.clone()).collect();
-
-    let facts = match crate::api::preflight::evaluation_facts(state, agent_id).await {
-        Ok(Some(facts)) => facts,
-        Ok(None) => return,
-        Err(err) => {
-            log::warn!("warn baseline spec refresh skipped agent_id={agent_id}: {err}");
-            return;
-        }
-    };
-    let classification = state
-        .store
-        .get_agent_classification(agent_id)
-        .await
-        .ok()
-        .flatten();
-    let Some(machine_class) = content.effective_machine_class(
-        platform,
-        classification
-            .as_ref()
-            .map(|item| item.machine_class.as_str()),
-    ) else {
-        return;
-    };
-    let (capabilities, agent_version) = match state.store.get_agent(agent_id).await {
-        Ok(Some(agent)) => (agent.logs_capabilities, agent.version),
-        Ok(None) => (None, String::new()),
-        Err(err) => {
-            log::warn!("warn baseline spec refresh skipped agent_id={agent_id}: {err}");
-            return;
-        }
-    };
-    let log_sources = match state.store.list_agent_log_sources(agent_id).await {
-        Ok(sources) => sources,
-        Err(err) => {
-            log::warn!("warn baseline spec refresh skipped agent_id={agent_id}: {err}");
-            return;
-        }
-    };
-    // 平台为这台主机指定的网卡；这是 best-effort 的基线刷新，读不到就当没配。
-    let flow_interface =
-        match crate::app::flow_interface::effective_ifname(state.store.as_ref(), agent_id).await {
-            Ok(ifname) => ifname,
-            Err(err) => {
-                log::warn!("warn baseline spec refresh skipped agent_id={agent_id}: {err}");
-                return;
-            }
-        };
-    let source_context = crate::app::log_source::SourceContext {
-        log_sources: &log_sources,
-        roots: &state.config.allowed_source_roots,
-        agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
-        flow_interface: flow_interface.as_deref(),
-    };
-    let (specs, skipped) = match crate::app::work::derive_family_specs(
+    let (specs, skipped) = match derive_agent_family_specs(
+        state,
         content,
-        &machine_class,
-        platform,
+        agent_id,
+        Some(platform),
         &families,
-        &facts,
-        capabilities.as_ref(),
-        source_context,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
-        Err(rejection) => {
-            log::debug!(
-                "event=BaselineSpecRefreshSkipped agent_id={agent_id} reason={}",
-                rejection.message()
-            );
+        Err(reason) => {
+            log::debug!("event=BaselineSpecRefreshSkipped agent_id={agent_id} reason={reason}");
             return;
         }
     };

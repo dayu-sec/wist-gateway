@@ -4237,6 +4237,18 @@ impl Store for SqliteStore {
         rows.iter().map(standing_work_from_row).collect()
     }
 
+    async fn list_effective_standing_work(&self) -> StoreResult<Vec<StandingWork>> {
+        // 只扫在跑的：已撤回/已取代是审计历史，不是要派下去的期望。
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {STANDING_WORK_COLUMNS} FROM standing_work \
+             WHERE status IN ('active', 'paused') ORDER BY agent_id, work_id"
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "list effective standing work"))?;
+        rows.iter().map(standing_work_from_row).collect()
+    }
+
     async fn save_one_shot_work(&self, work: &StoredOneShotWork) -> StoreResult<()> {
         let item = &work.work;
         let completed_steps =

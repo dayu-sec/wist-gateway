@@ -27856,3 +27856,476 @@ async fn atlas_snapshot_loopback_push_and_open_read_round_trip() {
     let body: serde_json::Value = decode_json_response(missing_kind).await;
     assert_eq!(body["error"]["code"], "atlas_snapshot_not_found");
 }
+
+// ── 知识库：锁在旧版目录的批量对齐（dry-run + apply）─────────────────────────
+
+/// 造一台有事实/判定、且已经授权了 HostMetrics 面的 macOS Agent，返回那份工作。
+async fn macos_host_metrics_work(env: &TestEnv) -> wist_contracts::work::StandingWork {
+    let _ = a_classified_macos_agent(env).await;
+    let response = grant_work(
+        env,
+        serde_json::json!({ "work_kind": "Standing", "family": "HostMetrics" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    env.store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work")
+        .into_iter()
+        .find(|work| work.family == "HostMetrics")
+        .expect("HostMetrics work")
+}
+
+async fn post_lock_reconcile(env: &TestEnv, body: &serde_json::Value) -> Response {
+    post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/knowledge/locks:reconcile",
+        Some(TEST_ADMIN_API_TOKEN),
+        body,
+    )
+    .await
+}
+
+/// 等价 spec 只重贴 `catalog_version`：不动 `plan_version`、不 bump 授权序号。
+#[tokio::test]
+async fn knowledge_lock_reconcile_relabels_identical_work_without_plan_bump() {
+    let env = TestEnv::new().await;
+    let work = macos_host_metrics_work(&env).await;
+    let mut stale = work.clone();
+    stale.catalog_version = 0;
+    env.store
+        .save_standing_work(&stale)
+        .await
+        .expect("seed stale work");
+    let sequence_before = env
+        .store
+        .work_sequence("agent-node-a")
+        .await
+        .expect("work sequence");
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    let content = get_view(&state, "/api/v1/admin/content").await;
+    let active_catalog_version = content["catalog_version"]
+        .as_i64()
+        .expect("active catalog version");
+
+    // dry-run：只报告，不写库。
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": true })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["same"], 1, "{body}");
+    assert_eq!(body["applied"], 0, "{body}");
+    assert_eq!(body["items"][0]["action"], "same");
+    assert_eq!(body["items"][0]["applied"], false);
+    let untouched = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(untouched.catalog_version, 0);
+    assert_eq!(untouched.plan_version, work.plan_version);
+
+    // apply：重贴版本号后 Agent 无感（plan_version / sequence 不变）。
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": false })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["applied"], 1, "{body}");
+    assert_eq!(body["items"][0]["from_catalog_version"], 0);
+    assert_eq!(
+        body["items"][0]["to_catalog_version"],
+        serde_json::json!(active_catalog_version)
+    );
+    let updated = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(updated.catalog_version, active_catalog_version);
+    assert_eq!(updated.spec, work.spec);
+    assert_eq!(updated.plan_version, work.plan_version);
+    assert_eq!(
+        env.store
+            .work_sequence("agent-node-a")
+            .await
+            .expect("work sequence"),
+        sequence_before
+    );
+
+    // 幂等：再跑一次已经没有旧锁。
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": true })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 0, "{body}");
+}
+
+/// 范围扩张默认不落地（列成待确认）；显式 `allow_expand` 后才应用，且保留 `paused` 状态。
+#[tokio::test]
+async fn knowledge_lock_reconcile_requires_confirmation_for_expansion_and_keeps_paused() {
+    let env = TestEnv::new().await;
+    let work = macos_host_metrics_work(&env).await;
+    let mut stale = work.clone();
+    stale.catalog_version = 0;
+    stale.spec = r#"{"units":[]}"#.to_string();
+    stale.status = "paused".to_string();
+    stale.plan_version = 3;
+    env.store
+        .save_standing_work(&stale)
+        .await
+        .expect("seed stale work");
+
+    // 预演：只报告，不写库；扩张项必须列出来等人确认。
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": true })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["expanded"], 1, "{body}");
+    assert_eq!(body["applied"], 0, "{body}");
+    assert_eq!(body["items"][0]["action"], "expanded");
+    assert_eq!(body["items"][0]["applied"], false);
+    assert!(
+        body["items"][0]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("allow_expand"),
+        "预演也要说清楚为什么不会自动应用：{body}"
+    );
+    let preflight = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(preflight.spec, r#"{"units":[]}"#);
+    assert_eq!(preflight.catalog_version, 0);
+
+    // 默认 apply（未允许扩张）：保留旧锁并说明原因。
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": false })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["expanded"], 1, "{body}");
+    assert_eq!(body["applied"], 0, "{body}");
+    assert_eq!(body["items"][0]["action"], "expanded");
+    assert_eq!(body["items"][0]["applied"], false);
+    assert_eq!(body["items"][0]["added_units"][0], "mac-metrics");
+    assert!(
+        body["items"][0]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("allow_expand"),
+        "{body}"
+    );
+    let still = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(still.spec, r#"{"units":[]}"#);
+    assert_eq!(still.catalog_version, 0);
+    assert_eq!(still.status, "paused");
+    assert_eq!(still.plan_version, 3);
+
+    // 显式允许扩张：落地后仍是 paused，plan_version +1。
+    let response = post_lock_reconcile(
+        &env,
+        &serde_json::json!({ "dry_run": false, "allow_expand": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["applied"], 1, "{body}");
+    let updated = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(updated.status, "paused");
+    assert_eq!(updated.catalog_version, 1);
+    assert_eq!(updated.plan_version, 4);
+    assert!(updated.spec.contains("mac-metrics"), "{}", updated.spec);
+}
+
+/// 派生不出来（无事实等）的工作保留原样，报告里明确说明原因。
+#[tokio::test]
+async fn knowledge_lock_reconcile_reports_undefinable_works_without_touching_them() {
+    let env = TestEnv::new().await;
+    let work = wist_contracts::work::StandingWork {
+        work_id: "work-agent-missing-HostMetrics".to_string(),
+        agent_id: "agent-missing".to_string(),
+        family: "HostMetrics".to_string(),
+        spec: r#"{"units":[]}"#.to_string(),
+        catalog_version: 0,
+        proposal_id: None,
+        plan_version: 1,
+        effective_from: "2026-01-01T00:00:00Z".to_string(),
+        status: "active".to_string(),
+        updated_by: "admin".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    env.store
+        .save_standing_work(&work)
+        .await
+        .expect("seed orphan work");
+
+    let response = post_lock_reconcile(
+        &env,
+        &serde_json::json!({ "dry_run": false, "allow_expand": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["applied"], 0, "{body}");
+    assert_eq!(body["items"][0]["action"], "failed");
+    assert!(
+        body["items"][0]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("事实摘要"),
+        "{body}"
+    );
+    let still = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(still.spec, work.spec);
+    assert_eq!(still.catalog_version, 0);
+    assert_eq!(still.plan_version, 1);
+}
+
+/// 给 spec 追加一个旧单元（构造「旧 spec 是超集」的场景）。
+fn append_legacy_unit(spec: &str, unit_id: &str) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(spec).expect("parse spec json");
+    let mut extra = value["units"][0].clone();
+    extra["unit_id"] = serde_json::json!(unit_id);
+    value["units"]
+        .as_array_mut()
+        .expect("spec units")
+        .push(extra);
+    serde_json::to_string(&value).expect("encode spec json")
+}
+
+/// 收缩项自动应用：换 spec、`catalog_version`、`plan_version + 1`，并 bump 授权序号。
+#[tokio::test]
+async fn knowledge_lock_reconcile_applies_narrowed_work_and_bumps_plan_and_sequence() {
+    let env = TestEnv::new().await;
+    let work = macos_host_metrics_work(&env).await;
+    let mut stale = work.clone();
+    stale.catalog_version = 0;
+    stale.spec = append_legacy_unit(&work.spec, "legacy-extra");
+    stale.plan_version = 3;
+    env.store
+        .save_standing_work(&stale)
+        .await
+        .expect("seed stale work");
+    let sequence_before = env
+        .store
+        .work_sequence("agent-node-a")
+        .await
+        .expect("work sequence");
+
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": false })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["narrowed"], 1, "{body}");
+    assert_eq!(body["applied"], 1, "{body}");
+    assert_eq!(body["items"][0]["action"], "narrowed");
+    assert_eq!(body["items"][0]["applied"], true);
+    assert_eq!(body["items"][0]["removed_units"][0], "legacy-extra");
+    let updated = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(updated.spec, work.spec);
+    assert_eq!(updated.catalog_version, 1);
+    assert_eq!(updated.plan_version, 4);
+    assert_eq!(updated.status, "active");
+    assert!(
+        env.store
+            .work_sequence("agent-node-a")
+            .await
+            .expect("work sequence")
+            > sequence_before,
+        "spec 变了必须 bump 授权序号，Agent 才会拉到新工作"
+    );
+}
+
+/// `agent_id` / `family` 过滤只处理命中的工作，其余原样不动。
+#[tokio::test]
+async fn knowledge_lock_reconcile_filters_by_agent_and_family() {
+    let env = TestEnv::new().await;
+    let work = macos_host_metrics_work(&env).await;
+    let mut stale = work.clone();
+    stale.catalog_version = 0;
+    env.store
+        .save_standing_work(&stale)
+        .await
+        .expect("seed stale work");
+    // 另一个 Agent 的旧锁（它没有事实，未过滤时本来会失败）。
+    let mut other = work.clone();
+    other.work_id = "work-agent-other-HostMetrics".to_string();
+    other.agent_id = "agent-other".to_string();
+    other.catalog_version = 0;
+    env.store
+        .save_standing_work(&other)
+        .await
+        .expect("seed other work");
+
+    let response = post_lock_reconcile(
+        &env,
+        &serde_json::json!({
+            "dry_run": true,
+            "agent_id": "agent-node-a",
+            "family": "HostMetrics"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["same"], 1, "{body}");
+    assert_eq!(body["failed"], 0, "{body}");
+    assert_eq!(body["items"][0]["agent_id"], "agent-node-a");
+
+    // 不匹配的过滤条件 => 空报告，不碰任何工作。
+    let response = post_lock_reconcile(
+        &env,
+        &serde_json::json!({ "dry_run": true, "agent_id": "agent-nope" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 0, "{body}");
+    let response = post_lock_reconcile(
+        &env,
+        &serde_json::json!({ "dry_run": true, "family": "NetworkFlow" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 0, "{body}");
+
+    let untouched = env
+        .store
+        .get_standing_work(&other.work_id)
+        .await
+        .expect("read other")
+        .expect("other row");
+    assert_eq!(untouched.catalog_version, 0);
+}
+
+/// 旧 spec 坏了不猜：列成 `failed` 并保留原样，不覆盖成新 spec。
+#[tokio::test]
+async fn knowledge_lock_reconcile_keeps_work_with_unparseable_spec() {
+    let env = TestEnv::new().await;
+    let work = macos_host_metrics_work(&env).await;
+    let mut stale = work.clone();
+    stale.catalog_version = 0;
+    stale.spec = "not-json".to_string();
+    stale.plan_version = 5;
+    env.store
+        .save_standing_work(&stale)
+        .await
+        .expect("seed broken work");
+
+    let response = post_lock_reconcile(
+        &env,
+        &serde_json::json!({ "dry_run": false, "allow_expand": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["applied"], 0, "{body}");
+    assert_eq!(body["items"][0]["action"], "failed");
+    assert!(
+        body["items"][0]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("旧 spec"),
+        "{body}"
+    );
+    let still = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(still.spec, "not-json");
+    assert_eq!(still.catalog_version, 0);
+    assert_eq!(still.plan_version, 5);
+}
+
+/// `ApplicationLog` 走自定义采集目录；没有目录时列成失败并保留旧锁。
+#[tokio::test]
+async fn knowledge_lock_reconcile_reports_custom_log_family_without_sources() {
+    let env = TestEnv::new().await;
+    let _ = a_classified_macos_agent(&env).await;
+    let work = wist_contracts::work::StandingWork {
+        work_id: "work-agent-node-a-ApplicationLog".to_string(),
+        agent_id: "agent-node-a".to_string(),
+        family: "ApplicationLog".to_string(),
+        spec: r#"{"units":[]}"#.to_string(),
+        catalog_version: 0,
+        proposal_id: None,
+        plan_version: 1,
+        effective_from: "2026-01-01T00:00:00Z".to_string(),
+        status: "active".to_string(),
+        updated_by: "admin".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    env.store
+        .save_standing_work(&work)
+        .await
+        .expect("seed ApplicationLog work");
+
+    let response = post_lock_reconcile(
+        &env,
+        &serde_json::json!({ "dry_run": false, "allow_expand": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["applied"], 0, "{body}");
+    assert_eq!(body["items"][0]["action"], "failed");
+    assert!(
+        body["items"][0]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("采集目录"),
+        "{body}"
+    );
+    let still = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(still.catalog_version, 0);
+    assert_eq!(still.spec, r#"{"units":[]}"#);
+}
+
+/// 管理面鉴权：没有 admin bearer 不能触发对齐。
+#[tokio::test]
+async fn knowledge_lock_reconcile_requires_admin_bearer() {
+    let env = TestEnv::new().await;
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/knowledge/locks:reconcile",
+        None,
+        &serde_json::json!({ "dry_run": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

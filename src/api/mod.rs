@@ -212,8 +212,8 @@ use investigations::{
     view_agent_investigation_report,
 };
 use knowledge_ops::{
-    activate_knowledge_package, list_knowledge_packages, record_knowledge_package, view_knowledge,
-    view_knowledge_locks, view_knowledge_package,
+    activate_knowledge_package, list_knowledge_packages, reconcile_knowledge_locks,
+    record_knowledge_package, view_knowledge, view_knowledge_locks, view_knowledge_package,
 };
 use log_sources::{
     delete_agent_log_source, delete_agent_log_sources, list_agent_log_sources, put_agent_log_source,
@@ -911,6 +911,11 @@ pub fn router_with_state(state: ApiState) -> Router {
         )
         // 谁还锁在旧版目录（换版不追改在跑的工作，所以要看得见）。
         .route("/api/v1/admin/knowledge/locks", get(view_knowledge_locks))
+        // 目录版本对齐（dry-run 先看报告；等价/收缩自动应用，扩张需 allow_expand）。
+        .route(
+            "/api/v1/admin/knowledge/locks:reconcile",
+            post(reconcile_knowledge_locks),
+        )
         // NOTE(hand-added): 采集日志的查看（读本地落盘文件）。见 api/logs.rs 顶部说明。
         .route("/api/v1/admin/logs", get(view_agent_logs))
         // NOTE(hand-added): wist-agentd 安装包地址的读取/设置。已在 jumo 模型

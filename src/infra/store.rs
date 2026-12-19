@@ -2187,6 +2187,10 @@ pub trait Store: Send + Sync + fmt::Debug {
     /// 某台 Agent 的**全部**常驻工作（含暂停/被取代/已撤回 —— 留痕要看得到）。
     async fn list_standing_work(&self, agent_id: &str) -> StoreResult<Vec<StandingWork>>;
 
+    /// **所有在跑**的常驻工作（`active` / `paused`）：目录版本对齐要跨 Agent 扫。
+    /// 已撤回 / 已取代是审计历史，不参与对齐。
+    async fn list_effective_standing_work(&self) -> StoreResult<Vec<StandingWork>>;
+
     /// 写入/覆盖一份一次性工作（`work_id` 为主键）。
     async fn save_one_shot_work(&self, work: &StoredOneShotWork) -> StoreResult<()>;
 
