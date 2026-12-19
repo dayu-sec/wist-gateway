@@ -72,11 +72,35 @@ impl ServiceFacesTable {
             .unwrap_or_default()
     }
 
-    /// 该服务类型是否有可采集面（用于页面「可采」判定）。
+    /// 该服务类型的全部服务面（日志 + 指标，去重）。
+    pub fn collectable_faces(&self, service_type: &str) -> Vec<String> {
+        let face = self.faces_for(service_type);
+        let mut out = Vec::new();
+        for family in face.log_faces.into_iter().chain(face.metric_faces) {
+            if !out.contains(&family) {
+                out.push(family);
+            }
+        }
+        out
+    }
+
+    /// 该服务类型是否有服务面（不判断就绪度；页面「可采」判定请用 [`Self::has_ready_collectable_face`]）。
     pub fn has_collectable_face(&self, service_type: &str) -> bool {
-        self.service_types
-            .get(service_type.trim())
-            .is_some_and(|faces| !faces.metric_faces.is_empty())
+        !self.collectable_faces(service_type).is_empty()
+    }
+
+    /// 至少一个服务面（日志或指标）在当前内容目录里就绪。
+    ///
+    /// 与 `api::faces::build_host_faces` 的 `collectable = state == "ready" && probeable`
+    /// 同一口径：自动开面仍可只消费指标面，但「可采」不能把已就绪的日志面算丢。
+    pub fn has_ready_collectable_face(
+        &self,
+        service_type: &str,
+        is_ready: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.collectable_faces(service_type)
+            .iter()
+            .any(|family| is_ready(family))
     }
 
     /// 校验引用的面都在当前内容目录的词表里（防止知识库包投影指向未知面）。
@@ -154,7 +178,13 @@ mod tests {
             vec!["DatabaseService".to_string()]
         );
         assert!(table.has_collectable_face("postgres"));
-        assert!(!table.has_collectable_face("redis"));
+        assert!(table.has_collectable_face("redis"));
+        assert!(table.has_ready_collectable_face("postgres", |_| true));
+        assert!(
+            table.has_ready_collectable_face("redis", |family| { family == "DatabaseService" })
+        );
+        assert!(!table.has_ready_collectable_face("redis", |_| false));
         assert!(table.faces_for("unknown").is_empty());
+        assert!(!table.has_collectable_face("unknown"));
     }
 }

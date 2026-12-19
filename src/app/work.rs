@@ -17,8 +17,8 @@ use crate::app::content::ContentSet;
 use crate::infra::{StoredAgentFactSummary, StoredCustomLogSource, StoredOneShotWork};
 use wist_contracts::capability_report::LogsCapabilities;
 use wist_contracts::work::{
-    ContainerFilters, DROP_IF_CONTAINS_SUBSTRING, OneShotWork, SelectionTargetExclusion, WorkSpec,
-    WorkSpecSource, WorkSpecUnit,
+    ContainerFilters, DROP_IF_CONTAINS_SUBSTRING, OneShotWork, SelectionTargetExclusion,
+    SelectionUnitOrigin, WorkSpec, WorkSpecSource, WorkSpecUnit,
 };
 
 /// 授权/撤回被拒的原因。映射成 HTTP 状态码是 api 层的事。
@@ -208,6 +208,11 @@ pub fn derive_spec_with_origins(
             if host_units.is_empty() {
                 return Err(rejection);
             }
+            log::warn!(
+                "event=CuratedFamilyDerivationFailed family={family} reason={} fallback=host_config units={}",
+                rejection.message(),
+                host_units.len()
+            );
         }
     }
     for unit in host_units {
@@ -299,6 +304,41 @@ pub fn build_selection_basis(
     let selected_units: Vec<String> = parsed
         .as_ref()
         .map(|spec| spec.units.iter().map(|unit| unit.unit_id.clone()).collect())
+        .unwrap_or_default();
+    // D8：逐个选中单元标出来源。host_config 单元不在目录里，只能从按主机配置识别；
+    // 其余按目录单元 origin 归一（旧包缺字段按 curated）。
+    let host_unit_ids: BTreeSet<String> = custom_log_sources
+        .iter()
+        .map(|source| wist_contracts::work::custom_log_unit_id(&source.source_id))
+        .collect();
+    let selected_unit_origins: Vec<SelectionUnitOrigin> = parsed
+        .as_ref()
+        .map(|spec| {
+            spec.units
+                .iter()
+                .map(|unit| {
+                    let origin = if host_unit_ids.contains(&unit.unit_id) {
+                        wist_contracts::work::unit_origin::HOST_CONFIG
+                    } else {
+                        content
+                            .units()
+                            .find(|candidate| candidate.unit_id == unit.unit_id)
+                            .map(|candidate| {
+                                if candidate.origin.trim().is_empty() {
+                                    wist_contracts::work::unit_origin::CURATED
+                                } else {
+                                    candidate.origin.as_str()
+                                }
+                            })
+                            .unwrap_or(wist_contracts::work::unit_origin::CURATED)
+                    };
+                    SelectionUnitOrigin {
+                        unit_id: unit.unit_id.clone(),
+                        origin: origin.to_string(),
+                    }
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let mut required: BTreeSet<String> = parsed
         .as_ref()
@@ -408,6 +448,7 @@ pub fn build_selection_basis(
         template_version: template.map(|template| template.template_version),
         facts_used,
         selected_units,
+        selected_unit_origins,
         excluded_units,
         selected_targets: selected_targets.into_iter().collect(),
         excluded_targets: excluded_targets.into_values().collect(),
@@ -524,6 +565,12 @@ pub(crate) fn derive_family_specs(
             };
             skipped.insert(family.clone(), reason);
             continue;
+        }
+        if let Some(reason) = curated_reason.as_deref() {
+            log::warn!(
+                "event=CuratedFamilyDerivationFailed family={family} reason={reason} fallback=host_config units={}",
+                units.len()
+            );
         }
         match encode_work_spec(&WorkSpec { units }, capabilities) {
             Ok(spec) => {
@@ -2100,6 +2147,51 @@ status = "active"
             ..Default::default()
         };
         assert!(expand_container_selection(&k8s, &["postgres".to_string()]).is_none());
+    }
+
+    #[test]
+    fn selection_basis_labels_curated_and_host_config_unit_origins() {
+        let content = real_content();
+        let facts = facts_with_paths("windows", &[], &[], &[]);
+        let sources = vec![custom_source("myproj", &[])];
+        let (encoded, version) = super::derive_spec_with_origins(
+            &content,
+            "WindowsServer",
+            "windows",
+            "ApplicationLog",
+            &facts,
+            None,
+            Default::default(),
+            &sources,
+        )
+        .expect("merged ApplicationLog spec");
+        let basis = build_selection_basis(
+            &content,
+            "WindowsServer",
+            "windows",
+            "ApplicationLog",
+            &facts,
+            Default::default(),
+            &sources,
+            &encoded,
+            version,
+            "template",
+            "admin",
+            "2026-12-19T00:00:00Z",
+        );
+        assert!(basis.validate().is_ok(), "{basis:?}");
+        let origin_of = |unit_id: &str| {
+            basis
+                .selected_unit_origins
+                .iter()
+                .find(|entry| entry.unit_id == unit_id)
+                .map(|entry| entry.origin.as_str())
+        };
+        assert_eq!(origin_of("windows-evtlog-application"), Some("curated"));
+        assert_eq!(
+            origin_of(&custom_log_unit_id("myproj")),
+            Some("host_config")
+        );
     }
 
     #[test]

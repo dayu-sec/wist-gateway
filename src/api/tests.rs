@@ -20732,7 +20732,12 @@ async fn key_services_app_with_manual(
     records: Vec<crate::app::key_service::lifecycle::InstanceRecord>,
     manual: crate::app::key_service::manual::ManualGrants,
 ) -> (TestEnv, axum::Router) {
-    let env = TestEnv::new().await;
+    let mut env = TestEnv::new().await;
+    // 可采判定要读内容目录的就绪度（与 `/hosts/{id}/faces` 同口径）：
+    // 夹具默认目录只有 `HostMetrics`，这里切到真实知识目录让 `DatabaseMetrics` 等面就绪。
+    env.config.content_catalog_file = Some(crate::test_support::knowledge_file("catalog.toml"));
+    env.config.content_packs_file = Some(crate::test_support::knowledge_file("packs.toml"));
+    env.config.content_templates_file = Some(crate::test_support::knowledge_file("templates.toml"));
     let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
     {
         let mut snapshot = state.key_services.write().expect("snapshot");

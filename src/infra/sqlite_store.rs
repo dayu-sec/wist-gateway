@@ -9782,6 +9782,10 @@ mod tests {
                 value: "/sbin/launchd".to_string(),
             }],
             selected_units: vec!["mac-metrics".to_string()],
+            selected_unit_origins: vec![wist_contracts::work::SelectionUnitOrigin {
+                unit_id: "mac-metrics".to_string(),
+                origin: "curated".to_string(),
+            }],
             excluded_units: Vec::new(),
             selected_targets: vec!["postgres".to_string()],
             excluded_targets: vec![wist_contracts::work::SelectionTargetExclusion {

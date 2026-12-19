@@ -330,12 +330,16 @@ pub fn build_faces_overview(
     content
         .families()
         .map(|meta| {
-            let platforms: Vec<String> = if meta.platforms.is_empty() {
-                vec!["linux".to_string(), "macos".to_string()]
-            } else {
-                meta.platforms.clone()
-            };
-            let state = if platforms
+            // `platforms` 为空 = 全平台（与 `FamilyMeta::applies_to` 同口径）：
+            // 不能窄化成 linux/macos，否则 Windows 主机计入 `hosts_total` 而 `state` 漏判。
+            let state = if meta.platforms.is_empty() {
+                if content.is_family_ready_any_platform(&meta.id) {
+                    "ready"
+                } else {
+                    "draft"
+                }
+            } else if meta
+                .platforms
                 .iter()
                 .any(|platform| content.is_family_ready(platform, &meta.id))
             {

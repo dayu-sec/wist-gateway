@@ -239,14 +239,19 @@ mod tests {
             faces.metric_faces_for("kafka"),
             vec!["MessageQueueMetrics".to_string()]
         );
-        // 当前没有指标探针的类型：授权可以给，但自动开面不开。
+        // 当前没有指标探针的类型：授权可以给，但自动开面（只消费 metric_faces）不开。
         for service_type in ["redis", "mongodb", "rabbitmq", "nginx", "clickhouse"] {
             assert!(
                 faces.metric_faces_for(service_type).is_empty(),
                 "{service_type}"
             );
-            assert!(!faces.has_collectable_face(service_type), "{service_type}");
         }
+        // 有日志面的类型在页面上仍可能「可采」；只有两者都没有（或引用了 draft 面）
+        // 才判不可采。ready 判定由调用方传入（见 `has_ready_collectable_face`）。
+        assert!(faces.has_collectable_face("redis"));
+        assert!(faces.has_collectable_face("nginx"));
+        assert!(!faces.has_collectable_face("rabbitmq"));
+        assert!(!faces.has_collectable_face("mongodb"));
     }
 
     #[test]

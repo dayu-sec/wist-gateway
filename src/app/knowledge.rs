@@ -203,6 +203,20 @@ impl LoadedKnowledge {
                     None
                 }
             });
+        let sensitivity_policy = match (content.as_deref(), sensitivity_policy) {
+            (Some(content), Some(table)) => match check_auxiliary_catalog_version(
+                "sensitivity-policy.toml",
+                table.catalog_version,
+                content,
+            ) {
+                Ok(()) => Some(table),
+                Err(err) => {
+                    log::warn!("warning: ignoring sensitivity policy: {err}");
+                    None
+                }
+            },
+            (_, table) => table,
+        };
         let configured = content.is_some()
             || purpose_rules.is_some()
             || discovery_policies.is_some()
@@ -225,6 +239,22 @@ impl LoadedKnowledge {
                     }
                 },
             );
+        let service_faces = match (content.as_deref(), service_faces) {
+            (Some(content), Some(table)) => match check_auxiliary_catalog_version(
+                "service-faces.toml",
+                table.catalog_version,
+                content,
+            )
+            .and_then(|()| table.validate_against(content))
+            {
+                Ok(()) => Some(table),
+                Err(err) => {
+                    log::warn!("warning: ignoring service faces: {err}");
+                    None
+                }
+            },
+            (_, table) => table,
+        };
         let configured = configured || service_faces.is_some();
         Self {
             source: if configured {
@@ -327,15 +357,25 @@ impl LoadedKnowledge {
         let exporters = crate::app::exporter_policy::load_optional(&at("exporters.toml"))
             .map_err(|err| KnowledgeLoadError::at(dir, format!("导出器运行参数：{err}")))?
             .map(Arc::new);
-        // 可选：敏感度策略表（D9），旧包缺了不影响装载。
+        // 可选：敏感度策略表（D9），旧包缺了不影响装载；存在时必须与目录同版本。
         let sensitivity_policy =
             crate::app::sensitivity::load_optional(&at("sensitivity-policy.toml"))
-                .map_err(|err| KnowledgeLoadError::at(dir, format!("敏感度策略表：{err}")))?
-                .map(Arc::new);
-        // 可选：服务类型→面投影（D4）；装载后校验引用的面在词表里。
+                .map_err(|err| KnowledgeLoadError::at(dir, format!("敏感度策略表：{err}")))?;
+        if let Some(table) = &sensitivity_policy {
+            check_auxiliary_catalog_version(
+                "sensitivity-policy.toml",
+                table.catalog_version,
+                &content,
+            )
+            .map_err(|err| KnowledgeLoadError::at(dir, err))?;
+        }
+        let sensitivity_policy = sensitivity_policy.map(Arc::new);
+        // 可选：服务类型→面投影（D4）；装载后校验版本与引用的面在词表里。
         let service_faces = crate::app::service_faces::load_optional(&at("service-faces.toml"))
             .map_err(|err| KnowledgeLoadError::at(dir, format!("服务类型投影：{err}")))?;
         if let Some(table) = &service_faces {
+            check_auxiliary_catalog_version("service-faces.toml", table.catalog_version, &content)
+                .map_err(|err| KnowledgeLoadError::at(dir, err))?;
             table
                 .validate_against(&content)
                 .map_err(|err| KnowledgeLoadError::at(dir, err))?;
@@ -351,6 +391,22 @@ impl LoadedKnowledge {
             sensitivity_policy,
             service_faces,
         })
+    }
+}
+
+/// 随目录发布的辅助表（策略表 / 服务投影）必须与内容目录同版本：
+/// 文件存在且声明了 `catalog_version` 时必须等于 `content.catalog_version`；缺省（旧包）放行。
+fn check_auxiliary_catalog_version(
+    name: &str,
+    declared: Option<i64>,
+    content: &crate::app::content::ContentSet,
+) -> Result<(), String> {
+    match declared {
+        Some(version) if version != content.catalog_version => Err(format!(
+            "{name}: catalog_version {version} 与内容目录 catalog_version {} 不一致",
+            content.catalog_version
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -980,6 +1036,41 @@ mod tests {
     fn a_bogus_maturity_is_a_manifest_problem() {
         let err = effective_maturity(Some("alpha")).expect_err("bogus value");
         assert_eq!(err.code(), "package_manifest_inconsistent");
+    }
+
+    #[test]
+    fn auxiliary_tables_must_match_the_content_catalog_version() {
+        let content = crate::app::content::load_content(
+            &crate::test_support::knowledge_file("catalog.toml"),
+            &crate::test_support::knowledge_file("packs.toml"),
+            &crate::test_support::knowledge_file("templates.toml"),
+        )
+        .expect("content");
+        assert!(check_auxiliary_catalog_version("x.toml", None, &content).is_ok());
+        assert!(
+            check_auxiliary_catalog_version("x.toml", Some(content.catalog_version), &content)
+                .is_ok()
+        );
+        assert!(
+            check_auxiliary_catalog_version("x.toml", Some(content.catalog_version + 1), &content)
+                .is_err()
+        );
+
+        // 真实包路径：改掉策略表的 catalog_version 后必须拒载。
+        let dir = stage_real_package();
+        fs::copy(
+            crate::test_support::knowledge_file("sensitivity-policy.toml"),
+            dir.join("sensitivity-policy.toml"),
+        )
+        .expect("copy sensitivity policy");
+        let path = dir.join("sensitivity-policy.toml");
+        let text = fs::read_to_string(&path).expect("read policy");
+        let current = format!("catalog_version = {}", content.catalog_version);
+        let drifted = text.replace(&current, "catalog_version = 1");
+        assert_ne!(drifted, text);
+        fs::write(&path, drifted).expect("write policy");
+        let err = LoadedKnowledge::load_package_dir(&dir).expect_err("mismatch must fail");
+        assert!(format!("{err:?}").contains("catalog_version"), "{err:?}");
     }
 
     #[test]

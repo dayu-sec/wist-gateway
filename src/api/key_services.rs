@@ -40,6 +40,7 @@ use crate::api::admin_auth::require_admin_bearer;
 use crate::api::codes;
 use crate::api::error::ApiError;
 use crate::api::rate_limit;
+use crate::app::content::ContentSet;
 use crate::app::key_service::collection::probeable;
 use crate::app::key_service::collection_request;
 use crate::app::key_service::lifecycle::{CollectionIntent, Grant, InstanceRecord};
@@ -191,8 +192,23 @@ impl<'a> KeyServiceView<'a> {
         provisioning: Option<ProvisioningStatus>,
         migration: Option<CredentialMigration>,
         service_faces: &ServiceFacesTable,
+        content: Option<&ContentSet>,
+        platform: Option<&str>,
     ) -> Self {
         let faces = service_faces.faces_for(&record.service.service_type);
+        let platform = platform.map(str::trim).filter(|value| !value.is_empty());
+        let collectable = probeable(&record.service)
+            && match content {
+                Some(content) => service_faces.has_ready_collectable_face(
+                    &record.service.service_type,
+                    |family| match platform {
+                        Some(platform) => content.is_family_ready(platform, family),
+                        // 主机平台事实还没上报时退回「任一平台就绪」，避免把已就绪面一律算丢。
+                        None => content.is_family_ready_any_platform(family),
+                    },
+                ),
+                None => service_faces.has_collectable_face(&record.service.service_type),
+            };
         Self {
             key: &record.service.key,
             host_id: &record.service.host_id,
@@ -201,8 +217,7 @@ impl<'a> KeyServiceView<'a> {
             identity: &record.service.identity,
             endpoints: &record.service.endpoints,
             exposure: exposure_of(&record.service),
-            collectable: service_faces.has_collectable_face(&record.service.service_type)
-                && probeable(&record.service),
+            collectable,
             log_faces: faces.log_faces,
             metric_faces: faces.metric_faces,
             container_id: record.service.container_id.as_deref(),
@@ -244,6 +259,8 @@ impl<'a> KeyServiceList<'a> {
         generated_at: &'a str,
         records: impl Iterator<Item = &'a InstanceRecord>,
         service_faces: &ServiceFacesTable,
+        content: Option<&ContentSet>,
+        platforms: &BTreeMap<String, String>,
         observed: impl Fn(&InstanceRecord) -> Option<ObservedCollection<'a>>,
         provisioning: impl Fn(&InstanceRecord) -> Option<ProvisioningStatus>,
         migration: impl Fn(&InstanceRecord) -> Option<CredentialMigration>,
@@ -263,6 +280,8 @@ impl<'a> KeyServiceList<'a> {
                     provisioning(record),
                     migration(record),
                     service_faces,
+                    content,
+                    platforms.get(&record.service.host_id).map(String::as_str),
                 )
             })
             .collect();
@@ -389,6 +408,7 @@ pub async fn list_key_services(
     // 逐主机取一次审批单（同一台机上的多个实例共用一份）。开通进度只看审批单事实，
     // 不去解析 agentd 的错误文本。
     let mut approvals: BTreeMap<String, Vec<StoredActionApproval>> = BTreeMap::new();
+    let mut host_platforms: BTreeMap<String, String> = BTreeMap::new();
     for record in &records {
         let host_id = record.service.host_id.clone();
         if agents.contains_key(&host_id) {
@@ -406,6 +426,20 @@ pub async fn list_key_services(
             }
         };
         agents.insert(host_id.clone(), agent);
+        // 按主机平台判断服务面就绪度（与 `/hosts/{id}/faces` 同口径）；读不到事实摘要
+        // 不能静默当成“全平台就绪”，保留空平台走兼容回落。
+        let platform = match state.store.get_agent_fact_summary(&host_id).await {
+            Ok(facts) => facts.map(|facts| facts.os).unwrap_or_default(),
+            Err(err) => {
+                return ApiError::internal(
+                    codes::AGENT_STORE_UNAVAILABLE,
+                    "failed to load agent fact summary",
+                    err,
+                )
+                .into_response();
+            }
+        };
+        host_platforms.insert(host_id.clone(), platform);
         // 同理：读不到审批单不当成「没有单」—— 宁可不显示进度，也不能谎称「未开通」。
         let host_approvals = match state.store.list_action_approvals(Some(&host_id)).await {
             Ok(approvals) => approvals,
@@ -420,15 +454,18 @@ pub async fn list_key_services(
         };
         approvals.insert(host_id, host_approvals);
     }
-    let service_faces = state
-        .knowledge()
+    let knowledge = state.knowledge();
+    let service_faces = knowledge
         .service_faces
         .clone()
         .unwrap_or_else(|| std::sync::Arc::new(ServiceFacesTable::default()));
+    let content = knowledge.content.clone();
     let list = KeyServiceList::build(
         &generated_at,
         records.iter(),
         &service_faces,
+        content.as_deref(),
+        &host_platforms,
         |record| {
             observed_collection_of(
                 record,
@@ -492,11 +529,24 @@ pub async fn list_key_service_candidates(
     };
     // 候选还没被授权，不会有采集结果（不必读 local_work）；但「迁移过来的候选」要看审批历史。
     let mut approvals: BTreeMap<String, Vec<StoredActionApproval>> = BTreeMap::new();
+    let mut host_platforms: BTreeMap<String, String> = BTreeMap::new();
     for record in &records {
         let host_id = record.service.host_id.clone();
         if approvals.contains_key(&host_id) {
             continue;
         }
+        let platform = match state.store.get_agent_fact_summary(&host_id).await {
+            Ok(facts) => facts.map(|facts| facts.os).unwrap_or_default(),
+            Err(err) => {
+                return ApiError::internal(
+                    codes::AGENT_STORE_UNAVAILABLE,
+                    "failed to load agent fact summary",
+                    err,
+                )
+                .into_response();
+            }
+        };
+        host_platforms.insert(host_id.clone(), platform);
         let host_approvals = match state.store.list_action_approvals(Some(&host_id)).await {
             Ok(approvals) => approvals,
             Err(err) => {
@@ -510,15 +560,18 @@ pub async fn list_key_service_candidates(
         };
         approvals.insert(host_id, host_approvals);
     }
-    let service_faces = state
-        .knowledge()
+    let knowledge = state.knowledge();
+    let service_faces = knowledge
         .service_faces
         .clone()
         .unwrap_or_else(|| std::sync::Arc::new(ServiceFacesTable::default()));
+    let content = knowledge.content.clone();
     let list = KeyServiceList::build(
         &generated_at,
         records.iter(),
         &service_faces,
+        content.as_deref(),
+        &host_platforms,
         // 候选还没被授权：它不可能有采集结果，也没必要去读它的审批单。
         |_| None,
         |_| None,
@@ -1323,6 +1376,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn collectable_uses_ready_service_faces_not_only_metric_faces() {
+        let content = crate::app::content::load_content(
+            &crate::test_support::knowledge_file("catalog.toml"),
+            &crate::test_support::knowledge_file("packs.toml"),
+            &crate::test_support::knowledge_file("templates.toml"),
+        )
+        .expect("load content");
+        let face_table = test_faces();
+
+        // redis 只有日志面（DatabaseService，就绪）→ 可采；
+        // nginx 的 NetworkService 目前是 draft → 不可采（与 `/hosts/{id}/faces` 同口径）。
+        let mut redis = record(Some("redis"), "127.0.0.1", 6379);
+        redis.service.service_type = "redis".to_string();
+        redis.service.key = "host-a::redis::6379".to_string();
+        let view = KeyServiceView::of(&redis, None, None, None, &face_table, Some(&content), None);
+        assert!(view.collectable, "就绪的日志面也应算可采：{view:?}");
+
+        let mut nginx = record(Some("nginx"), "0.0.0.0", 80);
+        nginx.service.service_type = "nginx".to_string();
+        nginx.service.key = "host-a::nginx::80".to_string();
+        let view = KeyServiceView::of(&nginx, None, None, None, &face_table, Some(&content), None);
+        assert!(!view.collectable, "draft 面不应算可采：{view:?}");
+
+        let mut kafka = record(Some("kafka"), "0.0.0.0", 9092);
+        kafka.service.service_type = "kafka".to_string();
+        kafka.service.key = "host-a::kafka::9092".to_string();
+        let linux = KeyServiceView::of(
+            &kafka,
+            None,
+            None,
+            None,
+            &face_table,
+            Some(&content),
+            Some("linux"),
+        );
+        assert!(linux.collectable, "linux 上 Kafka 指标面就绪：{linux:?}");
+        let macos = KeyServiceView::of(
+            &kafka,
+            None,
+            None,
+            None,
+            &face_table,
+            Some(&content),
+            Some("macos"),
+        );
+        assert!(!macos.collectable, "跨平台不能误判可采：{macos:?}");
+    }
+
     /// 容器没有发布端口（只在 docker 网络里）也「可达」：agentd 读 `/proc/<pid>/net`
     /// 拿容器 IP 直采。页面必须与 `collection::probeable` 同口径，
     /// 否则会出现「页面说能采、采集面却不开」。
@@ -1333,7 +1435,7 @@ mod tests {
         container.service.key = "host-a::postgres::container-field-pg".to_string();
 
         let face_table = test_faces();
-        let view = KeyServiceView::of(&container, None, None, None, &face_table);
+        let view = KeyServiceView::of(&container, None, None, None, &face_table, None, None);
         assert_eq!(view.exposure, exposure::CONTAINER);
         assert!(view.collectable, "容器网络可达 → 授权后应能开面");
 
@@ -1341,7 +1443,7 @@ mod tests {
         let mut bare = container.clone();
         bare.service.container_id = None;
         bare.service.key = "host-a::postgres::5432".to_string();
-        let view = KeyServiceView::of(&bare, None, None, None, &face_table);
+        let view = KeyServiceView::of(&bare, None, None, None, &face_table, None, None);
         assert_eq!(view.exposure, exposure::INTERNAL);
         assert!(!view.collectable);
     }

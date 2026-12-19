@@ -23,8 +23,9 @@ use orion_error::prelude::*;
 use serde::Deserialize;
 use wist_contracts::fact_summary::EPHEMERAL_PORT_START;
 use wist_contracts::work::{
-    CONTAINER_LOG_ROOT, ContainerFilters, EXECUTABLE_SOURCE_KINDS, is_container_log_target,
-    is_dispatchable_source, is_explicit_path,
+    CONTAINER_LOG_ROOT, CollectionSourceKind, ContainerFilters, EXECUTABLE_SOURCE_KINDS, WorkSpec,
+    WorkSpecSource, WorkSpecUnit, is_container_log_target, is_dispatchable_source,
+    is_explicit_path,
 };
 use wist_error::{ConfigError, ConfigReason, ConfigResult};
 
@@ -79,8 +80,9 @@ pub const FAMILIES: &[&str] = &[
     // 容器运行指标（每容器一条序列；平台 linux）。与 `HostMetrics`（整机）粒度不同，
     // 与 `ContainerWorkload`（容器 stdout 日志）是两类内容。
     "ContainerMetrics",
-    // 应用日志（自定义采集目录）：**没有知识库单元** —— 采集目录由管理 API 按主机配置，
-    // 网关物化成一个固定单元 `application-log`。描述“业务应用自己的日志”，
+    // 应用日志：Windows 有 curated 知识库单元 `windows-evtlog-application`；Linux/macOS
+    // （及可选 Windows）的自定义目录由管理 API 按主机配置，物化为 `host_config` 单元
+    // `application-log-<source_id>`（D8）。描述“业务应用自己的日志”，
     // 与 `MiscSystem`（系统杂项）量级/保留期/消费者都不同，所以单开一面。
     "ApplicationLog",
 ];
@@ -954,6 +956,27 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
             unit.capability
         )));
     }
+    // 轴 A：capability 由所属面的 content_kind 派生（旧包无 content_kind 时不判）。
+    // 流单元的旧 `collect_logs` 兼容到迁移收口，但给出告警方便清点。
+    let family_content_kind = meta.content_kind.trim();
+    if !family_content_kind.is_empty()
+        && let Some(expected) =
+            wist_contracts::work::content_kind::capability_of(family_content_kind)
+        && unit.capability != expected
+    {
+        let legacy_flow = family_content_kind == wist_contracts::work::content_kind::FLOW_RECORDS
+            && unit.capability == wist_contracts::work::capability::COLLECT_LOGS;
+        if legacy_flow {
+            log::warn!(
+                "event=CollectionUnitLegacyFlowCapability unit={id} capability=collect_logs expected=collect_flows"
+            );
+        } else {
+            return Err(invalid(format!(
+                "unit {id}: capability {:?} does not match family {} content_kind {:?} (expected {expected:?})",
+                unit.capability, unit.family, family_content_kind
+            )));
+        }
+    }
     if !unit.origin.trim().is_empty()
         && !wist_contracts::work::unit_origin::ALL.contains(&unit.origin.as_str())
     {
@@ -1082,6 +1105,17 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
                 source.kind,
                 known_source_kinds()
             )));
+        }
+        if !family_content_kind.is_empty()
+            && let Some(parsed) = CollectionSourceKind::parse(&source.kind)
+        {
+            let source_content_kind = parsed.content_kind();
+            if source_content_kind != family_content_kind {
+                return Err(invalid(format!(
+                    "unit {id}: source kind {} is content_kind {source_content_kind}, but family {} is {family_content_kind}",
+                    source.kind, unit.family
+                )));
+            }
         }
         // 字面值 / `from_dir` **二选一**（fail-closed：两个都给说明策展没想清楚要采哪）。
         match (source.from_dir.as_deref(), source.target.trim()) {
@@ -1235,6 +1269,34 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
                 source.kind, source.multiline
             )));
         }
+    }
+    // 三处入口共用同一份 WorkSpec v2 契约校验（D5）：知识库装载期也做一次
+    // `WorkSpec -> WorkSpecV2` 形状与跨 kind 参数校验，避免只等网关物化/agentd apply 才报。
+    let contract_spec = WorkSpec {
+        units: vec![WorkSpecUnit {
+            unit_id: unit.unit_id.clone(),
+            capability: unit.capability.clone(),
+            rule_ref: unit.rule_ref.clone(),
+            requires_privilege: unit.requires_privilege.clone(),
+            sources: unit
+                .sources
+                .iter()
+                .map(|source| WorkSpecSource {
+                    kind: source.kind.clone(),
+                    target: source.target.clone(),
+                    multiline: source.multiline.clone(),
+                    exclude_globs: source.exclude_globs.clone(),
+                    suffixes: source.suffixes.clone(),
+                    filters: source.filters.clone(),
+                    drop_if_contains: source.drop_if_contains.clone(),
+                })
+                .collect(),
+        }],
+    };
+    if let Err(err) = contract_spec.to_v2() {
+        return Err(invalid(format!(
+            "unit {id}: violates WorkSpec v2 contract: {err}"
+        )));
     }
     // 「采集就绪」不能只靠人喊：`active` 必须有一条**今天真能派下去采**的来源。
     //
@@ -1710,6 +1772,13 @@ impl ContentSet {
         self.units
             .values()
             .any(|unit| unit.platform == platform && unit.family == family && unit.collect_ready())
+    }
+
+    /// 面在**任一平台**上是否采集就绪（用于没有平台上下文的汇总视图，如关键服务列表）。
+    pub fn is_family_ready_any_platform(&self, family: &str) -> bool {
+        self.units
+            .values()
+            .any(|unit| unit.family == family && unit.collect_ready())
     }
 
     /// 某平台**基线包**（`kind = Baseline`）覆盖的面集（已排序）。
@@ -3399,6 +3468,57 @@ target = "/var/log/x.log"
     }
 
     #[test]
+    fn flow_units_are_gated_on_agentd_0_71_for_collect_flows() {
+        let set = load_content(
+            &crate::test_support::knowledge_file("catalog.toml"),
+            &crate::test_support::knowledge_file("packs.toml"),
+            &crate::test_support::knowledge_file("templates.toml"),
+        )
+        .expect("load checked-in content");
+        let host_facts = facts("linux", &[]);
+        let roots: Vec<String> = Vec::new();
+
+        let old = set
+            .expand("linux-host", &host_facts, context(&roots, Some("0.70.0")))
+            .expect("expand old");
+        for unit_id in [
+            "linux-host-flow",
+            "linux-overlay-flow",
+            "linux-internal-flow",
+        ] {
+            let excluded = old
+                .excluded_units
+                .iter()
+                .find(|unit| unit.unit_id == unit_id)
+                .unwrap_or_else(|| panic!("{unit_id} 应在排除名单"));
+            assert_eq!(excluded.reason_code, "agent_too_old", "{excluded:?}");
+            assert_eq!(
+                excluded.condition.as_deref(),
+                Some("agentd_min_version:0.71.0"),
+                "{excluded:?}"
+            );
+        }
+
+        let new = set
+            .expand("linux-host", &host_facts, context(&roots, Some("0.71.0")))
+            .expect("expand new");
+        let network = new
+            .works
+            .iter()
+            .find(|work| work.family == "NetworkFlow")
+            .expect("NetworkFlow work");
+        assert_eq!(network.selected_units, vec!["linux-host-flow"]);
+        assert_eq!(network.capability, "collect_flows");
+        let internal = new
+            .works
+            .iter()
+            .find(|work| work.family == "InternalFlow")
+            .expect("InternalFlow work");
+        assert_eq!(internal.selected_units, vec!["linux-internal-flow"]);
+        assert_eq!(internal.capability, "collect_flows");
+    }
+
+    #[test]
     fn linux_host_expands_the_collect_ready_families() {
         // LinuxHost 模板（`linux-base` 包）不包含**外部系统指标**面：
         // 数据库 / 消息队列指标是目的相关的（要 root 读别人的 `/proc`），在
@@ -3442,7 +3562,8 @@ target = "/var/log/x.log"
                 // 合并后：外部系统指标面在所有 Linux 机器上展开（目标驱动，没 target 就待就绪）。
                 "DatabaseMetrics",
                 "MessageQueueMetrics",
-                "NetworkFlow",
+                // `NetworkFlow` / `InternalFlow` 的单元要求 agentd ≥ 0.71.0（`collect_flows`
+                // 能力名），本夹具没上报 agentd 版本 → 在预检/展开时被裁掉。
             ]
         );
         assert_eq!(
@@ -3484,14 +3605,11 @@ target = "/var/log/x.log"
                 ("linux-misc-system", "collect_not_ready"),
                 ("linux-network-service", "collect_not_ready"),
                 ("linux-suricata-eve", "fact_not_collected"),
-                // 覆盖网全流量面（知识库 0.18.0 起）：单元带 `min_agentd_version = "0.61.1"`，
+                // 三个流单元都带 `capability = collect_flows`，该能力名从 agentd 0.71.0 起才有：
                 // 本夹具没上报 agentd 版本 → 在派下之前就被裁掉（与容器指标同一种姿态）。
-                // 内网关注面（D7：独立面 `InternalFlow`，新单元 `linux-internal-flow`）
-                // 要求 agentd 0.68.0。
+                ("linux-host-flow", "agent_too_old"),
                 ("linux-overlay-flow", "agent_too_old"),
                 ("linux-internal-flow", "agent_too_old"),
-                // `linux-flow`（`linux-host-flow`）自知识库 0.15.0 起是 active：不再出现在排除名单里，
-                // 它已经作为 `NetworkFlow` 面展开（见上面 `works` 的期望）。
             ],
             "LinuxHost 只应排除事实门不成立的单元（容器根 / 关键进程 / Suricata 输出）"
         );
@@ -4382,6 +4500,66 @@ target = "/var/log/x.log"
             .find(|unit| unit.unit_id == "linux-overlay-flow")
             .expect("overlay flow unit");
         assert!(unit.collect_ready());
+    }
+
+    #[test]
+    fn rejects_capability_and_source_kind_that_disagree_with_family_content_kind() {
+        let families = r#"
+[[families]]
+id = "HostMetrics"
+platforms = ["linux", "macos", "windows"]
+content_kind = "Metrics"
+scope = "host"
+impact_scope = "organization"
+exploitability = "unusable"
+semantics_version = 1
+name_zh = "主机指标"
+name_en = "Host metrics"
+summary_zh = "x"
+summary_en = "x"
+
+[[families]]
+id = "DatabaseService"
+platforms = ["linux"]
+content_kind = "Logs"
+scope = "service_instance"
+impact_scope = "organization"
+exploitability = "low_cost"
+semantics_version = 1
+name_zh = "数据库日志"
+name_en = "Database logs"
+summary_zh = "x"
+summary_en = "x"
+"#;
+        let with_families = CATALOG.replacen("[[units]]", &format!("{families}\n[[units]]"), 1);
+
+        let bad_capability = with_families.replacen(
+            "family = \"DatabaseService\"\ncapability = \"collect_logs\"",
+            "family = \"DatabaseService\"\ncapability = \"collect_metrics\"",
+            1,
+        );
+        let err =
+            parse_content(&bad_capability, PACKS, TEMPLATES).expect_err("capability mismatch");
+        assert!(
+            err.to_string()
+                .contains("does not match family DatabaseService content_kind"),
+            "{err}"
+        );
+
+        let bad_source = with_families.replacen(
+            "kind = \"FileGlob\"\ntarget = \"/var/log/postgresql.log\"",
+            "kind = \"MetricInterval\"\ntarget = \"15s\"",
+            1,
+        );
+        let err = parse_content(&bad_source, PACKS, TEMPLATES).expect_err("source kind mismatch");
+        assert!(
+            err.to_string()
+                .contains("source kind MetricInterval is content_kind Metrics"),
+            "{err}"
+        );
+
+        // 正确的面 + 单元组合仍可装载。
+        parse_content(&with_families, PACKS, TEMPLATES).expect("matching content_kind parses");
     }
 
     #[test]
