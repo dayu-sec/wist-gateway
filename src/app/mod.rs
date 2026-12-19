@@ -34,6 +34,13 @@ pub mod knowledge;
 /// 不同点是它允许“可选”（旧包没有这个文件时回落到 agentd 内置表）。
 pub mod exporter_policy;
 
+/// 采集敏感度策略表（知识库 `sensitivity-policy.toml`，D9）：两维 → 策略档/参数基线。
+/// 与 `exporter_policy` 同一姿态：可选、只读、随知识库包按 `catalog_version` 生效。
+pub mod sensitivity;
+
+/// 服务类型 → 采集面投影（D4，来源 wist-software-kb profile，随知识库包发布）。
+pub mod service_faces;
+
 // NOTE(hand-added): 采集内容目录（catalog / packs / templates）的装载、校验与
 // 「按面展开」。对应模型 Control.Agent.Content；与 purpose/discovery_policy 同类，
 // 值留 content/、只读不内嵌。重新生成控制面代码时需回补本模块。

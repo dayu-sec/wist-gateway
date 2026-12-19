@@ -25,6 +25,8 @@ use wist_contracts::discovery_policy::DiscoveryAspectPolicySet;
 use crate::app::content::ContentSet;
 use crate::app::exporter_policy::ExporterPolicyTable;
 use crate::app::purpose::PurposeRuleTable;
+use crate::app::sensitivity::SensitivityPolicyTable;
+use crate::app::service_faces::ServiceFacesTable;
 use crate::infra::{AdminConfig, Store, StoredKnowledgePackage};
 
 /// 包内五份数据的文件名（与 `wist-knowledge` 制品一致）。
@@ -54,6 +56,10 @@ pub struct LoadedKnowledge {
     /// 导出器运行参数（二进制搜索目录 / 周期 / 超时）。**可选**：旧包没有这份文件，
     /// 缺了就让 agentd 用内置表（不能因为少一份可选数据而拒载整包）。
     pub exporters: Option<Arc<ExporterPolicyTable>>,
+    /// 敏感度策略表（D9）：旧包没有这份文件，缺了不影响装载。
+    pub sensitivity_policy: Option<Arc<SensitivityPolicyTable>>,
+    /// 服务类型 → 面投影（D4）：旧包缺了没影响，只是服务面映射为空。
+    pub service_faces: Option<Arc<ServiceFacesTable>>,
 }
 
 /// 这份内容从哪来 —— 决定了"空载"该怎么向人解释（设计 §8.7）。
@@ -110,6 +116,8 @@ impl LoadedKnowledge {
             purpose_rules: None,
             discovery_policies: None,
             exporters: None,
+            sensitivity_policy: None,
+            service_faces: None,
         }
     }
 
@@ -180,10 +188,44 @@ impl LoadedKnowledge {
                     }
                 },
             );
+        let sensitivity_policy = config
+            .content_catalog_file
+            .as_deref()
+            .and_then(|catalog| catalog.parent())
+            .map(|dir| dir.join("sensitivity-policy.toml"))
+            .and_then(|path| match crate::app::sensitivity::load_optional(&path) {
+                Ok(table) => table.map(Arc::new),
+                Err(err) => {
+                    log::warn!(
+                        "warning: failed to load sensitivity policy {}: {err}",
+                        path.display()
+                    );
+                    None
+                }
+            });
         let configured = content.is_some()
             || purpose_rules.is_some()
             || discovery_policies.is_some()
-            || exporters.is_some();
+            || exporters.is_some()
+            || sensitivity_policy.is_some();
+        let service_faces = config
+            .content_catalog_file
+            .as_deref()
+            .and_then(|catalog| catalog.parent())
+            .map(|dir| dir.join("service-faces.toml"))
+            .and_then(
+                |path| match crate::app::service_faces::load_optional(&path) {
+                    Ok(table) => table.map(Arc::new),
+                    Err(err) => {
+                        log::warn!(
+                            "warning: failed to load service faces {}: {err}",
+                            path.display()
+                        );
+                        None
+                    }
+                },
+            );
+        let configured = configured || service_faces.is_some();
         Self {
             source: if configured {
                 KnowledgeSource::ConfigFiles
@@ -195,6 +237,8 @@ impl LoadedKnowledge {
             purpose_rules,
             discovery_policies,
             exporters,
+            sensitivity_policy,
+            service_faces,
         }
     }
 
@@ -283,6 +327,20 @@ impl LoadedKnowledge {
         let exporters = crate::app::exporter_policy::load_optional(&at("exporters.toml"))
             .map_err(|err| KnowledgeLoadError::at(dir, format!("导出器运行参数：{err}")))?
             .map(Arc::new);
+        // 可选：敏感度策略表（D9），旧包缺了不影响装载。
+        let sensitivity_policy =
+            crate::app::sensitivity::load_optional(&at("sensitivity-policy.toml"))
+                .map_err(|err| KnowledgeLoadError::at(dir, format!("敏感度策略表：{err}")))?
+                .map(Arc::new);
+        // 可选：服务类型→面投影（D4）；装载后校验引用的面在词表里。
+        let service_faces = crate::app::service_faces::load_optional(&at("service-faces.toml"))
+            .map_err(|err| KnowledgeLoadError::at(dir, format!("服务类型投影：{err}")))?;
+        if let Some(table) = &service_faces {
+            table
+                .validate_against(&content)
+                .map_err(|err| KnowledgeLoadError::at(dir, err))?;
+        }
+        let service_faces = service_faces.map(Arc::new);
         Ok(Self {
             source: KnowledgeSource::None,
             generation: 0,
@@ -290,6 +348,8 @@ impl LoadedKnowledge {
             purpose_rules: Some(Arc::new(purpose_rules)),
             discovery_policies: Some(Arc::new(discovery_policies)),
             exporters,
+            sensitivity_policy,
+            service_faces,
         })
     }
 }

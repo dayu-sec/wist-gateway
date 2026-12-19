@@ -1094,46 +1094,26 @@ pub(crate) async fn grant_standing_work_as(
         agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
         flow_interface: flow_interface.as_deref(),
     };
-    let spec_result = if work_rules::is_host_configured_family(family) {
-        // 按主机配置的面：单元来自这台机器的自定义采集目录，不走模板展开。
-        // 授权 = 启用这一面；没有目录就是「还没配」，给一条能直接照做的报错。
-        if !requested_spec.is_empty() {
-            return ApiError::bad_request(
-                codes::WORK_SPEC_UNDERIVABLE,
-                format!("{family} 不支持手写 spec：目录/后缀由采集目录配置驱动"),
-            )
-            .into_response();
-        }
-        let sources = match state.store.list_agent_custom_log_sources(agent_id).await {
-            Ok(sources) => sources,
-            Err(err) => {
-                return ApiError::internal(
-                    codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
-                    "failed to load custom log sources",
-                    err,
-                )
-                .into_response();
+    // D8：来源统一按面的 origins 管线处理（curated + host_config 合并选中）。
+    let custom_log_sources =
+        if content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG) {
+            match state.store.list_agent_custom_log_sources(agent_id).await {
+                Ok(sources) => sources,
+                Err(err) => {
+                    return ApiError::internal(
+                        codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+                        "failed to load custom log sources",
+                        err,
+                    )
+                    .into_response();
+                }
             }
+        } else {
+            Vec::new()
         };
-        if sources.is_empty() {
-            return ApiError::conflict(
-                codes::CUSTOM_LOG_SOURCE_INVALID,
-                format!(
-                    "{family} 还没有采集目录：先在「采集目录」页配置至少一条 \
-                     （PUT /api/v1/admin/agents/{{agent_id}}/custom-log-sources/{{source_id}}）再授权"
-                ),
-            )
-            .into_response();
-        }
-        work_rules::materialize_custom_log_spec(&sources, capabilities.as_ref()).map(|spec| {
-            (
-                spec.expect("materialize_custom_log_spec returns Some on success"),
-                content.catalog_version,
-            )
-        })
-    } else if requested_spec.is_empty() {
+    let spec_result = if requested_spec.is_empty() {
         // 与预检**同一份**事实（已在上面取好）：摘要 + 路径维度被本机实测覆盖。
-        work_rules::derive_spec(
+        work_rules::derive_spec_with_origins(
             content,
             &machine_class,
             platform,
@@ -1141,7 +1121,15 @@ pub(crate) async fn grant_standing_work_as(
             &facts,
             capabilities.as_ref(),
             source_context,
+            &custom_log_sources,
         )
+    } else if content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
+    {
+        return ApiError::bad_request(
+            codes::WORK_SPEC_UNDERIVABLE,
+            format!("{family} 不支持手写 spec：目录/后缀由采集目录配置驱动"),
+        )
+        .into_response();
     } else {
         work_rules::validate_spec(
             content,
@@ -1164,6 +1152,68 @@ pub(crate) async fn grant_standing_work_as(
         Err(rejection) => return rejection_response(rejection),
     };
     let now = chrono::Utc::now().to_rfc3339();
+    // D6：受控授权来源。暂停/恢复/撤回不改写原始来源；重复授权不降级更高优先级来源
+    // （人工/模板 > 关键服务 > 自动基线）；已撤回后的重新授权记新来源。
+    let incoming_origin = wist_contracts::work::grant_origin::from_actor(updated_by);
+    let grant_origin = match existing.as_ref() {
+        Some(existing) if existing.status != "revoked" => {
+            let current = if existing.grant_origin.trim().is_empty() {
+                wist_contracts::work::grant_origin::from_actor(&existing.updated_by)
+            } else {
+                existing.grant_origin.as_str()
+            };
+            if wist_contracts::work::grant_origin::priority(current)
+                > wist_contracts::work::grant_origin::priority(incoming_origin)
+            {
+                current.to_string()
+            } else {
+                incoming_origin.to_string()
+            }
+        }
+        _ => incoming_origin.to_string(),
+    };
+    let spec_origin = if !requested_spec.is_empty() {
+        wist_contracts::work::spec_origin::MANUAL
+    } else if content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
+        && !custom_log_sources.is_empty()
+    {
+        wist_contracts::work::spec_origin::HOST_CONFIG
+    } else {
+        wist_contracts::work::spec_origin::CURATED
+    }
+    .to_string();
+    let mode = if !requested_spec.is_empty() {
+        "manual"
+    } else if content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
+        && !custom_log_sources.is_empty()
+    {
+        "derived"
+    } else {
+        "template"
+    };
+    // G1 授权/重新授权时落选中依据（与展开同源；D6/D4）。
+    let selection_basis = work_rules::build_selection_basis(
+        content,
+        &machine_class,
+        platform,
+        family,
+        &facts,
+        source_context,
+        &custom_log_sources,
+        &spec,
+        catalog_version,
+        mode,
+        updated_by,
+        &now,
+    );
+    if let Err(detail) = selection_basis.validate() {
+        return ApiError::internal(
+            codes::WORK_GRANT_BUILD_FAILED,
+            "failed to build selection basis",
+            detail,
+        )
+        .into_response();
+    }
     let work = StandingWork {
         work_id: existing
             .as_ref()
@@ -1177,13 +1227,35 @@ pub(crate) async fn grant_standing_work_as(
         plan_version,
         effective_from: now.clone(),
         status: "active".to_string(),
+        grant_origin,
+        spec_origin,
         updated_by: updated_by.to_string(),
         updated_at: now.clone(),
     };
+    if let Err(detail) = work.validate_origins() {
+        return ApiError::internal(
+            codes::WORK_GRANT_BUILD_FAILED,
+            "failed to build standing work",
+            detail,
+        )
+        .into_response();
+    }
     if let Err(err) = state.store.save_standing_work(&work).await {
         return ApiError::internal(
             codes::STANDING_WORK_STORE_FAILED,
             "failed to store standing work",
+            err,
+        )
+        .into_response();
+    }
+    if let Err(err) = state
+        .store
+        .save_standing_work_basis(&work.work_id, &selection_basis, &now)
+        .await
+    {
+        return ApiError::internal(
+            codes::STANDING_WORK_STORE_FAILED,
+            "failed to store selection basis",
             err,
         )
         .into_response();
@@ -1703,6 +1775,13 @@ fn one_shot_work_id(agent_id: &str, action: &str, issued_at: &str) -> String {
 struct StandingWorkView {
     #[serde(flatten)]
     work: StandingWork,
+    /// 授权来源（D6）：`admin` / `template` / `key_service` / `auto_baseline`。
+    grant_origin: String,
+    /// 内容规格来源（D6/D8）：`curated` / `host_config` / `manual`。
+    spec_origin: String,
+    /// 选中依据（D6/D4）：G1 授权/重新授权时的展开快照。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection_basis: Option<wist_contracts::work::SelectionBasis>,
     /// Agent 最近一次确认；从未确认过是 `None`（那就是漂移）。
     ack: Option<StoredWorkAck>,
 }
@@ -1790,7 +1869,32 @@ pub async fn view_agent_work(
             Ok(ack) => ack,
             Err(response) => return *response,
         };
-        standing_views.push(StandingWorkView { work, ack });
+        let selection_basis = match state.store.get_standing_work_basis(&work.work_id).await {
+            Ok(basis) => basis,
+            Err(err) => {
+                return ApiError::internal(
+                    codes::STANDING_WORK_UNAVAILABLE,
+                    "failed to load selection basis",
+                    err,
+                )
+                .into_response();
+            }
+        };
+        standing_views.push(StandingWorkView {
+            grant_origin: if work.grant_origin.trim().is_empty() {
+                wist_contracts::work::grant_origin::from_actor(&work.updated_by).to_string()
+            } else {
+                work.grant_origin.clone()
+            },
+            spec_origin: if work.spec_origin.trim().is_empty() {
+                wist_contracts::work::spec_origin::CURATED.to_string()
+            } else {
+                work.spec_origin.clone()
+            },
+            selection_basis,
+            work,
+            ack,
+        });
     }
     let mut one_shot_views = Vec::new();
     for work in outstanding_one_shot(&one_shot) {

@@ -138,6 +138,48 @@ async fn gateway_agents(
     })
 }
 
+/// 新模型 `(prerequisites, result)` → 旧兼容 `status`（D10：旧字段由新字段派生）。
+fn collection_status_from_result(
+    value: &wist_contracts::local_work::AgentLocalCollection,
+) -> Option<&'static str> {
+    use wist_contracts::local_work::{collection_result, collection_status};
+    if value.result.is_empty() {
+        return None;
+    }
+    Some(match value.result.as_str() {
+        collection_result::SUCCESS => collection_status::OK,
+        collection_result::PARTIAL => collection_status::DEGRADED,
+        collection_result::FAILURE => collection_status::FAILED,
+        collection_result::CANCELLED => collection_status::PAUSED,
+        collection_result::PENDING => collection_status::UNKNOWN,
+        _ => collection_status::UNKNOWN,
+    })
+}
+
+/// 新模型 `reasons` → 旧兼容 `detail`（无原因时返回旧 `detail`）。
+fn derived_collection_detail(
+    value: &wist_contracts::local_work::AgentLocalCollection,
+) -> Option<String> {
+    if value.reasons.is_empty() {
+        return None;
+    }
+    let text = value
+        .reasons
+        .iter()
+        .map(|reason| {
+            if reason.subject.is_empty() {
+                reason.detail.clone()
+            } else if reason.detail.is_empty() {
+                reason.subject.clone()
+            } else {
+                format!("{}: {}", reason.subject, reason.detail)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    non_empty(&text)
+}
+
 /// 数据清单里最多带多少份调查报告（摘要，按新 → 旧）。
 ///
 /// 与网关自己的「调查报告」页（最近 50 条）不同：上报给中心的是**清单**，
@@ -167,7 +209,7 @@ async fn agent_data_manifest(
         .iter()
         // 撤回与被取代的历史版本不进清单：清单答的是「现在被授权采集什么」。
         .filter(|work| work.status == "active" || work.status == "paused")
-        .map(|work| {
+        .filter_map(|work| {
             let local_work = local.and_then(|local| {
                 local
                     .standing
@@ -175,15 +217,21 @@ async fn agent_data_manifest(
                     .find(|entry| entry.work_id == work.work_id)
             });
             let collection = local_work.and_then(|entry| entry.collection.as_ref());
-            AgentCollectionEntry {
+            let entry = AgentCollectionEntry {
                 family: work.family.clone(),
                 work_id: work.work_id.clone(),
                 status: work.status.clone(),
                 plan_version: work.plan_version,
                 acknowledged_version: local_work.and_then(|entry| entry.acknowledged_version),
-                // 兼容字段：供未升级的中心 / 页面使用。
-                collection_status: collection.and_then(|value| non_empty(&value.status)),
-                collection_detail: collection.and_then(|value| non_empty(&value.detail)),
+                // 兼容字段：优先旧字段；旧字段缺席时由新模型派生（D10）。
+                collection_status: collection.and_then(|value| {
+                    non_empty(&value.status).or_else(|| {
+                        collection_status_from_result(value).map(str::to_string)
+                    })
+                }),
+                collection_detail: collection.and_then(|value| {
+                    non_empty(&value.detail).or_else(|| derived_collection_detail(value))
+                }),
                 // 新模型三字段：新消费方以 `collection_result` 为准。
                 collection_prerequisites: collection
                     .and_then(|value| non_empty(&value.prerequisites)),
@@ -201,7 +249,30 @@ async fn agent_data_manifest(
                             .collect()
                     })
                 }),
+                collection_targets: collection.map(|value| {
+                    value
+                        .targets
+                        .iter()
+                        .map(|target| wist_control::AgentCollectionTarget {
+                            target_ref: target.target_ref.clone(),
+                            resource_ref: target.resource_ref.clone(),
+                            status: target.status.clone(),
+                            last_error: target.last_error.clone(),
+                        })
+                        .collect()
+                }),
                 inputs: spec_sources(&work.spec),
+            };
+            match entry.validate() {
+                Ok(()) => Some(entry),
+                Err(detail) => {
+                    log::warn!(
+                        "event=AgentCollectionEntryInvalid agent_id={} work_id={} detail=\"{detail}\"",
+                        agent.agent_id,
+                        work.work_id
+                    );
+                    None
+                }
             }
         })
         .collect();
@@ -241,7 +312,7 @@ async fn agent_data_manifest(
 /// spec 是网关自己物化出来的，解析失败说明库里有一份损坏的工作 —— 那是网关自己的
 /// 不变式问题：清单只跳过它，不因此让整份机队上报失败。
 fn spec_sources(spec: &str) -> Vec<AgentDataSource> {
-    let Ok(spec) = WorkSpec::parse(spec) else {
+    let Ok(spec) = WorkSpec::parse_any(spec) else {
         return Vec::new();
     };
     let mut seen = std::collections::BTreeSet::new();
@@ -299,6 +370,7 @@ mod tests {
                         collection_prerequisites: None,
                         collection_result: None,
                         collection_reasons: None,
+                        collection_targets: None,
                         inputs: vec![AgentDataSource {
                             kind: "MetricInterval".into(),
                             target: "15s".into(),

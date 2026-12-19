@@ -17,7 +17,8 @@ use crate::app::content::ContentSet;
 use crate::infra::{StoredAgentFactSummary, StoredCustomLogSource, StoredOneShotWork};
 use wist_contracts::capability_report::LogsCapabilities;
 use wist_contracts::work::{
-    DROP_IF_CONTAINS_SUBSTRING, OneShotWork, WorkSpec, WorkSpecSource, WorkSpecUnit,
+    ContainerFilters, DROP_IF_CONTAINS_SUBSTRING, OneShotWork, SelectionTargetExclusion, WorkSpec,
+    WorkSpecSource, WorkSpecUnit,
 };
 
 /// 授权/撤回被拒的原因。映射成 HTTP 状态码是 api 层的事。
@@ -61,14 +62,10 @@ pub fn check_family(content: &ContentSet, family: &str) -> Result<(), WorkReject
 ///
 /// 注意这里**不**看 `rule_ref`（解析就绪）：采原文不需要解析规则。
 ///
-/// **例外：按主机配置的 `ApplicationLog`**。这一面在知识库里没有单元（来源是每台机器的
-/// 自定义采集目录），所以「有没有 active 单元」这个判据永远为假。它的就绪条件是
-/// 「这台机器至少配了一条采集目录」，而那是**每台机器**的事实，判定在授权 handler 里做
-/// （这里拿不到 agent_id）。
-pub fn is_host_configured_family(family: &str) -> bool {
-    family == wist_contracts::work::CUSTOM_LOG_FAMILY
-}
-
+/// 面在平台上是否**可授权**：先看适不适用，再看**采集就绪度**。
+///
+/// 声明支持 `host_config` 来源的面（D8：`ApplicationLog`）即使没有 curated active 单元，
+/// 也可由每主机配置物化单元进入授权（具体有没有配置由授权 handler 检查）。
 pub fn check_family_grantable(
     content: &ContentSet,
     family: &str,
@@ -80,7 +77,9 @@ pub fn check_family_grantable(
             "collection family {family} does not apply to platform {platform}"
         )));
     }
-    if !is_host_configured_family(family) && !content.is_family_ready(platform, family) {
+    let supports_host_config =
+        content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG);
+    if !supports_host_config && !content.is_family_ready(platform, family) {
         return Err(WorkRejection::Conflict(format!(
             "collection family {family} is not ready on {platform} (collect_not_ready): \
              该面还没有 status = active 的采集单元"
@@ -159,6 +158,265 @@ pub fn derive_spec(
     .map(|spec| (spec, work.catalog_version))
 }
 
+/// 按面的**来源并集**派生 spec：curated（目录单元）+ host_config（每主机配置物化单元，D8）。
+///
+/// 同一平台两类并存时合并选中（例：Windows 的 `ApplicationLog` curated EvtApi 单元 +
+/// 每主机自定义目录单元）；只能有一类时走对应分支。
+pub fn derive_spec_with_origins(
+    content: &ContentSet,
+    machine_class: &str,
+    platform: &str,
+    family: &str,
+    facts: &StoredAgentFactSummary,
+    capabilities: Option<&LogsCapabilities>,
+    log_sources: crate::app::log_source::SourceContext<'_>,
+    custom_log_sources: &[StoredCustomLogSource],
+) -> Result<(String, i64), WorkRejection> {
+    let supports_host =
+        content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG);
+    let curated = derive_spec(
+        content,
+        machine_class,
+        platform,
+        family,
+        facts,
+        capabilities,
+        log_sources,
+    );
+    let host_units = if supports_host && !custom_log_sources.is_empty() {
+        materialize_custom_log_units(custom_log_sources, capabilities)?
+    } else {
+        Vec::new()
+    };
+    let mut units: Vec<WorkSpecUnit> = Vec::new();
+    let mut catalog_version = content.catalog_version;
+    match curated {
+        Ok((encoded, curated_version)) => {
+            let parsed = WorkSpec::parse_any(&encoded).map_err(|err| {
+                WorkRejection::Conflict(format!("failed to parse curated spec: {err}"))
+            })?;
+            units.extend(parsed.units);
+            catalog_version = curated_version;
+        }
+        Err(rejection) => {
+            if supports_host && custom_log_sources.is_empty() {
+                return Err(WorkRejection::Conflict(format!(
+                    "{family} 还没有采集目录：先在「采集目录」页配置至少一条 \
+                     （PUT /api/v1/admin/agents/{{agent_id}}/custom-log-sources/{{source_id}}）再授权"
+                )));
+            }
+            if host_units.is_empty() {
+                return Err(rejection);
+            }
+        }
+    }
+    for unit in host_units {
+        if units
+            .iter()
+            .any(|existing| existing.unit_id == unit.unit_id)
+        {
+            return Err(WorkRejection::Conflict(format!(
+                "duplicate unit_id {:?} across curated and host_config sources",
+                unit.unit_id
+            )));
+        }
+        units.push(unit);
+    }
+    if units.is_empty() {
+        return Err(WorkRejection::Conflict(format!(
+            "no collectable source for family {family}"
+        )));
+    }
+    let encoded =
+        encode_work_spec(&WorkSpec { units }, capabilities).map_err(WorkRejection::Conflict)?;
+    Ok((encoded, catalog_version))
+}
+
+/// 用主机事实里的容器名展开容器选择器的名字维度（D4 审计）。
+///
+/// 只评估 `name_in` / `name_not_in`：`namespace_in` / `pod_not_in` 需要文件名里的
+/// pod / namespace 身份，摘要事实里没有，仍由 agentd 在发现阶段执行；带这类维度时
+/// **不展开**，避免把「未知」写成「选中/排除」。事实里没有容器名（没装 Docker /
+/// 旧 agentd）时同样不展开。
+///
+/// 名字匹配与 agentd 的 `ContainerFilters` 同口径：**整名、大小写敏感**，排除优先。
+/// 结果只作 `SelectionBasis` 审计，不保存执行参数（过滤器本身在 `WorkSpec` 里）。
+pub fn expand_container_selection(
+    filters: &ContainerFilters,
+    container_names: &[String],
+) -> Option<(Vec<String>, Vec<SelectionTargetExclusion>)> {
+    use wist_contracts::local_work::collection_reason_kind::MATCH_UNSATISFIED;
+
+    if filters.is_empty()
+        || container_names.is_empty()
+        || !filters.namespace_in.is_empty()
+        || !filters.pod_not_in.is_empty()
+        || (filters.name_in.is_empty() && filters.name_not_in.is_empty())
+    {
+        return None;
+    }
+    let mut selected = Vec::new();
+    let mut excluded = Vec::new();
+    for name in container_names {
+        let exclude = |condition: &str| SelectionTargetExclusion {
+            target: name.clone(),
+            reason_code: MATCH_UNSATISFIED.to_string(),
+            condition: Some(condition.to_string()),
+        };
+        if filters.name_not_in.iter().any(|value| value == name) {
+            excluded.push(exclude("filters:name_not_in"));
+        } else if !filters.name_in.is_empty() && !filters.name_in.iter().any(|value| value == name)
+        {
+            excluded.push(exclude("filters:name_in"));
+        } else {
+            selected.push(name.clone());
+        }
+    }
+    Some((selected, excluded))
+}
+
+/// 组装选中依据（D6/D4）：与 [`derive_spec_with_origins`] / `ContentSet::expand` 同源。
+///
+/// 只读求值，不写库；决定权（决定人/时间）由调用方传入。
+#[allow(clippy::too_many_arguments)]
+pub fn build_selection_basis(
+    content: &ContentSet,
+    machine_class: &str,
+    platform: &str,
+    family: &str,
+    facts: &StoredAgentFactSummary,
+    log_sources: crate::app::log_source::SourceContext<'_>,
+    custom_log_sources: &[StoredCustomLogSource],
+    spec_encoded: &str,
+    catalog_version: i64,
+    mode: &str,
+    decided_by: &str,
+    decided_at: &str,
+) -> wist_contracts::work::SelectionBasis {
+    use wist_contracts::work::{SelectionBasis, SelectionExclusion, SelectionFact};
+
+    let parsed = WorkSpec::parse_any(spec_encoded).ok();
+    let selected_units: Vec<String> = parsed
+        .as_ref()
+        .map(|spec| spec.units.iter().map(|unit| unit.unit_id.clone()).collect())
+        .unwrap_or_default();
+    let mut required: BTreeSet<String> = parsed
+        .as_ref()
+        .map(|spec| {
+            spec.units
+                .iter()
+                .map(|unit| unit.requires_privilege.clone())
+                .filter(|privilege| !privilege.is_empty() && privilege != "none")
+                .collect()
+        })
+        .unwrap_or_default();
+    if required.is_empty() && !selected_units.is_empty() {
+        required.insert("none".to_string());
+    }
+
+    let template = content.template_for(platform, Some(machine_class));
+    let mut excluded_units = Vec::new();
+    if let Some(template) = template
+        && let Ok(expansion) = content.expand(&template.template_id, facts, log_sources)
+    {
+        let family_units: BTreeSet<&str> = content
+            .units()
+            .filter(|unit| unit.family == family && unit.platform == platform)
+            .map(|unit| unit.unit_id.as_str())
+            .collect();
+        for excluded in expansion.excluded_units {
+            if family_units.contains(excluded.unit_id.as_str()) {
+                excluded_units.push(SelectionExclusion {
+                    unit_id: excluded.unit_id,
+                    reason_code: excluded.reason_code,
+                    condition: excluded.condition,
+                });
+            }
+        }
+    }
+    // 宿主配置来源未进 spec（能力不足被拒）也要留痕：它们不在 `expand` 的策展单元里。
+    for source in custom_log_sources {
+        let unit_id = wist_contracts::work::custom_log_unit_id(&source.source_id);
+        if !selected_units.contains(&unit_id)
+            && !excluded_units.iter().any(|item| item.unit_id == unit_id)
+        {
+            excluded_units.push(SelectionExclusion {
+                unit_id,
+                reason_code: wist_contracts::local_work::collection_reason_kind::COLLECT_NOT_READY
+                    .to_string(),
+                condition: None,
+            });
+        }
+    }
+
+    // D4：容器选择器的展开结果（选中/排除的容器标识与原因）。
+    let mut selected_targets: BTreeSet<String> = BTreeSet::new();
+    let mut excluded_targets: BTreeMap<String, SelectionTargetExclusion> = BTreeMap::new();
+    if let Some(spec) = parsed.as_ref() {
+        for unit in &spec.units {
+            for source in &unit.sources {
+                let Some((selected, excluded)) =
+                    expand_container_selection(&source.filters, &facts.container_names)
+                else {
+                    continue;
+                };
+                for target in selected {
+                    excluded_targets.remove(&target);
+                    selected_targets.insert(target);
+                }
+                for item in excluded {
+                    if !selected_targets.contains(&item.target) {
+                        excluded_targets.entry(item.target.clone()).or_insert(item);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut facts_used = Vec::new();
+    let mut push_fact = |source: &str, key: &str, value: &str| {
+        facts_used.push(SelectionFact {
+            source: source.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    };
+    for value in &facts.process_executables {
+        push_fact("process", "executable", value);
+    }
+    for value in &facts.packages {
+        push_fact("package", "name", value);
+    }
+    for value in &facts.listen_ports {
+        push_fact("listen_port", "port", value);
+    }
+    for value in &facts.present_paths {
+        push_fact("resource", "path", value);
+    }
+    for value in &facts.service_units {
+        push_fact("resource", "service_unit", value);
+    }
+    for value in &facts.container_names {
+        push_fact("resource", "container", value);
+    }
+
+    SelectionBasis {
+        mode: mode.to_string(),
+        catalog_version,
+        catalog_origin: content.catalog_origin.clone(),
+        template_id: template.map(|template| template.template_id.clone()),
+        template_version: template.map(|template| template.template_version),
+        facts_used,
+        selected_units,
+        excluded_units,
+        selected_targets: selected_targets.into_iter().collect(),
+        excluded_targets: excluded_targets.into_values().collect(),
+        required_privileges: required.into_iter().collect(),
+        decided_by: decided_by.to_string(),
+        decided_at: decided_at.to_string(),
+    }
+}
+
 /// 批量重算的结果：`(面 -> (spec, catalog_version), 面 -> 裁不出来的原因)`。
 ///
 /// 单独起名是为了让 [`derive_family_specs`] 的签名能读（也不再触发 `type_complexity`）。
@@ -183,6 +441,7 @@ pub(crate) fn derive_family_specs(
     facts: &StoredAgentFactSummary,
     capabilities: Option<&LogsCapabilities>,
     log_sources: crate::app::log_source::SourceContext<'_>,
+    custom_log_sources: &[StoredCustomLogSource],
 ) -> Result<FamilySpecs, WorkRejection> {
     let Some(template) = content.template_for(platform, Some(machine_class)) else {
         return Err(WorkRejection::Conflict(format!(
@@ -202,22 +461,76 @@ pub(crate) fn derive_family_specs(
     let mut specs = BTreeMap::new();
     let mut skipped = BTreeMap::new();
     for family in families {
-        let Some(work) = expansion.works.iter().find(|work| &work.family == family) else {
-            skipped.insert(family.clone(), "no unit selected".to_string());
-            continue;
-        };
-        match materialize_spec(
-            content,
-            &work.selected_units,
-            Some(facts),
-            capabilities,
-            log_sources,
-        ) {
-            Ok(spec) => {
-                specs.insert(family.clone(), (spec, work.catalog_version));
+        let supports_host =
+            content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG);
+        let mut units: Vec<WorkSpecUnit> = Vec::new();
+        let mut catalog_version = content.catalog_version;
+        let mut curated_reason: Option<String> = None;
+        match expansion.works.iter().find(|work| &work.family == family) {
+            Some(work) => match materialize_spec(
+                content,
+                &work.selected_units,
+                Some(facts),
+                capabilities,
+                log_sources,
+            ) {
+                Ok(encoded) => match WorkSpec::parse_any(&encoded) {
+                    Ok(parsed) => {
+                        units.extend(parsed.units);
+                        catalog_version = work.catalog_version;
+                    }
+                    Err(err) => {
+                        curated_reason = Some(format!("failed to parse curated spec: {err}"));
+                    }
+                },
+                Err(rejection) => curated_reason = Some(rejection.message().to_string()),
+            },
+            None => curated_reason = Some("no unit selected".to_string()),
+        }
+        let host_units = if supports_host && !custom_log_sources.is_empty() {
+            match materialize_custom_log_units(custom_log_sources, capabilities) {
+                Ok(units) => units,
+                Err(rejection) => {
+                    skipped.insert(family.clone(), rejection.message().to_string());
+                    continue;
+                }
             }
-            Err(rejection) => {
-                skipped.insert(family.clone(), rejection.message().to_string());
+        } else {
+            Vec::new()
+        };
+        let mut duplicate_unit: Option<String> = None;
+        for unit in host_units {
+            if units
+                .iter()
+                .any(|existing| existing.unit_id == unit.unit_id)
+            {
+                duplicate_unit = Some(unit.unit_id);
+                break;
+            }
+            units.push(unit);
+        }
+        if let Some(unit_id) = duplicate_unit {
+            skipped.insert(
+                family.clone(),
+                format!("duplicate unit_id {unit_id:?} across curated and host_config sources"),
+            );
+            continue;
+        }
+        if units.is_empty() {
+            let reason = if supports_host && custom_log_sources.is_empty() {
+                format!("{family} 还没有采集目录：先在「采集目录」页配置至少一条再授权")
+            } else {
+                curated_reason.unwrap_or_else(|| "no unit selected".to_string())
+            };
+            skipped.insert(family.clone(), reason);
+            continue;
+        }
+        match encode_work_spec(&WorkSpec { units }, capabilities) {
+            Ok(spec) => {
+                specs.insert(family.clone(), (spec, catalog_version));
+            }
+            Err(reason) => {
+                skipped.insert(family.clone(), reason);
             }
         }
     }
@@ -254,8 +567,8 @@ pub struct ScopeDiff {
 /// 返回 `Err` 仅当旧/新 spec 解析失败：旧 spec 损坏的工作应保留原样并报给人，
 /// 而不是被当成空工作或直接覆盖。
 pub fn classify_scope(old_spec: &str, new_spec: &str) -> Result<ScopeDiff, String> {
-    let old = WorkSpec::parse(old_spec).map_err(|err| format!("旧 spec 解析失败：{err}"))?;
-    let new = WorkSpec::parse(new_spec).map_err(|err| format!("新 spec 解析失败：{err}"))?;
+    let old = WorkSpec::parse_any(old_spec).map_err(|err| format!("旧 spec 解析失败：{err}"))?;
+    let new = WorkSpec::parse_any(new_spec).map_err(|err| format!("新 spec 解析失败：{err}"))?;
     if old == new {
         return Ok(ScopeDiff {
             relation: ScopeRelation::Same,
@@ -397,10 +710,11 @@ pub fn custom_log_work_id(agent_id: &str) -> String {
 ///
 /// 返回值永远是 `Some(spec)` 或 `Err`：没有可用来源时返回 `Err`，调用方据此**撤销**工作，
 /// 而不是发一份空 spec（`Ok(None)` 只是历史形状，本函数不会返回）。
-pub fn materialize_custom_log_spec(
+/// 把自定义采集目录物化成 `host_config` 单元（不编码、不决定来源合并）。
+pub fn materialize_custom_log_units(
     sources: &[StoredCustomLogSource],
     capabilities: Option<&LogsCapabilities>,
-) -> Result<Option<String>, WorkRejection> {
+) -> Result<Vec<WorkSpecUnit>, WorkRejection> {
     // 一个来源一个单元：`input_id = work-{family}-{unit}` 才会稳定 —— 同一单元里增删
     // 一条来源会让其它来源的 `input_id` 变（后缀序号/无后缀），checkpoint 就接不回原位置。
     let mut kept: Vec<(String, WorkSpecSource)> = Vec::new();
@@ -440,24 +754,29 @@ pub fn materialize_custom_log_spec(
             "no collectable custom log source: {detail}"
         )));
     }
-    let spec = WorkSpec {
-        units: kept
-            .into_iter()
-            .map(|(source_id, candidate)| WorkSpecUnit {
-                unit_id: wist_contracts::work::custom_log_unit_id(&source_id),
-                capability: wist_contracts::work::capability::COLLECT_LOGS.to_string(),
-                // 采原文不需要解析规则：数据面今天没有本面规则时走通用 `raw_log` 旁路
-                // （注意：那条旁路不保留 family/unit，见本仓 CHANGELOG 的说明）。
-                rule_ref: "agent_uplink".to_string(),
-                // 读不读得到是文件系统事实，由 agentd 报读失败；这里不写死 root。
-                requires_privilege: "none".to_string(),
-                sources: vec![candidate],
-            })
-            .collect(),
-    };
-    spec.encode()
+    Ok(kept
+        .into_iter()
+        .map(|(source_id, candidate)| WorkSpecUnit {
+            unit_id: wist_contracts::work::custom_log_unit_id(&source_id),
+            capability: wist_contracts::work::capability::COLLECT_LOGS.to_string(),
+            // 采原文不需要解析规则：数据面今天没有本面规则时走通用 `raw_log` 旁路
+            // （D8 配套：raw_log 规则保留 family/unit）。
+            rule_ref: "agent_uplink".to_string(),
+            // 读不读得到是文件系统事实，由 agentd 报读失败；这里不写死 root。
+            requires_privilege: "none".to_string(),
+            sources: vec![candidate],
+        })
+        .collect())
+}
+
+pub fn materialize_custom_log_spec(
+    sources: &[StoredCustomLogSource],
+    capabilities: Option<&LogsCapabilities>,
+) -> Result<Option<String>, WorkRejection> {
+    let units = materialize_custom_log_units(sources, capabilities)?;
+    encode_work_spec(&WorkSpec { units }, capabilities)
         .map(Some)
-        .map_err(|err| WorkRejection::Conflict(format!("failed to encode custom log spec: {err}")))
+        .map_err(WorkRejection::Conflict)
 }
 
 /// 把选中的单元**物化**成工作参数（`spec` 的内容）。
@@ -660,9 +979,24 @@ fn materialize_spec(
             degraded
         );
     }
-    WorkSpec { units }
-        .encode()
-        .map_err(|err| WorkRejection::Conflict(format!("failed to encode work spec: {err}")))
+    encode_work_spec(&WorkSpec { units }, capabilities).map_err(WorkRejection::Conflict)
+}
+
+/// 按 agent 能力协商出的 WorkSpec schema 版本编码（D5）：
+/// 上报了 v2 的 agent 收强类型；其余（含旧 agent 未上报）一律发 v1 平铺。
+fn encode_work_spec(
+    spec: &WorkSpec,
+    capabilities: Option<&LogsCapabilities>,
+) -> Result<String, String> {
+    let schema = if capabilities.is_some_and(|caps| {
+        caps.supports_work_spec_schema(wist_contracts::work::WORK_SPEC_SCHEMA_VERSION_V2)
+    }) {
+        wist_contracts::work::WORK_SPEC_SCHEMA_VERSION_V2
+    } else {
+        wist_contracts::work::WORK_SPEC_SCHEMA_VERSION_V1
+    };
+    spec.encode_for_schema(schema)
+        .map_err(|err| format!("failed to encode work spec ({schema}): {err}"))
 }
 
 /// 这台 agent 是否声明了某项噪音行丢弃能力。
@@ -1284,10 +1618,13 @@ status = "active"
 
     #[test]
     fn a_host_configured_family_is_grantable_without_units() {
-        // `ApplicationLog` 的单元由**每台机器**配置（`/custom-log-sources`），
-        // 知识库里永远没有单元 —— 拿「有没有 active 单元」去卡它，授权入口就会永远 409。
+        // `ApplicationLog` 声明支持 host_config 来源（D8）：没有 curated active 单元时
+        // 仍可由每主机配置物化单元进入授权；其他面仍要求 curated active 单元。
         let content = content();
-        assert!(is_host_configured_family("ApplicationLog"));
+        assert!(content.family_supports_origin(
+            "ApplicationLog",
+            wist_contracts::work::unit_origin::HOST_CONFIG
+        ));
         assert!(
             !content.is_family_ready("linux", "ApplicationLog"),
             "这一面本来就没有知识库单元"
@@ -1295,8 +1632,10 @@ status = "active"
         assert!(check_family_grantable(&content, "ApplicationLog", "linux").is_ok());
         assert!(check_family_grantable(&content, "ApplicationLog", "macos").is_ok());
 
-        // 例外只给这一面：别的面仍然要「有 active 单元」，未知面仍然是硬错误。
-        assert!(!is_host_configured_family("HostMetrics"));
+        assert!(!content.family_supports_origin(
+            "HostMetrics",
+            wist_contracts::work::unit_origin::HOST_CONFIG
+        ));
         let err = check_family_grantable(&content, "ApplicationLogTypo", "linux").unwrap_err();
         assert!(matches!(err, WorkRejection::BadRequest(_)));
     }
@@ -1715,6 +2054,106 @@ status = "active"
         assert_eq!(
             spec.units[0].sources[0].filters.pod_not_in,
             vec!["debug-pod".to_string()]
+        );
+    }
+
+    #[test]
+    fn container_selection_expands_name_filters_into_audit_targets() {
+        let filters = ContainerFilters {
+            name_in: vec!["postgres".to_string(), "redis".to_string()],
+            name_not_in: vec!["redis".to_string()],
+            ..Default::default()
+        };
+        let names = ["postgres", "redis", "nginx"].map(str::to_string);
+        let (selected, excluded) = expand_container_selection(&filters, &names).expect("expanded");
+        assert_eq!(selected, vec!["postgres".to_string()]);
+        assert_eq!(excluded.len(), 2);
+        assert_eq!(excluded[0].target, "redis");
+        assert_eq!(
+            excluded[0].condition.as_deref(),
+            Some("filters:name_not_in")
+        );
+        assert_eq!(excluded[1].target, "nginx");
+        assert_eq!(excluded[1].condition.as_deref(), Some("filters:name_in"));
+        assert!(
+            excluded
+                .iter()
+                .all(|item| item.reason_code == "match_unsatisfied")
+        );
+    }
+
+    #[test]
+    fn container_selection_stays_unexpanded_without_facts_or_name_dimensions() {
+        let name_only = ContainerFilters {
+            name_in: vec!["postgres".to_string()],
+            ..Default::default()
+        };
+        assert!(expand_container_selection(&name_only, &[]).is_none());
+        assert!(
+            expand_container_selection(&ContainerFilters::default(), &["postgres".to_string()])
+                .is_none()
+        );
+        // k8s 维度需要文件名里的 pod/namespace，摘要事实里没有 → 不展开（未知 ≠ 排除）。
+        let k8s = ContainerFilters {
+            namespace_in: vec!["prod".to_string()],
+            name_in: vec!["postgres".to_string()],
+            ..Default::default()
+        };
+        assert!(expand_container_selection(&k8s, &["postgres".to_string()]).is_none());
+    }
+
+    #[test]
+    fn selection_basis_records_expanded_container_targets() {
+        let catalog = CATALOG.replacen(
+            "kind = \"FileGlob\"\ntarget = \"/var/log/postgresql.log\"",
+            "kind = \"FileGlob\"\ntarget = \"/var/log/containers/*.log\"\n\
+             filters = { name_in = [\"postgres\"], name_not_in = [\"debug\"] }",
+            1,
+        );
+        let content =
+            crate::app::content::parse_content(&catalog, PACKS, TEMPLATES).expect("fixture parses");
+        let mut facts = facts_with_paths("linux", &["postgresql"], &[], &[]);
+        facts.container_names = vec![
+            "postgres".to_string(),
+            "debug".to_string(),
+            "nginx".to_string(),
+        ];
+        let (spec, version) = derive_spec(
+            &content,
+            "LinuxCompute",
+            "linux",
+            "DatabaseService",
+            &facts,
+            None,
+        )
+        .unwrap();
+        let basis = build_selection_basis(
+            &content,
+            "LinuxCompute",
+            "linux",
+            "DatabaseService",
+            &facts,
+            Default::default(),
+            &[],
+            &spec,
+            version,
+            "template",
+            "admin",
+            "2026-12-19T00:00:00Z",
+        );
+        assert!(basis.validate().is_ok(), "{basis:?}");
+        assert_eq!(basis.selected_targets, vec!["postgres".to_string()]);
+        let excluded: Vec<(&str, Option<&str>)> = basis
+            .excluded_targets
+            .iter()
+            .map(|item| (item.target.as_str(), item.condition.as_deref()))
+            .collect();
+        assert_eq!(
+            excluded,
+            vec![
+                ("debug", Some("filters:name_not_in")),
+                ("nginx", Some("filters:name_in")),
+            ]
         );
     }
 
@@ -2440,6 +2879,7 @@ status = "active"
             family: "NetworkFlow".to_string(),
             capability: "collect_logs".to_string(),
             platform: "linux".to_string(),
+            origin: "curated".to_string(),
             service: String::new(),
             match_expr: String::new(),
             rule_ref: "agent_uplink".to_string(),
@@ -2694,6 +3134,51 @@ status = "active"
             suffixes: vec![SUFFIX_MODE_LITERAL.to_string()],
             ..LogsCapabilities::default()
         }
+    }
+
+    #[test]
+    fn application_log_merges_curated_and_host_config_units() {
+        // D8：同平台两类并存时合并选中（Windows curated EvtApi + host_config 自定义目录）。
+        let content = real_content();
+        let facts = facts_with_paths("windows", &[], &[], &[]);
+        let sources = vec![custom_source("myproj", &[])];
+        let (encoded, _) = super::derive_spec_with_origins(
+            &content,
+            "WindowsServer",
+            "windows",
+            "ApplicationLog",
+            &facts,
+            None,
+            Default::default(),
+            &sources,
+        )
+        .expect("merged ApplicationLog spec");
+        let spec = WorkSpec::parse_any(&encoded).expect("spec");
+        let ids: Vec<&str> = spec
+            .units
+            .iter()
+            .map(|unit| unit.unit_id.as_str())
+            .collect();
+        assert!(ids.contains(&"windows-evtlog-application"), "{ids:?}");
+        let custom_id = custom_log_unit_id("myproj");
+        assert!(ids.contains(&custom_id.as_str()), "{ids:?}");
+
+        // Linux：没有 curated 单元，只有 host_config 来源也能派生。
+        let linux_facts = facts_with_paths("linux", &[], &[], &[]);
+        let (encoded, _) = super::derive_spec_with_origins(
+            &content,
+            "LinuxHost",
+            "linux",
+            "ApplicationLog",
+            &linux_facts,
+            None,
+            Default::default(),
+            &sources,
+        )
+        .expect("host_config-only ApplicationLog spec");
+        let spec = WorkSpec::parse_any(&encoded).expect("spec");
+        assert_eq!(spec.units.len(), 1);
+        assert_eq!(spec.units[0].unit_id, custom_id);
     }
 
     #[test]

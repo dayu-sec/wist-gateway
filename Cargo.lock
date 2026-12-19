@@ -3514,9 +3514,9 @@ dependencies = [
 
 [[package]]
 name = "wist-api"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ba20799db6fe53ab1d030450afc771fd12a2ab6f579b538dce1b77f39c7121a"
+checksum = "1835f8799dc1e562507f4d4de673624f4b592784176b319560deef14ed6b1c78"
 dependencies = [
  "serde",
  "wist-contracts",
@@ -3555,9 +3555,9 @@ dependencies = [
 
 [[package]]
 name = "wist-contracts"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9de4abfc16ce11f651438155a39f3e9fd60dfe53f12c0b7a2cc7031f0a312feb"
+checksum = "8e6ac9eb8d22640db753d0513d318d2cde21955dc8b2b5d90dc46c17a38399fd"
 dependencies = [
  "jumo-derive",
  "serde",
@@ -3567,9 +3567,9 @@ dependencies = [
 
 [[package]]
 name = "wist-control"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e859bd11a664db024a68842548c856cc8708a6025764568611ae038aed317b1"
+checksum = "f491c4e831ed88aad605be34524cfe866034eb69c80434f37974a41c811c01c6"
 dependencies = [
  "chrono",
  "jumo-derive",
@@ -3647,9 +3647,9 @@ dependencies = [
 
 [[package]]
 name = "wist-metrics"
-version = "0.27.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a1d8338a30ad05a6e9b69a98497c68a94959ab01d494e2b807abf90e404d0da"
+checksum = "73e0790a515402d49ec0a29f8f264f50a0f4db78308e29afe039c598dfc9207d"
 dependencies = [
  "jumo-derive",
  "serde",
@@ -3683,9 +3683,9 @@ dependencies = [
 
 [[package]]
 name = "wist-validate"
-version = "0.18.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b081ae35b938ae1be7910e384ca7d1d45da1f46f37e995b167fff68a2700869c"
+checksum = "7af86c8b6f0ddb7202651e5cdc783d19f574e08487357ec90472087f8e60f278"
 dependencies = [
  "time",
  "wist-api",

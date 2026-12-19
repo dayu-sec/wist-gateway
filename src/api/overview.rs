@@ -137,7 +137,7 @@ impl AgentFlowDelivery {
     }
 }
 
-/// 采集记账的一项：`target_kind`（host / process / container）× `outcome`
+/// 采集记账的一项：`target_kind`（host / process / container / kafka / mysql / pg / doris）× `outcome`
 /// （succeeded / failed / dropped）× 目标数。
 #[derive(Debug, Clone, Serialize, ::jumo_derive::Jumo)]
 #[serde(rename_all = "camelCase")]

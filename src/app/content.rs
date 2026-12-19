@@ -68,6 +68,8 @@ pub const FAMILIES: &[&str] = &[
     //（规则快照/拦截事件）两回事：这一面回答「和谁、哪个端口、多大量」，
     // 不是「被拦了什么」。载体是 Linux 的 tc + eBPF。
     "NetworkFlow",
+    // 内网关注流（D7：常驻 WatchFlow 规则命中；与 NetworkFlow 共用内核，控制形态分开）。
+    "InternalFlow",
     // 外部系统指标（端点由 agentd 自探；平台 linux）。
     // 粒度是**领域**（要看见什么），产品差异在单元与 `CollectionSourceKind`。
     "DatabaseMetrics",
@@ -97,6 +99,7 @@ const LINUX_ONLY_FAMILIES: &[&str] = &[
     "TrafficInspection",
     // 主机流记录：首版载体是 Linux 的 tc + eBPF（macOS 侧无此载体）。
     "NetworkFlow",
+    "InternalFlow",
     // 外部系统指标：自探读 /proc（macOS 已支持，见 `platforms` 词表；
     // 这个常量只用于**旧包回落**，带 `[[families]]` 的包不看它）。
     "MessageQueueMetrics",
@@ -105,7 +108,7 @@ const LINUX_ONLY_FAMILIES: &[&str] = &[
     "ContainerMetrics",
 ];
 /// 能力闭集。
-pub const CAPABILITIES: &[&str] = &["collect_logs", "collect_metrics"];
+pub const CAPABILITIES: &[&str] = &["collect_logs", "collect_metrics", "collect_flows"];
 /// 采集来源类型闭集（与模型 `variant CollectionSourceKind` 一致）。
 /// 来源 kind 闭集：**直接复用契约词表**（与 agentd 同源）。
 ///
@@ -138,6 +141,14 @@ pub fn is_collectable_source(capability: &str, kind: &str, target: &str) -> bool
     if parsed.metric_domain().is_some() {
         return capability == wist_contracts::work::capability::COLLECT_METRICS
             && parsed.accepts_target(target);
+    }
+    if parsed.content_kind() == wist_contracts::work::content_kind::FLOW_RECORDS {
+        // D3：新流单元用 collect_flows；旧流单元用 collect_logs 作过渡兼容。
+        return matches!(
+            capability,
+            c if c == wist_contracts::work::capability::COLLECT_FLOWS
+                || c == wist_contracts::work::capability::COLLECT_LOGS
+        ) && is_dispatchable_source(kind, target);
     }
     is_dispatchable_source(kind, target)
 }
@@ -260,6 +271,18 @@ struct FamilyRow {
     /// 语义版本：改语义要出新面，这里只用于审计。
     #[serde(default)]
     semantics_version: i64,
+    // 类别级字段（D2/D4/D9）；旧包缺省为空。
+    #[serde(default)]
+    content_kind: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    impact_scope: String,
+    #[serde(default)]
+    exploitability: String,
+    /// 支持的单元来源（D8）：curated | host_config；缺省 = ["curated"]。
+    #[serde(default)]
+    origins: Vec<String>,
     #[serde(default)]
     name_zh: String,
     #[serde(default)]
@@ -302,6 +325,9 @@ struct UnitRow {
     min_agentd_version: Option<String>,
     requires_privilege: String,
     status: String,
+    // 单元来源（D8）：curated | host_config；旧目录缺省按 curated。
+    #[serde(default)]
+    origin: String,
     #[serde(default)]
     sources: Vec<SourceRow>,
 }
@@ -407,6 +433,8 @@ pub struct Unit {
     pub family: String,
     pub capability: String,
     pub platform: String,
+    /// 单元来源（D8）：`curated` | `host_config`。
+    pub origin: String,
     /// 单元级服务声明（可选；非空时本单元每条 `from_dir` 必顶同值）。
     pub service: String,
     pub match_expr: String,
@@ -550,6 +578,13 @@ pub struct FamilyMeta {
     /// 允许出现的平台；空 = 全平台。
     pub platforms: Vec<String>,
     pub semantics_version: i64,
+    /// 类别级正交轴（D2/D4/D9）；旧包缺省为空串。
+    pub content_kind: String,
+    pub scope: String,
+    pub impact_scope: String,
+    pub exploitability: String,
+    /// 支持的单元来源（D8）；永远非空（缺省 `curated`）。
+    pub origins: Vec<String>,
     pub name_zh: String,
     pub name_en: String,
     pub summary_zh: String,
@@ -561,12 +596,19 @@ impl FamilyMeta {
     pub fn applies_to(&self, platform: &str) -> bool {
         self.platforms.is_empty() || self.platforms.iter().any(|value| value == platform)
     }
+
+    /// 这个面是否声明支持某种单元来源（D8）。
+    pub fn supports_origin(&self, origin: &str) -> bool {
+        self.origins.iter().any(|value| value == origin)
+    }
 }
 
 /// 一份已装载、已校验的内容集。
 #[derive(Debug, Clone)]
 pub struct ContentSet {
     pub catalog_version: i64,
+    /// 目录来源（`Center` / `Gateway`），进 `SelectionBasis.catalog_origin`。
+    pub catalog_origin: String,
     pub superseded_by: Option<i64>,
     /// 面词表（`id → 元数据`）。
     families: BTreeMap<String, FamilyMeta>,
@@ -633,6 +675,11 @@ fn build_content(
                 family: row.family,
                 capability: row.capability,
                 platform: row.platform,
+                origin: if row.origin.trim().is_empty() {
+                    wist_contracts::work::unit_origin::CURATED.to_string()
+                } else {
+                    row.origin
+                },
                 service: row.service,
                 match_expr: row.match_expr,
                 rule_ref: row.rule_ref,
@@ -671,6 +718,11 @@ fn build_content(
 
     Ok(ContentSet {
         catalog_version,
+        catalog_origin: if catalog.origin.trim().is_empty() {
+            "Gateway".to_string()
+        } else {
+            catalog.origin.trim().to_string()
+        },
         superseded_by: catalog.superseded_by,
         families,
         units,
@@ -706,10 +758,62 @@ fn build_vocabulary(rows: &[FamilyRow]) -> ConfigResult<BTreeMap<String, FamilyM
                 )));
             }
         }
+        for (field, value, allowed) in [
+            (
+                "content_kind",
+                row.content_kind.as_str(),
+                wist_contracts::work::content_kind::ALL,
+            ),
+            (
+                "scope",
+                row.scope.as_str(),
+                wist_contracts::work::collection_scope::ALL,
+            ),
+            (
+                "impact_scope",
+                row.impact_scope.as_str(),
+                wist_contracts::work::impact_scope::ALL,
+            ),
+            (
+                "exploitability",
+                row.exploitability.as_str(),
+                wist_contracts::work::exploitability::ALL,
+            ),
+        ] {
+            if !value.trim().is_empty() && !allowed.contains(&value) {
+                return Err(invalid(format!(
+                    "family {id:?}: unknown {field} {value:?}（允许：{allowed:?}）"
+                )));
+            }
+        }
+        for origin in &row.origins {
+            if !wist_contracts::work::unit_origin::ALL.contains(&origin.as_str()) {
+                return Err(invalid(format!(
+                    "family {id:?}: unknown origin {origin:?}（允许：{:?}）",
+                    wist_contracts::work::unit_origin::ALL
+                )));
+            }
+        }
+        let origins = if row.origins.is_empty() {
+            vec![wist_contracts::work::unit_origin::CURATED.to_string()]
+        } else {
+            let mut seen = Vec::new();
+            for origin in &row.origins {
+                if !seen.contains(origin) {
+                    seen.push(origin.clone());
+                }
+            }
+            seen
+        };
         let meta = FamilyMeta {
             id: id.to_string(),
             platforms: row.platforms.clone(),
             semantics_version: row.semantics_version,
+            content_kind: row.content_kind.clone(),
+            scope: row.scope.clone(),
+            impact_scope: row.impact_scope.clone(),
+            exploitability: row.exploitability.clone(),
+            origins,
             name_zh: row.name_zh.clone(),
             name_en: row.name_en.clone(),
             summary_zh: row.summary_zh.clone(),
@@ -741,6 +845,18 @@ fn default_vocabulary() -> BTreeMap<String, FamilyMeta> {
                 id: (*id).to_string(),
                 platforms,
                 semantics_version: 0,
+                content_kind: String::new(),
+                scope: String::new(),
+                impact_scope: String::new(),
+                exploitability: String::new(),
+                origins: if *id == wist_contracts::work::CUSTOM_LOG_FAMILY {
+                    vec![
+                        wist_contracts::work::unit_origin::CURATED.to_string(),
+                        wist_contracts::work::unit_origin::HOST_CONFIG.to_string(),
+                    ]
+                } else {
+                    vec![wist_contracts::work::unit_origin::CURATED.to_string()]
+                },
                 name_zh: String::new(),
                 name_en: String::new(),
                 summary_zh: String::new(),
@@ -836,6 +952,15 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
         return Err(invalid(format!(
             "unit {id}: unknown capability {:?}",
             unit.capability
+        )));
+    }
+    if !unit.origin.trim().is_empty()
+        && !wist_contracts::work::unit_origin::ALL.contains(&unit.origin.as_str())
+    {
+        return Err(invalid(format!(
+            "unit {id}: unknown origin {:?}（允许：{:?}）",
+            unit.origin,
+            wist_contracts::work::unit_origin::ALL
         )));
     }
     if !PLATFORMS.contains(&unit.platform.as_str()) {
@@ -1450,6 +1575,13 @@ impl ContentSet {
 
     pub fn family(&self, id: &str) -> Option<&FamilyMeta> {
         self.families.get(id)
+    }
+
+    /// 某个面是否支持某种来源（D8）；未知面返回 false。
+    pub fn family_supports_origin(&self, family: &str, origin: &str) -> bool {
+        self.families
+            .get(family)
+            .is_some_and(|meta| meta.supports_origin(origin))
     }
 
     /// 这个词是不是词表里的合法值。
@@ -2765,6 +2897,11 @@ target = "/var/log/x.log"
             id: id.to_string(),
             platforms: platforms.iter().map(|value| value.to_string()).collect(),
             semantics_version: 0,
+            content_kind: String::new(),
+            scope: String::new(),
+            impact_scope: String::new(),
+            exploitability: String::new(),
+            origins: Vec::new(),
             name_zh: String::new(),
             name_en: String::new(),
             summary_zh: String::new(),
@@ -2786,6 +2923,7 @@ target = "/var/log/x.log"
             min_agentd_version: None,
             requires_privilege: "none".to_string(),
             status: "draft".to_string(),
+            origin: "curated".to_string(),
             sources: vec![SourceRow {
                 filters: Default::default(),
                 kind: "FileGlob".to_string(),
@@ -2811,6 +2949,11 @@ target = "/var/log/x.log"
                         id: (*id).to_string(),
                         platforms: Vec::new(),
                         semantics_version: 0,
+                        content_kind: String::new(),
+                        scope: String::new(),
+                        impact_scope: String::new(),
+                        exploitability: String::new(),
+                        origins: vec![wist_contracts::work::unit_origin::CURATED.to_string()],
                         name_zh: String::new(),
                         name_en: String::new(),
                         summary_zh: String::new(),
@@ -2821,6 +2964,7 @@ target = "/var/log/x.log"
             .collect();
         ContentSet {
             catalog_version: 1,
+            catalog_origin: "Gateway".to_string(),
             superseded_by: None,
             families,
             units: Default::default(),
@@ -3342,9 +3486,10 @@ target = "/var/log/x.log"
                 ("linux-suricata-eve", "fact_not_collected"),
                 // 覆盖网全流量面（知识库 0.18.0 起）：单元带 `min_agentd_version = "0.61.1"`，
                 // 本夹具没上报 agentd 版本 → 在派下之前就被裁掉（与容器指标同一种姿态）。
-                // 内网关注面（知识库 0.21.0 起改名 `WatchFlow`，issue #68）同理，要求 agentd 0.68.0。
+                // 内网关注面（D7：独立面 `InternalFlow`，新单元 `linux-internal-flow`）
+                // 要求 agentd 0.68.0。
                 ("linux-overlay-flow", "agent_too_old"),
-                ("linux-watch-flow", "agent_too_old"),
+                ("linux-internal-flow", "agent_too_old"),
                 // `linux-flow`（`linux-host-flow`）自知识库 0.15.0 起是 active：不再出现在排除名单里，
                 // 它已经作为 `NetworkFlow` 面展开（见上面 `works` 的期望）。
             ],

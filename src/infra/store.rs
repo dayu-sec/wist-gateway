@@ -565,6 +565,30 @@ pub struct StoredAgentInstallPolicy {
     pub updated_at: String,
 }
 
+/// 采集运行时设置（D6 单例行）：`auto_baseline_enabled` 的管理面覆盖。
+///
+/// 没有行 = 回落到启动配置 `[collection] auto_baseline_enabled`。
+pub const DEFAULT_COLLECTION_SETTINGS_ID: &str = "default";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredCollectionSettings {
+    pub setting_id: String,
+    pub auto_baseline_enabled: bool,
+    pub updated_by: String,
+    pub updated_at: String,
+}
+
+/// 租户运行时敏感度策略下限（D9 单表，按内容形态；只收紧）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredSensitivityTenantOverride {
+    pub content_kind: String,
+    pub min_tier: String,
+    pub updated_by: String,
+    pub updated_at: String,
+}
+
 /// wist-agentd 安装包地址设置（对应模型 `AgentInstallPackageAddress`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2186,10 +2210,41 @@ pub trait Store: Send + Sync + fmt::Debug {
 
     /// 某台 Agent 的**全部**常驻工作（含暂停/被取代/已撤回 —— 留痕要看得到）。
     async fn list_standing_work(&self, agent_id: &str) -> StoreResult<Vec<StandingWork>>;
+    /// 落库 / 读取选中依据（D6）：G1 授权/重新授权时写，审计与页面查询读。
+    async fn save_standing_work_basis(
+        &self,
+        work_id: &str,
+        basis: &wist_contracts::work::SelectionBasis,
+        updated_at: &str,
+    ) -> StoreResult<()>;
+    async fn get_standing_work_basis(
+        &self,
+        work_id: &str,
+    ) -> StoreResult<Option<wist_contracts::work::SelectionBasis>>;
 
     /// **所有在跑**的常驻工作（`active` / `paused`）：目录版本对齐要跨 Agent 扫。
     /// 已撤回 / 已取代是审计历史，不参与对齐。
     async fn list_effective_standing_work(&self) -> StoreResult<Vec<StandingWork>>;
+
+    /// 读取采集运行时设置（D6）；`None` = 还没在管理面设置过（回落到启动配置）。
+    async fn get_collection_settings(&self) -> StoreResult<Option<StoredCollectionSettings>>;
+
+    /// 写入/覆盖采集运行时设置（D6 单例行）。
+    async fn save_collection_settings(
+        &self,
+        settings: &StoredCollectionSettings,
+    ) -> StoreResult<()>;
+
+    /// 读取全部租户敏感度策略下限（D9，按内容形态）。
+    async fn list_sensitivity_tenant_overrides(
+        &self,
+    ) -> StoreResult<Vec<StoredSensitivityTenantOverride>>;
+
+    /// 写入/覆盖一个内容形态的策略档下限（D9，只收紧）。
+    async fn save_sensitivity_tenant_override(
+        &self,
+        row: &StoredSensitivityTenantOverride,
+    ) -> StoreResult<()>;
 
     /// 写入/覆盖一份一次性工作（`work_id` 为主键）。
     async fn save_one_shot_work(&self, work: &StoredOneShotWork) -> StoreResult<()>;

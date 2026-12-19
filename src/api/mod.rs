@@ -70,6 +70,14 @@ mod rate_limit;
 // NOTE(hand-added): 采集内容目录的只读视图（模板组成 + 面就绪度）。不在 jumo 静态模型
 // binding.mju 的声明里，与 host_metrics / pipeline 同一模式。重新生成控制面代码时需回补本模块与路由。
 mod content_ops;
+// NOTE(hand-added): 采集面视图（D4）：主机采集视图 + 面总览。与 content_ops 同一模式，
+// 不在 jumo 静态模型 binding.mju 里，重新生成控制面代码时需回补本模块与下方路由。
+mod faces;
+// NOTE(hand-added): 采集运行时设置（D6）：auto_baseline_enabled 的管理面覆盖。
+// 不在 jumo 静态模型 binding.mju 里，重新生成控制面代码时需回补本模块与下方路由。
+mod collection_settings;
+// NOTE(hand-added): 租户运行时敏感度策略下限（D9，只收紧）。同样需在重新生成控制面代码时回补。
+mod sensitivity_overrides;
 // NOTE(hand-added): 数据面（wparse）配置与规则的只读浏览（页面「配置与规则」tab）。
 // 数据面工作根由 compose 只读挂载；白名单 / 逃逸检查见模块头。不在 jumo 静态模型
 // binding.mju 的声明里，重新生成控制面代码时需回补本模块与下方路由。
@@ -185,6 +193,7 @@ use admin_ops::{
     view_agent_purpose, view_agent_uplink, view_agent_work, view_discovery_policies,
     view_discovery_snapshot, view_purpose_coverage,
 };
+use collection_settings::{update_collection_settings, view_collection_settings};
 use content_ops::view_content;
 use custom_log_sources::{
     delete_custom_log_source, list_custom_log_sources, post_custom_log_source,
@@ -193,6 +202,7 @@ use custom_log_sources::{
 use data_plane::{
     list_data_plane_files, list_data_plane_outputs, read_data_plane_file, tail_data_plane_output,
 };
+use faces::{view_faces_overview, view_host_faces};
 use facts::{
     gateway_launch_agent_fact_extraction, get_agent_fact_extraction, launch_agent_fact_extraction,
 };
@@ -232,6 +242,7 @@ use rollout_ops::{
     list_rollout_plans, retry_rollout_plan, view_rollout_plan,
 };
 use self_check::{gateway_launch_agent_self_check, get_agent_self_check, launch_agent_self_check};
+use sensitivity_overrides::{update_sensitivity_override, view_sensitivity_overrides};
 use version::gateway_version;
 use watch_flow::{gateway_launch_agent_watch_flow, get_agent_watch_flow, launch_agent_watch_flow};
 
@@ -892,6 +903,23 @@ pub fn router_with_state(state: ApiState) -> Router {
         // NOTE(hand-added): 采集内容目录的只读视图（模板组成 + 面就绪度）。见
         // api/content_ops.rs 顶部说明。
         .route("/api/v1/admin/content", get(view_content))
+        // NOTE(hand-added): 采集面视图（D4）：主机采集视图 + 面总览。见 api/faces.rs。
+        .route("/api/v1/admin/faces/overview", get(view_faces_overview))
+        .route("/api/v1/admin/hosts/{host_id}/faces", get(view_host_faces))
+        // NOTE(hand-added): 采集运行时设置（D6）。见 api/collection_settings.rs。
+        .route(
+            "/api/v1/admin/collection/settings",
+            get(view_collection_settings).put(update_collection_settings),
+        )
+        // NOTE(hand-added): 租户运行时敏感度策略下限（D9，只收紧）。
+        .route(
+            "/api/v1/admin/collection/sensitivity-overrides",
+            get(view_sensitivity_overrides),
+        )
+        .route(
+            "/api/v1/admin/collection/sensitivity-overrides/{content_kind}",
+            put(update_sensitivity_override),
+        )
         // NOTE(hand-added): 知识库内容包的管理面（设计 §7）。与安装包那套的差别是
         // **录入 ≠ 生效**：`POST …/packages` 只落盘登记，切指针要另外调 `…/{id}/activate`。
         // 重新生成控制面代码时这几条路由与 `api/knowledge_ops.rs` 都要保住。

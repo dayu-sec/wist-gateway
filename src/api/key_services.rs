@@ -40,10 +40,11 @@ use crate::api::admin_auth::require_admin_bearer;
 use crate::api::codes;
 use crate::api::error::ApiError;
 use crate::api::rate_limit;
-use crate::app::key_service::collection::{family_for_service_type, probeable};
+use crate::app::key_service::collection::probeable;
 use crate::app::key_service::collection_request;
 use crate::app::key_service::lifecycle::{CollectionIntent, Grant, InstanceRecord};
 use crate::app::key_service::manual::{GrantAction, ManualGrants};
+use crate::app::service_faces::ServiceFacesTable;
 use crate::infra::StoredActionApproval;
 
 /// 列表过滤（全部可选，AND 语义）。
@@ -135,12 +136,13 @@ pub struct KeyServiceView<'a> {
     /// 由 `endpoints` + `container_id` **派生**，不单独存储：它们是同一件事的两种表达，
     /// 存两份迟早不一致。
     pub exposure: &'static str,
-    /// 现在是否真的能采：**有采集面**（该类型有探针）且 **agentd 能到达它**
-    /// （有宿主端点，或能定位到容器）。
-    ///
-    /// 页面用它回答「授权之后能不能真采到」，不用把「有没有探针」的知识复制到前端 ——
-    /// 探针清单只在 [`family_for_service_type`] 一处维护。
+    /// 现在是否真的能采：**有可采集面**（服务类型映射来自知识库/软件知识库 profile）
+    /// 且 **agentd 能到达它**（有宿主端点，或能定位到容器）。
     pub collectable: bool,
+    /// 服务自己的日志面（D4，来自 profile `log_faces`）。
+    pub log_faces: Vec<String>,
+    /// 服务自己的指标面（D4，来自 profile `metric_faces`）。
+    pub metric_faces: Vec<String>,
     pub container_id: Option<&'a str>,
     pub evidence: &'a [String],
     pub last_seen: &'a str,
@@ -188,7 +190,9 @@ impl<'a> KeyServiceView<'a> {
         observed: Option<ObservedCollection<'a>>,
         provisioning: Option<ProvisioningStatus>,
         migration: Option<CredentialMigration>,
+        service_faces: &ServiceFacesTable,
     ) -> Self {
+        let faces = service_faces.faces_for(&record.service.service_type);
         Self {
             key: &record.service.key,
             host_id: &record.service.host_id,
@@ -197,8 +201,10 @@ impl<'a> KeyServiceView<'a> {
             identity: &record.service.identity,
             endpoints: &record.service.endpoints,
             exposure: exposure_of(&record.service),
-            collectable: family_for_service_type(&record.service.service_type).is_some()
+            collectable: service_faces.has_collectable_face(&record.service.service_type)
                 && probeable(&record.service),
+            log_faces: faces.log_faces,
+            metric_faces: faces.metric_faces,
             container_id: record.service.container_id.as_deref(),
             evidence: &record.service.evidence,
             last_seen: &record.service.last_seen,
@@ -237,6 +243,7 @@ impl<'a> KeyServiceList<'a> {
     fn build(
         generated_at: &'a str,
         records: impl Iterator<Item = &'a InstanceRecord>,
+        service_faces: &ServiceFacesTable,
         observed: impl Fn(&InstanceRecord) -> Option<ObservedCollection<'a>>,
         provisioning: impl Fn(&InstanceRecord) -> Option<ProvisioningStatus>,
         migration: impl Fn(&InstanceRecord) -> Option<CredentialMigration>,
@@ -255,6 +262,7 @@ impl<'a> KeyServiceList<'a> {
                     observed(record),
                     provisioning(record),
                     migration(record),
+                    service_faces,
                 )
             })
             .collect();
@@ -412,9 +420,15 @@ pub async fn list_key_services(
         };
         approvals.insert(host_id, host_approvals);
     }
+    let service_faces = state
+        .knowledge()
+        .service_faces
+        .clone()
+        .unwrap_or_else(|| std::sync::Arc::new(ServiceFacesTable::default()));
     let list = KeyServiceList::build(
         &generated_at,
         records.iter(),
+        &service_faces,
         |record| {
             observed_collection_of(
                 record,
@@ -496,9 +510,15 @@ pub async fn list_key_service_candidates(
         };
         approvals.insert(host_id, host_approvals);
     }
+    let service_faces = state
+        .knowledge()
+        .service_faces
+        .clone()
+        .unwrap_or_else(|| std::sync::Arc::new(ServiceFacesTable::default()));
     let list = KeyServiceList::build(
         &generated_at,
         records.iter(),
+        &service_faces,
         // 候选还没被授权：它不可能有采集结果，也没必要去读它的审批单。
         |_| None,
         |_| None,
@@ -1039,6 +1059,14 @@ mod tests {
         AgentLocalCollection, AgentLocalCollectionTarget, AgentLocalStandingWork,
     };
 
+    fn test_faces() -> ServiceFacesTable {
+        crate::app::service_faces::load_optional(&crate::test_support::knowledge_file(
+            "service-faces.toml",
+        ))
+        .expect("load service faces")
+        .expect("service-faces.toml present")
+    }
+
     fn record(container: Option<&str>, bind_ip: &str, port: u16) -> InstanceRecord {
         InstanceRecord {
             service: KeyService {
@@ -1304,7 +1332,8 @@ mod tests {
         container.service.endpoints.clear();
         container.service.key = "host-a::postgres::container-field-pg".to_string();
 
-        let view = KeyServiceView::of(&container, None, None, None);
+        let face_table = test_faces();
+        let view = KeyServiceView::of(&container, None, None, None, &face_table);
         assert_eq!(view.exposure, exposure::CONTAINER);
         assert!(view.collectable, "容器网络可达 → 授权后应能开面");
 
@@ -1312,7 +1341,7 @@ mod tests {
         let mut bare = container.clone();
         bare.service.container_id = None;
         bare.service.key = "host-a::postgres::5432".to_string();
-        let view = KeyServiceView::of(&bare, None, None, None);
+        let view = KeyServiceView::of(&bare, None, None, None, &face_table);
         assert_eq!(view.exposure, exposure::INTERNAL);
         assert!(!view.collectable);
     }

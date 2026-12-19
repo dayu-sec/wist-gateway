@@ -2825,6 +2825,101 @@ async fn agent_status_route_requires_a_client_certificate() {
 }
 
 #[tokio::test]
+async fn agent_status_rejects_invalid_closed_set_report_fields() {
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    let report = |logs_capabilities, local_work| AgentStatusReport {
+        exec_capabilities: None,
+        logs_capabilities,
+        investigation_capabilities: None,
+        self_check_capabilities: None,
+        watch_flow_capabilities: None,
+        fact_extraction_capabilities: None,
+        machine_profile: None,
+        agent_id: "agent-node-a".to_string(),
+        instance_id: "node-a".to_string(),
+        version: "v0.2.0".to_string(),
+        memory_bytes: None,
+        cpu_percent: None,
+        cpu_cores: None,
+        admin_latency_ms: None,
+        discovery_policy_version: None,
+        work_state_changes: None,
+        local_work,
+        uplink_state: None,
+        certificate_status: None,
+        command_acks: Vec::new(),
+    };
+
+    let invalid_caps = wist_contracts::capability_report::LogsCapabilities {
+        content_kinds: vec!["logs".to_string()],
+        ..Default::default()
+    };
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/status",
+        Some(&agent_id),
+        &report(Some(invalid_caps), None),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "invalid_agent_status_report");
+
+    let local_work_with = |result: &str| wist_contracts::local_work::AgentLocalWork {
+        recorded_at: "2026-12-19T00:00:00Z".to_string(),
+        gateway_sequence: 1,
+        standing: vec![wist_contracts::local_work::AgentLocalStandingWork {
+            work_id: "work-1".to_string(),
+            family: "SystemLogs".to_string(),
+            status: "active".to_string(),
+            plan_version: 1,
+            acknowledged_version: None,
+            effective_from: "2026-12-19T00:00:00Z".to_string(),
+            tasks: Vec::new(),
+            collection: Some(wist_contracts::local_work::AgentLocalCollection {
+                prerequisites: wist_contracts::local_work::collection_prerequisites::READY
+                    .to_string(),
+                result: result.to_string(),
+                reasons: Vec::new(),
+                observed_at: "2026-12-19T00:00:00Z".to_string(),
+                status: String::new(),
+                detail: String::new(),
+                targets: Vec::new(),
+            }),
+        }],
+        one_shot: Vec::new(),
+        local_inputs: Vec::new(),
+        metrics_interval_seconds: None,
+    };
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/status",
+        Some(&agent_id),
+        &report(None, Some(local_work_with("bogus"))),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/status",
+        Some(&agent_id),
+        &report(
+            None,
+            Some(local_work_with(
+                wist_contracts::local_work::collection_result::SUCCESS,
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
 async fn agent_status_route_persists_reported_metrics() {
     let env = TestEnv::new().await;
     let agent_id = enroll_agent_credential(&env).await;
@@ -3632,6 +3727,8 @@ async fn an_incomplete_auto_granted_set_is_completed_on_the_next_report() {
             plan_version: 1,
             effective_from: "2026-10-01T00:00:00Z".to_string(),
             status: "active".to_string(),
+            grant_origin: "auto_baseline".to_string(),
+            spec_origin: "curated".to_string(),
             updated_by: "auto:baseline".to_string(),
             updated_at: "2026-10-01T00:00:00Z".to_string(),
         })
@@ -12699,6 +12796,11 @@ impl TestEnv {
             std::fs::write(&packs, TEST_CONTENT_PACKS).expect("write packs");
             let templates = content_dir.join("templates.toml");
             std::fs::write(&templates, TEST_CONTENT_TEMPLATES).expect("write templates");
+            std::fs::copy(
+                crate::test_support::knowledge_file("service-faces.toml"),
+                content_dir.join("service-faces.toml"),
+            )
+            .expect("copy service faces");
             (Some(catalog), Some(packs), Some(templates))
         } else {
             (None, None, None)
@@ -12711,6 +12813,7 @@ impl TestEnv {
             admin_api_token_hash: sha256_hex(TEST_ADMIN_API_TOKEN),
             self_face_allow: Vec::new(),
             allowed_source_roots: crate::infra::config::default_allowed_source_roots(),
+            auto_baseline_enabled: true,
             knowledge_allowed_maturity: crate::infra::config::default_knowledge_allowed_maturity(),
             bootstrap_token_ttl_seconds: 900,
             batch_bootstrap_token_ttl_seconds: 300,
@@ -13798,6 +13901,7 @@ async fn granting_standing_work_derives_the_spec_from_catalog_and_facts() {
     let auto = get_agent_work(&env).await;
     assert_eq!(auto["standing"][0]["family"], "HostMetrics");
     assert_eq!(auto["standing"][0]["updated_by"], "auto:baseline");
+    assert_eq!(auto["standing"][0]["grant_origin"], "auto_baseline");
 
     let response = grant_work(
         &env,
@@ -13827,6 +13931,23 @@ async fn granting_standing_work_derives_the_spec_from_catalog_and_facts() {
     assert_eq!(view["standing"][0]["catalog_version"], 1);
     assert_eq!(view["standing"][0]["status"], "active");
     assert!(view["standing"][0]["ack"].is_null());
+    // D6：人工重新授权把来源从自动基线升为 admin，并落一份选中依据（D6/D4）。
+    assert_eq!(view["standing"][0]["grant_origin"], "admin");
+    assert_eq!(view["standing"][0]["spec_origin"], "curated");
+    assert_eq!(view["standing"][0]["selection_basis"]["mode"], "template");
+    assert_eq!(
+        view["standing"][0]["selection_basis"]["selected_units"],
+        serde_json::json!(["mac-metrics"])
+    );
+    assert_eq!(
+        view["standing"][0]["selection_basis"]["decided_by"],
+        "admin"
+    );
+    assert!(
+        !view["standing"][0]["grant_origin"]
+            .as_str()
+            .is_some_and(|origin| origin.is_empty())
+    );
 
     // 同一面再授一次 = 改这一份（同一个 work_id，版本 +1），不是多出一份。
     let response = grant_work(
@@ -19751,6 +19872,19 @@ async fn a_custom_log_directory_becomes_application_log_work() {
         .find(|work| work.family == "ApplicationLog")
         .expect("custom log work");
     assert_eq!(work.status, "active");
+    assert_eq!(work.grant_origin, "admin");
+    assert_eq!(work.spec_origin, "host_config");
+    let basis = env
+        .store
+        .get_standing_work_basis(&work.work_id)
+        .await
+        .expect("basis")
+        .expect("selection basis recorded");
+    assert_eq!(basis.mode, "derived");
+    assert_eq!(
+        basis.selected_units,
+        vec![wist_contracts::work::custom_log_unit_id("myproj")]
+    );
     let spec = wist_contracts::work::WorkSpec::parse(&work.spec).expect("spec");
     assert_eq!(spec.units.len(), 1);
     assert_eq!(
@@ -19782,6 +19916,8 @@ async fn a_custom_log_directory_becomes_application_log_work() {
     assert_eq!(active.len(), 1, "同一面只能有一条工作");
     let spec = wist_contracts::work::WorkSpec::parse(&active[0].spec).expect("spec");
     assert_eq!(spec.units.len(), 2, "两条配置 -> 两个单元");
+    assert_eq!(active[0].grant_origin, "admin", "配置刷新不改 grant_origin");
+    assert_eq!(active[0].spec_origin, "host_config");
 
     // 5) 删掉最后一条：工作转 revoked，不再让 agent 持有空目录采集。
     let response = send_admin(&env, "DELETE", &format!("{uri}/myproj"), None).await;
@@ -21709,6 +21845,8 @@ async fn gateway_agents_report_the_data_manifest_end_to_end() {
             plan_version: 2,
             effective_from: "2026-01-01T00:00:00Z".to_string(),
             status: "active".to_string(),
+            grant_origin: "admin".to_string(),
+            spec_origin: "curated".to_string(),
             updated_by: "admin".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         })
@@ -28063,6 +28201,8 @@ async fn knowledge_lock_reconcile_reports_undefinable_works_without_touching_the
         plan_version: 1,
         effective_from: "2026-01-01T00:00:00Z".to_string(),
         status: "active".to_string(),
+        grant_origin: "admin".to_string(),
+        spec_origin: "curated".to_string(),
         updated_by: "admin".to_string(),
         updated_at: "2026-01-01T00:00:00Z".to_string(),
     };
@@ -28280,6 +28420,8 @@ async fn knowledge_lock_reconcile_reports_custom_log_family_without_sources() {
         plan_version: 1,
         effective_from: "2026-01-01T00:00:00Z".to_string(),
         status: "active".to_string(),
+        grant_origin: "admin".to_string(),
+        spec_origin: "host_config".to_string(),
         updated_by: "admin".to_string(),
         updated_at: "2026-01-01T00:00:00Z".to_string(),
     };
@@ -28328,4 +28470,122 @@ async fn knowledge_lock_reconcile_requires_admin_bearer() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// D6：`auto_baseline_enabled` 的管理面覆盖（不重启网关即可切换）。
+#[tokio::test]
+async fn collection_settings_toggle_round_trips_through_the_store() {
+    let env = TestEnv::new().await;
+    let response = get_admin(&env, "/api/v1/admin/collection/settings").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["auto_baseline_enabled"], true, "{body}");
+    assert_eq!(body["source"], "config", "{body}");
+
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/collection/settings",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "auto_baseline_enabled": false }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["auto_baseline_enabled"], false, "{body}");
+    assert_eq!(body["source"], "store", "{body}");
+    assert!(
+        body["updated_by"]
+            .as_str()
+            .expect("updated_by")
+            .starts_with("admin:"),
+        "{body}"
+    );
+
+    let response = get_admin(&env, "/api/v1/admin/collection/settings").await;
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["auto_baseline_enabled"], false, "{body}");
+    assert_eq!(body["source"], "store", "{body}");
+    assert_eq!(body["config_default"], true, "{body}");
+
+    // 写接口必须带 admin bearer。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/collection/settings",
+        None,
+        &serde_json::json!({ "auto_baseline_enabled": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// D9：租户运行时敏感度下限（只收紧）的读写与闭集校验。
+#[tokio::test]
+async fn sensitivity_tenant_override_round_trips_and_validates_the_closed_sets() {
+    let env = TestEnv::new().await;
+    let response = get_admin(&env, "/api/v1/admin/collection/sensitivity-overrides").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["tenant_id"], "tenant-default", "{body}");
+    assert_eq!(
+        body["overrides"].as_array().map(Vec::len),
+        Some(0),
+        "{body}"
+    );
+
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/collection/sensitivity-overrides/Logs",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "min_tier": "strict" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["content_kind"], "Logs", "{body}");
+    assert_eq!(body["min_tier"], "strict", "{body}");
+    assert!(
+        body["updated_by"]
+            .as_str()
+            .expect("updated_by")
+            .starts_with("admin:"),
+        "{body}"
+    );
+
+    let response = get_admin(&env, "/api/v1/admin/collection/sensitivity-overrides").await;
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["overrides"][0]["content_kind"], "Logs", "{body}");
+    assert_eq!(body["overrides"][0]["min_tier"], "strict", "{body}");
+
+    let invalid_tier = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/collection/sensitivity-overrides/Metrics",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "min_tier": "loose" }),
+    )
+    .await;
+    assert_eq!(invalid_tier.status(), StatusCode::BAD_REQUEST);
+
+    let invalid_kind = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/collection/sensitivity-overrides/Unknown",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "min_tier": "strict" }),
+    )
+    .await;
+    assert_eq!(invalid_kind.status(), StatusCode::BAD_REQUEST);
+
+    let unauthorized = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/collection/sensitivity-overrides/Logs",
+        None,
+        &serde_json::json!({ "min_tier": "internal" }),
+    )
+    .await;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 }

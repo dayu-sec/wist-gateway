@@ -4186,15 +4186,22 @@ impl Store for SqliteStore {
     }
 
     async fn save_standing_work(&self, work: &StandingWork) -> StoreResult<()> {
+        if let Err(detail) = work.validate_origins() {
+            return Err(StoreReason::Conflict
+                .to_err()
+                .with_detail(format!("invalid standing work: {detail}")));
+        }
         sqlx::query(
             "INSERT INTO standing_work (work_id, agent_id, family, spec, catalog_version, \
-             proposal_id, plan_version, effective_from, status, updated_by, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             proposal_id, plan_version, effective_from, status, grant_origin, spec_origin, \
+             updated_by, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
              ON CONFLICT (work_id) DO UPDATE SET agent_id = excluded.agent_id, \
              family = excluded.family, spec = excluded.spec, \
              catalog_version = excluded.catalog_version, proposal_id = excluded.proposal_id, \
              plan_version = excluded.plan_version, effective_from = excluded.effective_from, \
-             status = excluded.status, updated_by = excluded.updated_by, \
+             status = excluded.status, grant_origin = excluded.grant_origin, \
+             spec_origin = excluded.spec_origin, updated_by = excluded.updated_by, \
              updated_at = excluded.updated_at",
         )
         .bind(&work.work_id)
@@ -4206,6 +4213,8 @@ impl Store for SqliteStore {
         .bind(work.plan_version)
         .bind(&work.effective_from)
         .bind(&work.status)
+        .bind(&work.grant_origin)
+        .bind(&work.spec_origin)
         .bind(&work.updated_by)
         .bind(&work.updated_at)
         .execute(&self.pool)
@@ -4247,6 +4256,161 @@ impl Store for SqliteStore {
         .await
         .map_err(|err| sql_error(err, "list effective standing work"))?;
         rows.iter().map(standing_work_from_row).collect()
+    }
+
+    async fn save_standing_work_basis(
+        &self,
+        work_id: &str,
+        basis: &wist_contracts::work::SelectionBasis,
+        updated_at: &str,
+    ) -> StoreResult<()> {
+        if let Err(detail) = basis.validate() {
+            return Err(StoreReason::Conflict
+                .to_err()
+                .with_detail(format!("invalid selection basis: {detail}")));
+        }
+        let basis_json = serde_json::to_string(basis)
+            .source_err(StoreReason::Json, "serialize selection basis")?;
+        sqlx::query(
+            "INSERT INTO standing_work_selection_basis (work_id, basis_json, updated_at) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT (work_id) DO UPDATE SET basis_json = excluded.basis_json, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(work_id)
+        .bind(basis_json)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert standing work selection basis"))?;
+        Ok(())
+    }
+
+    async fn get_standing_work_basis(
+        &self,
+        work_id: &str,
+    ) -> StoreResult<Option<wist_contracts::work::SelectionBasis>> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT basis_json FROM standing_work_selection_basis WHERE work_id = ?1",
+        )
+        .bind(work_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select standing work selection basis"))?;
+        raw.as_deref()
+            .map(|json| {
+                serde_json::from_str(json)
+                    .source_err(StoreReason::Json, "parse standing work selection basis")
+            })
+            .transpose()
+    }
+
+    async fn get_collection_settings(&self) -> StoreResult<Option<StoredCollectionSettings>> {
+        let row = sqlx::query(
+            "SELECT setting_id, auto_baseline_enabled, updated_by, updated_at \
+             FROM collection_settings WHERE setting_id = ?1",
+        )
+        .bind(DEFAULT_COLLECTION_SETTINGS_ID)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select collection settings"))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        use sqlx::Row;
+        let enabled: i64 = row
+            .try_get("auto_baseline_enabled")
+            .map_err(|err| sql_error(err, "read collection settings auto_baseline_enabled"))?;
+        Ok(Some(StoredCollectionSettings {
+            setting_id: row
+                .try_get("setting_id")
+                .map_err(|err| sql_error(err, "read collection settings setting_id"))?,
+            auto_baseline_enabled: enabled != 0,
+            updated_by: row
+                .try_get("updated_by")
+                .map_err(|err| sql_error(err, "read collection settings updated_by"))?,
+            updated_at: row
+                .try_get("updated_at")
+                .map_err(|err| sql_error(err, "read collection settings updated_at"))?,
+        }))
+    }
+
+    async fn save_collection_settings(
+        &self,
+        settings: &StoredCollectionSettings,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO collection_settings \
+             (setting_id, auto_baseline_enabled, updated_by, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (setting_id) DO UPDATE SET \
+             auto_baseline_enabled = excluded.auto_baseline_enabled, \
+             updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+        )
+        .bind(DEFAULT_COLLECTION_SETTINGS_ID)
+        .bind(if settings.auto_baseline_enabled {
+            1_i64
+        } else {
+            0_i64
+        })
+        .bind(&settings.updated_by)
+        .bind(&settings.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert collection settings"))?;
+        Ok(())
+    }
+
+    async fn list_sensitivity_tenant_overrides(
+        &self,
+    ) -> StoreResult<Vec<StoredSensitivityTenantOverride>> {
+        let rows = sqlx::query(
+            "SELECT content_kind, min_tier, updated_by, updated_at \
+             FROM sensitivity_tenant_override ORDER BY content_kind",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "list sensitivity tenant overrides"))?;
+        rows.iter()
+            .map(|row| {
+                Ok(StoredSensitivityTenantOverride {
+                    content_kind: row
+                        .try_get("content_kind")
+                        .map_err(|err| sql_error(err, "read sensitivity override content_kind"))?,
+                    min_tier: row
+                        .try_get("min_tier")
+                        .map_err(|err| sql_error(err, "read sensitivity override min_tier"))?,
+                    updated_by: row
+                        .try_get("updated_by")
+                        .map_err(|err| sql_error(err, "read sensitivity override updated_by"))?,
+                    updated_at: row
+                        .try_get("updated_at")
+                        .map_err(|err| sql_error(err, "read sensitivity override updated_at"))?,
+                })
+            })
+            .collect()
+    }
+
+    async fn save_sensitivity_tenant_override(
+        &self,
+        row: &StoredSensitivityTenantOverride,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO sensitivity_tenant_override \
+             (content_kind, min_tier, updated_by, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (content_kind) DO UPDATE SET \
+             min_tier = excluded.min_tier, updated_by = excluded.updated_by, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(&row.content_kind)
+        .bind(&row.min_tier)
+        .bind(&row.updated_by)
+        .bind(&row.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert sensitivity tenant override"))?;
+        Ok(())
     }
 
     async fn save_one_shot_work(&self, work: &StoredOneShotWork) -> StoreResult<()> {
@@ -4866,7 +5030,7 @@ impl Store for SqliteStore {
 /// 列清单单独提出来：读单行与读全表必须选同一组列，
 /// 两处各写一遍迟早会漏掉新列（而漏掉的列在那个查询里静默变成默认值）。
 const STANDING_WORK_COLUMNS: &str = "work_id, agent_id, family, spec, catalog_version, proposal_id, \
-     plan_version, effective_from, status, updated_by, updated_at";
+     plan_version, effective_from, status, grant_origin, spec_origin, updated_by, updated_at";
 
 const ONE_SHOT_WORK_COLUMNS: &str = "work_id, agent_id, action, spec, scheduled_at, deadline_at, \
      timeout_seconds, interruptible, status, paused_at, pre_pause_status, paused_total_seconds, \
@@ -4940,6 +5104,8 @@ fn standing_work_from_row(row: &SqliteRow) -> StoreResult<StandingWork> {
         plan_version: column!(row, "plan_version"),
         effective_from: column!(row, "effective_from"),
         status: column!(row, "status"),
+        grant_origin: column!(row, "grant_origin"),
+        spec_origin: column!(row, "spec_origin"),
         updated_by: column!(row, "updated_by"),
         updated_at: column!(row, "updated_at"),
     })
@@ -9522,6 +9688,8 @@ mod tests {
             plan_version,
             effective_from: "2026-09-23T00:00:00Z".to_string(),
             status: "active".to_string(),
+            grant_origin: "admin".to_string(),
+            spec_origin: "curated".to_string(),
             updated_by: "admin".to_string(),
             updated_at: "2026-09-23T00:00:00Z".to_string(),
         }
@@ -9586,8 +9754,101 @@ mod tests {
         let works = store.list_standing_work("agent-a").await.unwrap();
         assert_eq!(works.len(), 2);
         assert_eq!(works[0].family, "HostMetrics");
+        assert_eq!(works[0].grant_origin, "admin");
+        assert_eq!(works[0].spec_origin, "curated");
         assert_eq!(works[1].status, "revoked");
         assert_eq!(store.list_standing_work("agent-b").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stores_standing_work_selection_basis_per_work_id() {
+        let store = store().await;
+        assert!(
+            store
+                .get_standing_work_basis("work-a")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let basis = wist_contracts::work::SelectionBasis {
+            mode: "template".to_string(),
+            catalog_version: 1,
+            catalog_origin: "Gateway".to_string(),
+            template_id: Some("macos-daily".to_string()),
+            template_version: Some(1),
+            facts_used: vec![wist_contracts::work::SelectionFact {
+                source: "process".to_string(),
+                key: "executable".to_string(),
+                value: "/sbin/launchd".to_string(),
+            }],
+            selected_units: vec!["mac-metrics".to_string()],
+            excluded_units: Vec::new(),
+            selected_targets: vec!["postgres".to_string()],
+            excluded_targets: vec![wist_contracts::work::SelectionTargetExclusion {
+                target: "debug-pod".to_string(),
+                reason_code: "match_unsatisfied".to_string(),
+                condition: Some("filters:name_not_in".to_string()),
+            }],
+            required_privileges: vec!["none".to_string()],
+            decided_by: "admin".to_string(),
+            decided_at: "2026-09-23T00:00:00Z".to_string(),
+        };
+        store
+            .save_standing_work_basis("work-a", &basis, "2026-09-23T00:00:00Z")
+            .await
+            .unwrap();
+        let loaded = store
+            .get_standing_work_basis("work-a")
+            .await
+            .unwrap()
+            .expect("basis");
+        assert_eq!(loaded, basis);
+    }
+
+    #[tokio::test]
+    async fn store_rejects_invalid_standing_work_origins_and_selection_basis() {
+        let store = store().await;
+        let mut invalid_work = standing("work-a", "agent-a", "HostMetrics", 1);
+        invalid_work.grant_origin = "bogus".to_string();
+        let err = store.save_standing_work(&invalid_work).await.unwrap_err();
+        assert!(err.display_chain().contains("grant_origin"), "{err:?}");
+        assert!(store.get_standing_work("work-a").await.unwrap().is_none());
+
+        let mut invalid_basis = wist_contracts::work::SelectionBasis {
+            mode: "bogus".to_string(),
+            catalog_version: 1,
+            catalog_origin: "Gateway".to_string(),
+            decided_at: "2026-09-23T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        let err = store
+            .save_standing_work_basis("work-a", &invalid_basis, "2026-09-23T00:00:00Z")
+            .await
+            .unwrap_err();
+        assert!(
+            err.display_chain().contains("SelectionBasis.mode"),
+            "{err:?}"
+        );
+
+        invalid_basis.mode = "template".to_string();
+        invalid_basis.facts_used = vec![wist_contracts::work::SelectionFact {
+            source: "bogus".to_string(),
+            key: "executable".to_string(),
+            value: "/sbin/launchd".to_string(),
+        }];
+        assert!(
+            store
+                .save_standing_work_basis("work-a", &invalid_basis, "2026-09-23T00:00:00Z")
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .get_standing_work_basis("work-a")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

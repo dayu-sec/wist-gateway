@@ -136,6 +136,9 @@ async fn run_main() -> Result<(), wist_gateway::AppError> {
     // 关键服务链路第一段：只读数据面落下的 `agent-dsnap.jsonl`，按 agent 归并最新快照，
     // 再跑实例授权与快增慢减状态机。未配置（没挂数据面输出目录）时 `enabled = false`，这里直接不启。
     if let Some(dsnap_file) = state.config.key_service.dsnap_file.clone() {
+        let service_faces = state.knowledge().service_faces.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(wist_gateway::app::service_faces::ServiceFacesTable::default())
+        });
         wist_gateway::app::key_service::spawn_subscriber(
             wist_gateway::app::key_service::SubscriberConfig {
                 enabled: state.config.key_service.enabled,
@@ -150,6 +153,7 @@ async fn run_main() -> Result<(), wist_gateway::AppError> {
                     auto_revoke_after: state.config.key_service.auto_revoke_after_rounds,
                 },
                 auto_collection: state.config.key_service.auto_collection,
+                service_faces,
             },
             Some(std::sync::Arc::new(
                 wist_gateway::api::KeyCollectionExecutor::new(state.clone()),

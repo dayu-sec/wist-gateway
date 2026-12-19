@@ -55,6 +55,13 @@
 - 云账号凭据**不进网关**：网关只持有凭据引用名（`credential_ref`），真值仍只在宿主
   `.wist/sec-value.yml`（§3.4）。
 
+**边界与采集面的关系（D12，2026-12-19）**：本通道不并入采集面
+（`CollectionFamily` / `StandingWork` / 采集状态统计）。可共享协议形态与基础设施
+（`WorkGrant{standing, one_shot, sequence}` 投递信封、mTLS 接入/续期、`poll/ack/result` 与
+`plan_version` 漂移判定），但不共享采集面词表、授权对象（`agent × family`）、agentd work 表与产物通道；
+`HarvestWork.assets` 称 `asset selector`，`family=inventory` 不进采集面闭集。
+边界全文见 x-topology 仓 `doc/collection/README.md` §4.3。
+
 **非目标（本期不做）**
 
 - 不改 agentd 的 work 契约与四张表；不动 `/api/v1/agent/*`。

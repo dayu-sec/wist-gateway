@@ -81,6 +81,13 @@ pub async fn submit_agent_status(
     .await
     {
         Ok(agent) => {
+            if let Err(err) = wist_validate::collection::validate_agent_status_report(&input) {
+                return ApiError::bad_request(
+                    codes::INVALID_AGENT_STATUS_REPORT,
+                    format!("invalid agent status report: {}", err.code),
+                )
+                .into_response();
+            }
             let now_utc = chrono::Utc::now();
             let last_seen_at = now_utc.to_rfc3339();
             let memory_bytes = input.memory_bytes;
@@ -1606,11 +1613,21 @@ async fn ensure_baseline_classification(
 /// 自动开通基线面的审计主体（方案 A）：与人工（`admin`）和关键服务（`key-service`）区分开。
 const AUTO_BASELINE_ACTOR: &str = "auto:baseline";
 
+/// 这份常驻工作是否由自动基线授权（D6：优先读 `grant_origin`，旧数据回退 `updated_by`）。
+fn is_auto_baseline_work(work: &wist_contracts::work::StandingWork) -> bool {
+    let origin = if work.grant_origin.trim().is_empty() {
+        wist_contracts::work::grant_origin::from_actor(&work.updated_by)
+    } else {
+        work.grant_origin.as_str()
+    };
+    origin == wist_contracts::work::grant_origin::AUTO_BASELINE
+}
+
 /// 方案 A（保守版）：**开箱状态**的机器自动补上该平台基线面。
 ///
 /// “开箱状态”的判据刻意窄：
 ///   · 一条工作都没有；或
-///   · 已有的工作**全是自动开的**（`updated_by = auto:baseline`）且**一条都没被撤回**。
+///   · 已有的工作**全是自动开的**（`grant_origin = auto_baseline`；旧数据回退 `updated_by = auto:baseline`）且**一条都没被撤回**。
 ///     第二条是为了让“第一次补到一半失败（如 DB 锁）”能在下一轮自愈；
 ///     而只要有人工 / 关键服务插过手，或者有人撤回过任意一条，就**彻底停手** ——
 ///     否则“撤回”会在 5 分钟后被下一轮上报静默复活。
@@ -1625,6 +1642,9 @@ const AUTO_BASELINE_ACTOR: &str = "auto:baseline";
 ///
 /// 失败一律不上抛：它只是“开箱更顺”，不能让 agent 的事实上报收到 5xx（它会一直重试）。
 async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) {
+    if !crate::api::collection_settings::auto_baseline_enabled(state).await {
+        return;
+    }
     let knowledge = state.knowledge();
     let Some(content) = knowledge.content.as_deref() else {
         return;
@@ -1638,7 +1658,7 @@ async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) 
     };
     let untouched = works
         .iter()
-        .all(|work| work.updated_by == AUTO_BASELINE_ACTOR && work.status != "revoked");
+        .all(|work| is_auto_baseline_work(work) && work.status != "revoked");
     if !works.is_empty() && !untouched {
         return;
     }
@@ -1701,7 +1721,7 @@ async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) 
 /// 这一面就会静默采不到东西 —— 以前是人再点一次授权顺带重算，自动开之后没人会点。
 ///
 /// 边界：
-///   * 只碰 `updated_by = auto:baseline` **且** `status = active` 的行。人工 / 关键服务开的、
+///   * 只碰 `grant_origin = auto_baseline`（或旧数据 `updated_by = auto:baseline`）**且** `status = active` 的行。人工 / 关键服务开的、
 ///     以及被暂停 / 撤回的一律不动 —— 那是人的决定，不是事实的推导结果。
 ///   * spec（与 catalog_version）没变就**不落库、不 bump 序列**：`plan_version` 每轮上报都涨
 ///     会把 agentd 一直打醒重取工作。
@@ -1711,6 +1731,9 @@ async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) 
 ///
 /// 失败一律不上抛（理由同 `ensure_baseline_work`：不能把事实上报打成 5xx）。
 async fn refresh_baseline_specs(state: &ApiState, agent_id: &str, platform: &str) {
+    if !crate::api::collection_settings::auto_baseline_enabled(state).await {
+        return;
+    }
     reconcile_standing_specs(state, agent_id, platform, None).await;
 }
 
@@ -1825,71 +1848,47 @@ pub(crate) async fn derive_agent_family_specs(
         flow_interface: flow_interface.as_deref(),
     };
 
-    let mut template_families = std::collections::BTreeSet::new();
-    let mut custom_families = Vec::new();
-    for family in families {
-        if crate::app::work::is_host_configured_family(family) {
-            custom_families.push(family.clone());
-        } else {
-            template_families.insert(family.clone());
-        }
-    }
-    let mut specs = std::collections::BTreeMap::new();
-    let mut skipped = std::collections::BTreeMap::new();
-    if !template_families.is_empty() {
-        match crate::app::work::derive_family_specs(
-            content,
-            &machine_class,
-            &platform,
-            &template_families,
-            &facts,
-            capabilities.as_ref(),
-            source_context,
-        ) {
-            Ok((template_specs, template_skipped)) => {
-                specs.extend(template_specs);
-                skipped.extend(template_skipped);
-            }
-            // 模板展开失败不应连坐同机的自定义日志面（反之亦然）：记到每个模板面的
-            // `skipped` 里，调用方按面报原因。
-            Err(rejection) => {
-                for family in template_families {
-                    skipped.insert(family, rejection.message().to_string());
-                }
-            }
-        }
-    }
-    if !custom_families.is_empty() {
-        let custom_sources = match state.store.list_agent_custom_log_sources(agent_id).await {
+    let needs_host_config = families.iter().any(|family| {
+        content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
+    });
+    let custom_log_sources = if needs_host_config {
+        match state.store.list_agent_custom_log_sources(agent_id).await {
             Ok(sources) => sources,
             Err(err) => {
-                for family in custom_families {
-                    skipped.insert(family, format!("读取自定义采集目录失败：{err}"));
+                let mut skipped = std::collections::BTreeMap::new();
+                for family in families {
+                    if content.family_supports_origin(
+                        family,
+                        wist_contracts::work::unit_origin::HOST_CONFIG,
+                    ) {
+                        skipped.insert(family.clone(), format!("读取自定义采集目录失败：{err}"));
+                    }
                 }
-                return Ok((specs, skipped));
+                return Ok((std::collections::BTreeMap::new(), skipped));
             }
-        };
-        for family in custom_families {
-            if custom_sources.is_empty() {
-                skipped.insert(
-                    family,
-                    "还没有采集目录：先在「采集目录」页配置至少一条再授权".to_string(),
-                );
-                continue;
-            }
-            match crate::app::work::materialize_custom_log_spec(
-                &custom_sources,
-                capabilities.as_ref(),
-            ) {
-                Ok(Some(spec)) => {
-                    specs.insert(family, (spec, content.catalog_version));
-                }
-                Ok(None) => {
-                    skipped.insert(family, "no collectable custom log source".to_string());
-                }
-                Err(rejection) => {
-                    skipped.insert(family, rejection.message().to_string());
-                }
+        }
+    } else {
+        Vec::new()
+    };
+    let mut specs = std::collections::BTreeMap::new();
+    let mut skipped = std::collections::BTreeMap::new();
+    match crate::app::work::derive_family_specs(
+        content,
+        &machine_class,
+        &platform,
+        families,
+        &facts,
+        capabilities.as_ref(),
+        source_context,
+        &custom_log_sources,
+    ) {
+        Ok((derived_specs, derived_skipped)) => {
+            specs.extend(derived_specs);
+            skipped.extend(derived_skipped);
+        }
+        Err(rejection) => {
+            for family in families {
+                skipped.insert(family.clone(), rejection.message().to_string());
             }
         }
     }
@@ -1925,7 +1924,7 @@ async fn reconcile_standing_specs(
             Some(family) => {
                 work.family == family && matches!(work.status.as_str(), "active" | "paused")
             }
-            None => work.status == "active" && work.updated_by == AUTO_BASELINE_ACTOR,
+            None => work.status == "active" && is_auto_baseline_work(work),
         })
         .collect();
     if targets.is_empty() {

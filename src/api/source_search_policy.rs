@@ -189,6 +189,7 @@ mod tests {
             family: "DatabaseService".to_string(),
             capability: "collect_logs".to_string(),
             platform: "linux".to_string(),
+            origin: "curated".to_string(),
             service: String::new(),
             match_expr: String::new(),
             rule_ref: String::new(),

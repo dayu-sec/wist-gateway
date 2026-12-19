@@ -219,6 +219,11 @@ pub struct AdminConfig {
     /// 缺省 `["/var/log", "/data", "/srv", "/opt", "/home", "/root", "/Users"]`
     ///（`/Users` 是 macOS 的家目录根；Linux 上不存在，留着无害）。
     pub allowed_source_roots: Vec<String>,
+    /// 是否开启开箱自动基线（D6；`[collection] auto_baseline_enabled`，默认 `true`）。
+    ///
+    /// 关闭只停止新建自动授权与自动重算 spec；**不撤回**已有 `auto:baseline` 工作，
+    /// 也不影响人工 / 关键服务授权。
+    pub auto_baseline_enabled: bool,
     /// 启动期知识源：一个**已解开的包目录**（五份数据；`manifest.json` 不参与装载），
     /// 即 `[knowledge] source_dir`。
     /// 只在管理面**没有可用生效包**时启用 —— 出厂初始包放这里；它自己不可用也只告警回落，
@@ -542,6 +547,9 @@ struct RawCollectionConfig {
     /// 允许的日志源目录（绝对路径）。空 = 只允许目录字面值，禁止任何解析 / 覆盖目录。
     #[serde(default)]
     allowed_source_roots: Option<Vec<String>>,
+    /// 开箱自动基线开关（D6）；缺省 `true`（保持现状）。
+    #[serde(default)]
+    auto_baseline_enabled: Option<bool>,
 }
 
 /// 缺省 roots：与设计稿 §5.4 一致。
@@ -1029,6 +1037,7 @@ impl AdminConfig {
                     config_validation(format!("collection.allowed_source_roots: {err}"))
                 })?
             },
+            auto_baseline_enabled: raw.collection.auto_baseline_enabled.unwrap_or(true),
             knowledge_source_dir,
             knowledge_allowed_maturity,
             knowledge_signing_public_key_file,
@@ -1875,6 +1884,7 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
         investigation_report_retention_days: DEFAULT_INVESTIGATION_REPORT_RETENTION_DAYS,
         investigation_report_dir: None,
         allowed_source_roots: default_allowed_source_roots(),
+        auto_baseline_enabled: true,
         knowledge_source_dir: None,
         knowledge_allowed_maturity: default_knowledge_allowed_maturity(),
         knowledge_signing_public_key_file: None,

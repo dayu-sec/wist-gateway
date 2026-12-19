@@ -4,8 +4,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use std::collections::BTreeMap;
+
 use serde::Serialize;
+use wist_contracts::sensitivity::{derive_policy_tier, policy_tier::tighter};
 use wist_contracts::work::ContainerFilters;
+
+use crate::api::codes;
+use crate::api::error::ApiError;
 
 use crate::app::content::PLATFORMS;
 use crate::app::content::is_collectable_source;
@@ -65,7 +71,17 @@ struct FamilyView {
     id: String,
     /// 允许出现的平台；空 = 全平台。
     platforms: Vec<String>,
-    /// 单元是否**由每台机器自己配置**（`ApplicationLog`）。
+    /// 类别级正交轴（D2/D4/D9）。
+    content_kind: String,
+    scope: String,
+    impact_scope: String,
+    exploitability: String,
+    /// 派生策略档（D9）：由两维经 3×3 映射得出，不另存为真源。
+    policy_tier: String,
+    /// 支持的单元来源（D8）：`curated` | `host_config`。
+    origins: Vec<String>,
+    /// 兼容别名（保留一版）：由 `origins` 含 `host_config` 派生。
+    /// 前端改读 `origins`。
     ///
     /// 这类面在知识库里没有单元：就绪/授权不能按单元数判，页面要显示「按主机配置」
     /// 而不是「未建单元」。前端按这个字段分支，**不要**按面 id 硬编码。
@@ -109,6 +125,8 @@ struct UnitView {
     match_expr: String,
     rule_ref: String,
     requires_privilege: String,
+    /// 单元来源（D8）：`curated` | `host_config`。
+    origin: String,
     status: String,
     /// 采集就绪（`status = active`）。
     collect_ready: bool,
@@ -201,6 +219,7 @@ pub async fn view_content(
                 match_expr: unit.match_expr.clone(),
                 rule_ref: unit.rule_ref.clone(),
                 requires_privilege: unit.requires_privilege.clone(),
+                origin: unit.origin.clone(),
                 status: unit.status.clone(),
                 collect_ready: unit.collect_ready(),
                 parse_ready: unit.parse_ready(),
@@ -232,12 +251,41 @@ pub async fn view_content(
         })
         .collect();
 
+    // 租户运行时覆盖（D9）：按内容形态的策略档下限，只能收紧（`tighter`）。
+    let tenant_floor: BTreeMap<String, String> =
+        match state.store.list_sensitivity_tenant_overrides().await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| (row.content_kind, row.min_tier))
+                .collect(),
+            Err(err) => {
+                return ApiError::internal(
+                    codes::COLLECTION_SENSITIVITY_OVERRIDE_UNAVAILABLE,
+                    "failed to load sensitivity tenant overrides",
+                    err,
+                )
+                .into_response();
+            }
+        };
+
     let families = content
         .families()
         .map(|meta| FamilyView {
             id: meta.id.clone(),
             platforms: meta.platforms.clone(),
-            host_configured: crate::app::work::is_host_configured_family(&meta.id),
+            content_kind: meta.content_kind.clone(),
+            scope: meta.scope.clone(),
+            impact_scope: meta.impact_scope.clone(),
+            exploitability: meta.exploitability.clone(),
+            policy_tier: {
+                let base = derive_policy_tier(&meta.impact_scope, &meta.exploitability);
+                match tenant_floor.get(&meta.content_kind) {
+                    Some(floor) => tighter(base, floor).to_string(),
+                    None => base.to_string(),
+                }
+            },
+            origins: meta.origins.clone(),
+            host_configured: meta.supports_origin(wist_contracts::work::unit_origin::HOST_CONFIG),
             semantics_version: meta.semantics_version,
             name_zh: meta.name_zh.clone(),
             name_en: meta.name_en.clone(),
@@ -270,6 +318,7 @@ mod tests {
             match_expr: String::new(),
             rule_ref: String::new(),
             requires_privilege: "root".to_string(),
+            origin: "curated".to_string(),
             status: "active".to_string(),
             collect_ready: true,
             parse_ready: false,

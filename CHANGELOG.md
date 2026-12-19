@@ -3,6 +3,43 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.88.0-alpha] - 2026-12-19
+
+**采集正交化 D0–D12 网关侧落地：面级元数据与视图、两维敏感度策略、授权来源与选中依据、采集结果收口。**
+
+### 新增
+
+- 采集面视图（D4）：`GET /api/v1/admin/hosts/{host_id}/faces`（载体面 + 服务面/运行方式）、
+  `GET /api/v1/admin/faces/overview`（面覆盖/在采主机数）；服务类型 → 面改读知识库
+  `service-faces.toml`（无手写映射），装载时校验引用的面在词表内。
+- 采集运行时设置（D6）：`GET/PUT /api/v1/admin/collection/settings`
+  （`auto_baseline_enabled`；单例表 `collection_settings`，缺行回落启动配置
+  `[collection] auto_baseline_enabled`，默认 `true`；关闭只停新建/重算，不撤回已有）。
+- 租户敏感度策略下限（D9）：`GET /api/v1/admin/collection/sensitivity-overrides`、
+  `PUT .../sensitivity-overrides/{content_kind}`（只能收紧，写操作留审计，
+  落 `sensitivity_tenant_override`）。
+- 目录响应补充面级正交轴（`content_kind` / `scope` / `impact_scope` / `exploitability` /
+  `origins`）、派生 `policy_tier` 与单元 `origin`；装载校验闭集与策略表
+  （`sensitivity-policy.toml` 的 3×3 单调 / 规则组 / 版本一致）。
+- 常驻工作授权来源（D6）：`StandingWork.grant_origin` / `spec_origin`（migration 0054 回填），
+  授权/重新授权时持久化 `SelectionBasis`（含容器选择器展开 `selected_targets` /
+  `excluded_targets`），管理面工作视图暴露。
+- 采集结果收口（D10）：接收并透传 agentd 的 `prerequisites` / `result` / `reasons` /
+  `targets`，兼容旧 `status` / `detail`；状态上报增加契约校验（`invalid_agent_status_report`）。
+- 应用日志（D8）：`ApplicationLog` 合并 curated + host_config 单元派生；自定义采集目录
+  刷新只改 `spec_origin = host_config`，不改 `grant_origin`；删掉最后一条自定义目录时
+  Windows curated 单元保留。
+- `LogsCapabilities` 协商字段：`content_kinds` / `work_spec_schema_versions`。
+
+### 变更
+
+- 依赖升级：`wist-contracts 0.21`、`wist-api 0.21`、`wist-control 0.27`、
+  `wist-metrics 0.29`、`wist-validate 0.20`。
+- 采集面闭集新增 `InternalFlow`（D7），流单元能力支持 `collect_flows`（D3）。
+- 选源排除 / 预检 / 运行时原因码统一到 `collection_reason_kind` canonical 闭集（D10）。
+- `WorkProposal` 本期不接线（模型标 deprecated）；`docs/design/harvest-work-grant.md`
+  补充 D12 边界说明。
+
 ## [0.87.0-alpha] - 2026-12-19
 
 ### 新增

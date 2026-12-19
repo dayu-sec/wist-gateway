@@ -49,6 +49,8 @@ pub struct SubscriberConfig {
     /// 是否把状态机的采集意愿真的下成采集面工作（阶段 4）。
     /// 关掉时只记状态、不派活，回滚用。
     pub auto_collection: bool,
+    /// 服务类型 → 采集面投影（D4；来源知识库 `service-faces.toml`）。
+    pub service_faces: std::sync::Arc<crate::app::service_faces::ServiceFacesTable>,
 }
 
 /// 订阅端对外发布的快照（管理面读）。
@@ -397,7 +399,11 @@ impl DsnapSubscriber {
             // 采集面只在快照更新后规划（≈5 分钟一轮）：意愿只会在那一轮变；
             // 失败的命令下一轮自动重试，不会每 10 秒重试一次刷日志。
             if self.config.auto_collection {
-                outcome.commands = collection::plan(self.registry.records(), &self.applied);
+                outcome.commands = collection::plan(
+                    self.registry.records(),
+                    &self.applied,
+                    &self.config.service_faces,
+                );
             }
         }
 
@@ -728,6 +734,13 @@ mod tests {
             poll_interval: DEFAULT_POLL_INTERVAL,
             thresholds: Thresholds::default(),
             auto_collection: false,
+            service_faces: std::sync::Arc::new(
+                crate::app::service_faces::load_optional(&crate::test_support::knowledge_file(
+                    "service-faces.toml",
+                ))
+                .expect("load service faces")
+                .expect("service-faces.toml present"),
+            ),
         }
     }
 
@@ -918,10 +931,7 @@ mod tests {
         fs::write(&path, format!("{}\n", full_snapshot_line("agent-a", 1))).expect("write");
         let outcome = subscriber.poll_once().unwrap();
         assert_eq!(outcome.commands.len(), 1);
-        assert_eq!(
-            outcome.commands[0].family,
-            collection::FAMILY_DATABASE_METRICS
-        );
+        assert_eq!(outcome.commands[0].family, "DatabaseMetrics");
         assert_eq!(
             outcome.commands[0].action,
             collection::CollectionAction::Ensure

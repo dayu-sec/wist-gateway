@@ -58,8 +58,8 @@ use crate::api::rate_limit;
 use crate::app::content::{ContentSet, Expansion, Unit, platform_for_machine_class};
 use crate::app::log_source::{SourceContext, is_under_roots, resolve_dirs};
 use crate::infra::{
-    StoredAgentFactSummary, StoredAgentPathProbe, StoredLogSource, UnreadablePath,
-    VerifiedAgentIdentity,
+    StoredAgentFactSummary, StoredAgentPathProbe, StoredCustomLogSource, StoredLogSource,
+    UnreadablePath, VerifiedAgentIdentity,
 };
 
 /// 实测结果超过这个年龄就标 `stale`。
@@ -187,6 +187,11 @@ pub struct FamilyView {
     ///
     /// 这些值就是「能不能授、不能的话为什么」，与授权时的排除原因一一对应。
     pub state: String,
+    /// 与 `state` 同源的 canonical 原因码（D10，`collection_reason_kind` 闭集）：
+    /// `match_unsatisfied` | `fact_not_collected` | `unreadable` | `collect_not_ready` |
+    /// `agent_too_old` | `source_not_resolved`；`grantable` 时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
     /// 支撑该状态的一句话（`grantable` 且全部实例都定位到时为 `None`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -232,6 +237,12 @@ pub struct UnitView {
     /// 只回一句「找不到日志」会让人从第一个服务开始一个一个猜。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unresolved_sources: Vec<String>,
+    /// 单元来源（D8）：`curated` | `host_config`。
+    ///
+    /// 宿主配置单元（自定义采集目录）与策展单元在同一个面里合并出现，
+    /// 页面/排障需要能分清哪条是“知识库策展”、哪条是“这台机器单独配的”。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -286,9 +297,9 @@ pub async fn evaluate(state: &ApiState, agent_id: &str) -> Result<PreflightView,
         })?;
     // agentd 版本：知识库可以声明“本单元要求 ≥ X”。拿不到（还没报过）就当不满足 ——
     // 与授权那条路同源，否则会出现「预检说可以、授权却拒绝」。
-    let agent_version = match state.store.get_agent(agent_id).await {
-        Ok(Some(agent)) => Some(agent.version),
-        Ok(None) => None,
+    let (agent_version, capabilities) = match state.store.get_agent(agent_id).await {
+        Ok(Some(agent)) => (Some(agent.version), agent.logs_capabilities),
+        Ok(None) => (None, None),
         Err(err) => {
             return Err(ApiError::internal(
                 codes::PREFLIGHT_UNAVAILABLE,
@@ -356,6 +367,18 @@ pub async fn evaluate(state: &ApiState, agent_id: &str) -> Result<PreflightView,
         agent_version: agent_version.as_deref(),
         flow_interface: flow_interface.as_deref(),
     };
+    // D8：宿主配置来源（自定义采集目录）与策展单元同属一个面，预检必须看到同一份配置。
+    let custom_log_sources = state
+        .store
+        .list_agent_custom_log_sources(agent_id)
+        .await
+        .map_err(|err| {
+            ApiError::internal(
+                codes::PREFLIGHT_UNAVAILABLE,
+                "failed to load agent custom log sources",
+                err,
+            )
+        })?;
     Ok(build_view(
         agent_id,
         classification.map(|item| item.machine_class),
@@ -363,6 +386,8 @@ pub async fn evaluate(state: &ApiState, agent_id: &str) -> Result<PreflightView,
         probe,
         content,
         sources,
+        &custom_log_sources,
+        capabilities.as_ref(),
         pending,
         pending_since,
         now,
@@ -437,6 +462,8 @@ fn build_view(
     probe: Option<StoredAgentPathProbe>,
     content: Option<std::sync::Arc<ContentSet>>,
     sources: crate::app::log_source::SourceContext<'_>,
+    custom_log_sources: &[StoredCustomLogSource],
+    capabilities: Option<&wist_contracts::capability_report::LogsCapabilities>,
     pending: bool,
     pending_since: Option<String>,
     now: chrono::DateTime<chrono::Utc>,
@@ -555,8 +582,21 @@ fn build_view(
         }
     };
 
-    for family in &template.family_scope {
-        let selected_units: Vec<String> = expansion
+    // 模板的 `family_scope` 只含策展单元覆盖的面；宿主配置面（D8，如没有 curated 单元的
+    // `ApplicationLog`）由本机自定义采集目录声明。有配置时把它并进同一个视图，
+    // 否则会出现「授权能成、预检却看不到这个面」。
+    let mut family_ids: Vec<String> = template.family_scope.clone();
+    if !custom_log_sources.is_empty() {
+        for meta in content.families() {
+            if meta.supports_origin(wist_contracts::work::unit_origin::HOST_CONFIG)
+                && !family_ids.contains(&meta.id)
+            {
+                family_ids.push(meta.id.clone());
+            }
+        }
+    }
+    for family in &family_ids {
+        let mut selected_units: Vec<String> = expansion
             .works
             .iter()
             .find(|work| &work.family == family)
@@ -611,7 +651,33 @@ fn build_view(
                     .and_then(|excluded| excluded.condition.as_deref())
                     .and_then(|condition| condition.strip_prefix("agentd_min_version:"))
                     .map(str::to_string),
+                origin: Some(wist_contracts::work::unit_origin::CURATED.to_string()),
             });
+        }
+        // D8：宿主配置单元（每主机自定义采集目录）与 curated 合并展示；
+        // 能力不齐的来源标 `collect_not_ready`，与授权物化时的拒绝口径一致。
+        if family == wist_contracts::work::CUSTOM_LOG_FAMILY
+            && content
+                .family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
+        {
+            for source in custom_log_sources {
+                let unit_id = wist_contracts::work::custom_log_unit_id(&source.source_id);
+                let result = if source.dispatch_gaps(capabilities).is_empty() {
+                    selected_units.push(unit_id.clone());
+                    "selected"
+                } else {
+                    "collect_not_ready"
+                };
+                units.push(UnitView {
+                    unit_id,
+                    result: result.to_string(),
+                    match_expr: String::new(),
+                    min_agentd_version: None,
+                    paths: Vec::new(),
+                    unresolved_sources: Vec::new(),
+                    origin: Some(wist_contracts::work::unit_origin::HOST_CONFIG.to_string()),
+                });
+            }
         }
 
         let state = if !selected_units.is_empty() {
@@ -649,6 +715,7 @@ fn build_view(
         view.families.push(FamilyView {
             family: family.clone(),
             state: state.to_string(),
+            reason_code: family_reason_code(state).map(str::to_string),
             reason,
             selected_units,
             units,
@@ -693,6 +760,20 @@ fn build_view(
         view.summary.push_str("（已下发本机探测，约 3 秒后重试）");
     }
     view
+}
+
+/// 预检面状态 → canonical 原因码（D10：不另造同义词，与 `collection_reason_kind` 同源）。
+fn family_reason_code(state: &str) -> Option<&'static str> {
+    use wist_contracts::local_work::collection_reason_kind as kind;
+    Some(match state {
+        "absent" => kind::MATCH_UNSATISFIED,
+        "unprobed" => kind::FACT_NOT_COLLECTED,
+        "unreadable" => kind::UNREADABLE,
+        "not_ready" => kind::COLLECT_NOT_READY,
+        "agent_too_old" => kind::AGENT_TOO_OLD,
+        "source_unresolved" => kind::SOURCE_NOT_RESOLVED,
+        _ => return None,
+    })
 }
 
 /// 这个面辖区内的服务（`from_dir` 的 key）。
@@ -772,7 +853,20 @@ fn family_reason(
                 )
             })
         }),
-        "not_ready" => Some("知识库还没把该面的采集单元标成 active（策展未就绪）".to_string()),
+        "not_ready" => {
+            let only_host_config = !units.is_empty()
+                && units.iter().all(|unit| {
+                    unit.origin.as_deref() == Some(wist_contracts::work::unit_origin::HOST_CONFIG)
+                });
+            if only_host_config {
+                Some(
+                    "采集目录依赖的能力这台 agent 还没上报（升级 agentd，或去掉后缀/读法）"
+                        .to_string(),
+                )
+            } else {
+                Some("知识库还没把该面的采集单元标成 active（策展未就绪）".to_string())
+            }
+        }
         "agent_too_old" => {
             // 点名**要求的版本**与**当前版本**：处置就一个字“升级”，别让人去查路径。
             let required = units
@@ -1518,6 +1612,7 @@ mod tests {
             paths,
             unresolved_sources: Vec::new(),
             min_agentd_version: None,
+            origin: None,
         }
     }
 

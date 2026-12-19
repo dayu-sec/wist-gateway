@@ -18,21 +18,16 @@
 //! 所以「只在 docker 内网」的库 / 队列同样能采（判定见 [`probeable`]）。
 //!
 //!
-//! redis / mongodb / rabbitmq / nats / pulsar / clickhouse / oracle 等**暂时没有探针**，
-//! 保持 `granted + off`（设计稿 §7）；Web / 代理的日志面 `NetworkService` 目前还是
-//! `draft`，等它转 `active` 时在 [`family_for_service_type`] 里加一行即可。
+//! 映射来自知识库包 `service-faces.toml`（D4，源于 `wist-software-kb` profile）；
+//! 新的可用探针只需更新 profile 并同步投影，不再改网关代码。
 
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use wist_contracts::key_service::{KeyService, service_type};
+use wist_contracts::key_service::KeyService;
 
 use super::lifecycle::{CollectionIntent, InstanceRecord};
-
-/// 数据库指标面（PG / MySQL / Doris 共用；端点由 agentd 自探）。
-pub const FAMILY_DATABASE_METRICS: &str = "DatabaseMetrics";
-/// 消息队列指标面（当前只有 Kafka）。
-pub const FAMILY_MESSAGE_QUEUE_METRICS: &str = "MessageQueueMetrics";
+use crate::app::service_faces::ServiceFacesTable;
 
 /// agentd 能不能采到这个实例。
 ///
@@ -49,17 +44,6 @@ pub const FAMILY_MESSAGE_QUEUE_METRICS: &str = "MessageQueueMetrics";
 /// 这里就必须愿意开面（不一致时现场表现是「页面说能采，但采集面永远没开」）。
 pub fn probeable(service: &KeyService) -> bool {
     !service.endpoints.is_empty() || service.container_id.is_some()
-}
-
-/// 归一化服务类型 → 采集面。`None` = 目前没有可用采集器（授权可以给，但不开面）。
-pub fn family_for_service_type(service_type: &str) -> Option<&'static str> {
-    match service_type {
-        service_type::POSTGRES | service_type::MYSQL | service_type::DORIS => {
-            Some(FAMILY_DATABASE_METRICS)
-        }
-        service_type::KAFKA => Some(FAMILY_MESSAGE_QUEUE_METRICS),
-        _ => None,
-    }
 }
 
 /// 采集面动作。
@@ -104,7 +88,10 @@ pub type AppliedFamilies = BTreeMap<(String, String), CollectionAction>;
 ///
 /// 同一个面下多个实例的优先级：`Ensure` 高于 `Pause` —— 一台机上 PG 正常、MySQL
 /// 进入慢减时，`DatabaseMetrics` 不该被暂停（它还承载着 PG 的采集）。
-pub fn desired_families(records: &BTreeMap<String, InstanceRecord>) -> AppliedFamilies {
+pub fn desired_families(
+    records: &BTreeMap<String, InstanceRecord>,
+    faces: &ServiceFacesTable,
+) -> AppliedFamilies {
     let mut desired: AppliedFamilies = BTreeMap::new();
     for record in records.values() {
         // 采不到的实例（既没有宿主侧端点，也不是容器）：授权可以给，但不该驱动采集面。
@@ -112,19 +99,20 @@ pub fn desired_families(records: &BTreeMap<String, InstanceRecord>) -> AppliedFa
         if !probeable(&record.service) {
             continue;
         }
-        let Some(family) = family_for_service_type(&record.service.service_type) else {
-            continue;
-        };
         let action = match record.intent {
             CollectionIntent::On => CollectionAction::Ensure,
             CollectionIntent::Paused => CollectionAction::Pause,
             CollectionIntent::Off => continue,
         };
-        let key = (record.service.host_id.clone(), family.to_string());
-        match desired.get(&key) {
-            Some(CollectionAction::Ensure) => {}
-            _ => {
-                desired.insert(key, action);
+        // D4：服务类型→面读知识库投影（来源软件知识库 profile），不再手写映射。
+        // 自动开面消费 metric_faces（当前探针只覆盖指标面）。
+        for family in faces.metric_faces_for(&record.service.service_type) {
+            let key = (record.service.host_id.clone(), family);
+            match desired.get(&key) {
+                Some(CollectionAction::Ensure) => {}
+                _ => {
+                    desired.insert(key, action);
+                }
             }
         }
     }
@@ -139,8 +127,9 @@ pub fn desired_families(records: &BTreeMap<String, InstanceRecord>) -> AppliedFa
 pub fn plan(
     records: &BTreeMap<String, InstanceRecord>,
     applied: &AppliedFamilies,
+    faces: &ServiceFacesTable,
 ) -> Vec<CollectionCommand> {
-    let desired = desired_families(records);
+    let desired = desired_families(records, faces);
     let mut commands = Vec::new();
 
     for ((agent_id, family), action) in &desired {
@@ -223,31 +212,40 @@ mod tests {
             .collect()
     }
 
+    fn faces() -> ServiceFacesTable {
+        crate::app::service_faces::load_optional(&crate::test_support::knowledge_file(
+            "service-faces.toml",
+        ))
+        .expect("load service faces")
+        .expect("service-faces.toml present")
+    }
+
     #[test]
-    fn mapping_only_covers_faces_that_have_collectors_today() {
+    fn mapping_comes_from_the_knowledge_projection_not_a_hardcoded_match() {
+        let faces = faces();
         assert_eq!(
-            family_for_service_type("postgres"),
-            Some(FAMILY_DATABASE_METRICS)
+            faces.metric_faces_for("postgres"),
+            vec!["DatabaseMetrics".to_string()]
         );
         assert_eq!(
-            family_for_service_type("mysql"),
-            Some(FAMILY_DATABASE_METRICS)
+            faces.metric_faces_for("mysql"),
+            vec!["DatabaseMetrics".to_string()]
         );
         assert_eq!(
-            family_for_service_type("doris"),
-            Some(FAMILY_DATABASE_METRICS)
+            faces.metric_faces_for("doris"),
+            vec!["DatabaseMetrics".to_string()]
         );
         assert_eq!(
-            family_for_service_type("kafka"),
-            Some(FAMILY_MESSAGE_QUEUE_METRICS)
+            faces.metric_faces_for("kafka"),
+            vec!["MessageQueueMetrics".to_string()]
         );
-        // 暂无探针的类型：授权可以给，但不开面。
+        // 当前没有指标探针的类型：授权可以给，但自动开面不开。
         for service_type in ["redis", "mongodb", "rabbitmq", "nginx", "clickhouse"] {
-            assert_eq!(
-                family_for_service_type(service_type),
-                None,
+            assert!(
+                faces.metric_faces_for(service_type).is_empty(),
                 "{service_type}"
             );
+            assert!(!faces.has_collectable_face(service_type), "{service_type}");
         }
     }
 
@@ -257,10 +255,10 @@ mod tests {
             record("h1", "postgres", CollectionIntent::On, Grant::Granted),
             record("h1", "mysql", CollectionIntent::On, Grant::Granted),
         ]);
-        let desired = desired_families(&records);
+        let desired = desired_families(&records, &faces());
         assert_eq!(desired.len(), 1);
         assert_eq!(
-            desired[&("h1".to_string(), FAMILY_DATABASE_METRICS.to_string())],
+            desired[&("h1".to_string(), "DatabaseMetrics".to_string())],
             CollectionAction::Ensure
         );
     }
@@ -269,7 +267,7 @@ mod tests {
     fn internal_resource_does_not_drive_a_collection_family() {
         let mut internal = record("h1", "postgres", CollectionIntent::On, Grant::Granted);
         internal.service.endpoints.clear();
-        let desired = desired_families(&records(vec![internal]));
+        let desired = desired_families(&records(vec![internal]), &faces());
         assert!(
             desired.is_empty(),
             "既没宿主端口也不是容器，采不到，不该开采集面：{desired:?}"
@@ -284,9 +282,9 @@ mod tests {
         container.service.key = "h1::postgres::container-wist-pg".to_string();
         container.service.endpoints.clear();
         container.service.container_id = Some("3adbdb2a6413".to_string());
-        let desired = desired_families(&records(vec![container]));
+        let desired = desired_families(&records(vec![container]), &faces());
         assert_eq!(
-            desired[&("h1".to_string(), FAMILY_DATABASE_METRICS.to_string())],
+            desired[&("h1".to_string(), "DatabaseMetrics".to_string())],
             CollectionAction::Ensure
         );
     }
@@ -306,9 +304,9 @@ mod tests {
             record("h1", "postgres", CollectionIntent::On, Grant::Granted),
             record("h1", "mysql", CollectionIntent::Paused, Grant::Granted),
         ]);
-        let desired = desired_families(&records);
+        let desired = desired_families(&records, &faces());
         assert_eq!(
-            desired[&("h1".to_string(), FAMILY_DATABASE_METRICS.to_string())],
+            desired[&("h1".to_string(), "DatabaseMetrics".to_string())],
             CollectionAction::Ensure
         );
     }
@@ -321,9 +319,9 @@ mod tests {
             CollectionIntent::Paused,
             Grant::Granted,
         )]);
-        let desired = desired_families(&records);
+        let desired = desired_families(&records, &faces());
         assert_eq!(
-            desired[&("h1".to_string(), FAMILY_DATABASE_METRICS.to_string())],
+            desired[&("h1".to_string(), "DatabaseMetrics".to_string())],
             CollectionAction::Pause
         );
     }
@@ -336,8 +334,8 @@ mod tests {
             CollectionIntent::Off,
             Grant::None,
         )]);
-        assert!(desired_families(&records).is_empty());
-        assert!(plan(&records, &AppliedFamilies::new()).is_empty());
+        assert!(desired_families(&records, &faces()).is_empty());
+        assert!(plan(&records, &AppliedFamilies::new(), &faces()).is_empty());
     }
 
     #[test]
@@ -348,26 +346,26 @@ mod tests {
             CollectionIntent::On,
             Grant::Granted,
         )]);
-        let key = ("h1".to_string(), FAMILY_DATABASE_METRICS.to_string());
+        let key = ("h1".to_string(), "DatabaseMetrics".to_string());
 
         // 首次：下发 Ensure。
-        let commands = plan(&active, &AppliedFamilies::new());
+        let commands = plan(&active, &AppliedFamilies::new(), &faces());
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].action, CollectionAction::Ensure);
 
         // 已下发：不再重复。
         let applied = AppliedFamilies::from([(key.clone(), CollectionAction::Ensure)]);
-        assert!(plan(&active, &applied).is_empty());
+        assert!(plan(&active, &applied, &faces()).is_empty());
 
         // 服务撤销 → 只撤销本链路开过的面。
         let revoked = records(vec![]);
-        let commands = plan(&revoked, &applied);
+        let commands = plan(&revoked, &applied, &faces());
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].action, CollectionAction::Revoke);
-        assert_eq!(commands[0].family, FAMILY_DATABASE_METRICS);
+        assert_eq!(commands[0].family, "DatabaseMetrics");
 
         // 从未开过的面不产生撤销。
-        assert!(plan(&revoked, &AppliedFamilies::new()).is_empty());
+        assert!(plan(&revoked, &AppliedFamilies::new(), &faces()).is_empty());
     }
 
     #[test]
@@ -379,14 +377,14 @@ mod tests {
             Grant::Granted,
         )]);
         assert!(
-            plan(&paused, &AppliedFamilies::new()).is_empty(),
+            plan(&paused, &AppliedFamilies::new(), &faces()).is_empty(),
             "从没下发过的面不需要 Pause（执行器也无事可做）"
         );
     }
 
     #[test]
     fn pause_and_resume_are_planned_as_changes() {
-        let key = ("h1".to_string(), FAMILY_DATABASE_METRICS.to_string());
+        let key = ("h1".to_string(), "DatabaseMetrics".to_string());
         let paused = records(vec![record(
             "h1",
             "postgres",
@@ -401,12 +399,12 @@ mod tests {
         )]);
 
         let applied = AppliedFamilies::from([(key.clone(), CollectionAction::Ensure)]);
-        let commands = plan(&paused, &applied);
+        let commands = plan(&paused, &applied, &faces());
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].action, CollectionAction::Pause);
 
         let applied = AppliedFamilies::from([(key, CollectionAction::Pause)]);
-        let commands = plan(&active, &applied);
+        let commands = plan(&active, &applied, &faces());
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].action, CollectionAction::Ensure);
     }

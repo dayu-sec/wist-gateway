@@ -481,21 +481,44 @@ async fn upsert_custom_log_source(
         .filter(|existing| existing.source_id != source.source_id)
         .chain(std::iter::once(source.clone()))
         .collect();
-    let spec = match work_rules::materialize_custom_log_spec(&prospective, capabilities.as_ref()) {
-        Ok(Some(spec)) => spec,
-        Ok(None) => {
-            return ApiError::conflict(
-                codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
-                "no collectable custom log source after applying this change",
-            )
-            .into_response();
+    let granted = matches!(
+        custom_log_work(state, agent_id).await,
+        Ok(Some(ref work)) if work.status == "active"
+    );
+    // 已授权：按 D8 合并 curated + host_config（Windows curated 单元不能被配置刷新丢掉）。
+    // 未授权：只验证配置可物化（写入校验）。
+    let spec = if granted {
+        match derive_merged_application_log_spec(state, agent_id, &prospective).await {
+            Ok(Some(spec)) => spec,
+            Ok(None) => {
+                return ApiError::conflict(
+                    codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
+                    "no collectable custom log source after applying this change",
+                )
+                .into_response();
+            }
+            Err(message) => {
+                return ApiError::conflict(codes::CUSTOM_LOG_SOURCE_UNSUPPORTED, message)
+                    .into_response();
+            }
         }
-        Err(rejection) => {
-            return ApiError::conflict(
-                codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
-                rejection.message().to_string(),
-            )
-            .into_response();
+    } else {
+        match work_rules::materialize_custom_log_spec(&prospective, capabilities.as_ref()) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => {
+                return ApiError::conflict(
+                    codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
+                    "no collectable custom log source after applying this change",
+                )
+                .into_response();
+            }
+            Err(rejection) => {
+                return ApiError::conflict(
+                    codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
+                    rejection.message().to_string(),
+                )
+                .into_response();
+            }
         }
     };
 
@@ -510,10 +533,6 @@ async fn upsert_custom_log_source(
     // **配置 ≠ 授权**：只有这一面已经被授权（存在 active 常驻工作）时才刷新下发内容。
     // 未授权 / 已撤销时只落配置；授权由标准入口
     // （`POST /api/v1/admin/agents/{agent_id}/work`，`family = ApplicationLog`）按配置物化。
-    let granted = matches!(
-        custom_log_work(state, agent_id).await,
-        Ok(Some(ref work)) if work.status == "active"
-    );
     if granted {
         // 写工作失败 → 回滚这条配置，别让“保存成功”与“其实没下发”并存。
         if let Err(response) = save_custom_log_work(state, agent_id, Some(spec)).await {
@@ -578,7 +597,22 @@ pub async fn delete_custom_log_source(
         .filter(|existing| existing.source_id != source_id)
         .collect();
     // 同样先物化再删：剩余来源承接不了时返回 409，而不是删完才发现工作没法写。
-    let spec = if prospective.is_empty() {
+    // 已授权时按 D8 合并 curated + host_config：删掉最后一条自定义目录时，Windows 的
+    // curated 单元仍在，工作不该被撤销；合并后确实一个单元都没有才转 `revoked`。
+    // 未授权时只校验剩余配置仍可物化。
+    let granted = matches!(
+        custom_log_work(&state, &agent_id).await,
+        Ok(Some(ref work)) if work.status == "active"
+    );
+    let spec = if granted {
+        match derive_merged_application_log_spec(&state, &agent_id, &prospective).await {
+            Ok(spec) => spec,
+            Err(message) => {
+                return ApiError::conflict(codes::CUSTOM_LOG_SOURCE_UNSUPPORTED, message)
+                    .into_response();
+            }
+        }
+    } else if prospective.is_empty() {
         None
     } else {
         let capabilities = match load_capabilities(&state, &agent_id).await {
@@ -636,6 +670,106 @@ pub async fn delete_custom_log_source(
         "work_status": work_status,
     }))
     .into_response()
+}
+
+/// 已授权时按 D8 合并派生 `ApplicationLog` 的 spec（curated + host_config）。
+///
+/// 与 `agent_ops::derive_agent_family_specs` / `admin_ops::grant_standing_work_as`
+/// 同源取数；区别只在于自定义来源用**待落库的 `prospective` 集合**，让写库前就能验证
+/// 「改完还能不能物化」，失败时状态尚未变更。
+///
+/// `Ok(None)` 表示合并后一个单元也裁不出来（没有 curated 单元且自定义来源已清空），
+/// 调用方据此撤销常驻工作。
+async fn derive_merged_application_log_spec(
+    state: &ApiState,
+    agent_id: &str,
+    prospective: &[StoredCustomLogSource],
+) -> Result<Option<String>, String> {
+    let knowledge = state.knowledge();
+    let Some(content) = knowledge.content.as_deref() else {
+        return Err(
+            "collection content is not loaded: 配置 [content] 三件套后重启网关".to_string(),
+        );
+    };
+    let (capabilities, agent_version) = match state
+        .store
+        .get_agent(agent_id)
+        .await
+        .map_err(|err| format!("读取 Agent 登记失败：{err}"))?
+    {
+        Some(agent) => (agent.logs_capabilities, agent.version),
+        None => (None, String::new()),
+    };
+    let classification = state
+        .store
+        .get_agent_classification(agent_id)
+        .await
+        .ok()
+        .flatten();
+    let facts = match crate::api::preflight::evaluation_facts(state, agent_id).await {
+        Ok(Some(facts)) => facts,
+        Ok(None) => {
+            // 没有事实摘要时只能按 host_config 物化（取不到 curated 单元），
+            // 与配置页既有行为保持一致。
+            return match work_rules::materialize_custom_log_spec(prospective, capabilities.as_ref())
+            {
+                Ok(spec) => Ok(spec),
+                Err(rejection) => Err(rejection.message().to_string()),
+            };
+        }
+        Err(err) => return Err(format!("读取事实摘要失败：{err}")),
+    };
+    let platform = match facts.os.trim() {
+        "" => classification.as_ref().and_then(|item| {
+            crate::app::content::platform_for_machine_class(&item.machine_class).map(str::to_string)
+        }),
+        os => Some(os.to_string()),
+    }
+    .ok_or_else(|| "平台未知：事实摘要里没有操作系统，也没有可用的机器判定".to_string())?;
+    let machine_class = content
+        .effective_machine_class(
+            &platform,
+            classification
+                .as_ref()
+                .map(|item| item.machine_class.as_str()),
+        )
+        .ok_or_else(|| format!("平台 {platform} 没有基线模板（内容缺配）"))?;
+    let log_sources = state
+        .store
+        .list_agent_log_sources(agent_id)
+        .await
+        .map_err(|err| format!("读取 Agent 日志源失败：{err}"))?;
+    let flow_interface =
+        crate::app::flow_interface::effective_ifname(state.store.as_ref(), agent_id)
+            .await
+            .map_err(|err| format!("读取平台网卡配置失败：{err}"))?;
+    let source_context = crate::app::log_source::SourceContext {
+        log_sources: &log_sources,
+        roots: &state.config.allowed_source_roots,
+        agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
+        flow_interface: flow_interface.as_deref(),
+    };
+    // 与授权入口**同一份**派生逻辑（curated + host_config 合并）：没有模板/没有 curated 面时，
+    // 只要 host_config 有来源就退化为自定义目录派生；两类都没有时才是「没有可采集来源」。
+    match work_rules::derive_spec_with_origins(
+        content,
+        &machine_class,
+        &platform,
+        CUSTOM_LOG_FAMILY,
+        &facts,
+        capabilities.as_ref(),
+        source_context,
+        prospective,
+    ) {
+        Ok((spec, _)) => Ok(Some(spec)),
+        Err(rejection) => {
+            if prospective.is_empty() {
+                Ok(None)
+            } else {
+                Err(rejection.message().to_string())
+            }
+        }
+    }
 }
 
 // 返回 `Response` 的 Err 是为了让调用点直接 `return response`（与既有 handler 同形状）：
@@ -758,6 +892,17 @@ async fn save_custom_log_work(
                 .into_response()
             })?;
     let now = chrono::Utc::now().to_rfc3339();
+    // D8：配置刷新只记 `spec_origin = host_config`，不改 `grant_origin`。
+    let grant_origin = existing
+        .as_ref()
+        .map(|work| {
+            if work.grant_origin.trim().is_empty() {
+                wist_contracts::work::grant_origin::from_actor(&work.updated_by).to_string()
+            } else {
+                work.grant_origin.clone()
+            }
+        })
+        .unwrap_or_else(|| wist_contracts::work::grant_origin::ADMIN.to_string());
     let work = StandingWork {
         work_id: existing
             .as_ref()
@@ -776,6 +921,8 @@ async fn save_custom_log_work(
         plan_version,
         effective_from: now.clone(),
         status: "active".to_string(),
+        grant_origin,
+        spec_origin: wist_contracts::work::spec_origin::HOST_CONFIG.to_string(),
         updated_by: "admin".to_string(),
         updated_at: now,
     };
