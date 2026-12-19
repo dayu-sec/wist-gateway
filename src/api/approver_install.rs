@@ -249,4 +249,36 @@ mod tests {
             "要告诉用户 token 放哪里（凭据不随包）"
         );
     }
+
+    /// 两件都是**必选件**：缺任何一个都要在落盘前中止，不留半截安装。
+    #[test]
+    fn install_script_requires_both_binaries() {
+        let script = INSTALL_SCRIPT_TEMPLATE;
+        for name in ["wist-approve", "wist-approve-svc"] {
+            assert!(
+                script.contains(&format!("-name {name}")),
+                "必须从包里取 {name}"
+            );
+            assert!(
+                script.contains(&format!("安装包里没有 {name}")),
+                "缺 {name} 时必须明确中止"
+            );
+        }
+        assert!(
+            !script.contains("HAVE_SVC"),
+            "svc 是必选件，不该再有「可选」分支"
+        );
+        // 先校验两件再落盘：任意一个 cp 都必须排在两个「安装包里没有 …」检查之后。
+        let cli_check = script.find("安装包里没有 wist-approve").expect("cli check");
+        let svc_check = script
+            .find("安装包里没有 wist-approve-svc")
+            .expect("svc check");
+        for copy in ["cp \"$CLI_BIN\"", "cp \"$SVC_BIN\""] {
+            let at = script.find(copy).expect("copy command");
+            assert!(
+                at > cli_check && at > svc_check,
+                "{copy} 不能出现在两件都校验通过之前"
+            );
+        }
+    }
 }

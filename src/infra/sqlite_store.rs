@@ -4322,8 +4322,8 @@ impl Store for SqliteStore {
         status: &str,
     ) -> StoreResult<bool> {
         let result = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE one_shot_work SET status = ?2 WHERE work_id = ?1 \
-             AND status NOT IN ({})",
+            "UPDATE one_shot_work SET status = ?2, paused_at = NULL, pre_pause_status = NULL \
+             WHERE work_id = ?1 AND status NOT IN ({})",
             one_shot_terminal_status_sql()
         )))
         .bind(work_id)

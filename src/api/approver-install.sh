@@ -70,19 +70,28 @@ if [ "$ACTUAL" != "$PACKAGE_SHA256" ]; then
   exit 1
 fi
 
-# 网关分发的是**原包**（tar.gz，与 agent 安装包同一形态）：解包后取顶层里的 wist-approve。
+# 网关分发的是**原包**（tar.gz，与 agent 安装包同一形态）：解包后取顶层里的二进制。
+# 注意 `find -name` 是**精确文件名**：`wist-approve` 不会误选 `wist-approve-svc`，反之亦然。
 mkdir -p "$TMP_DIR/x" "$BIN_DIR"
 if ! tar -xzf "$TMP_DIR/package.tar.gz" -C "$TMP_DIR/x"; then
   echo "解包失败：安装包不是合法的 tar.gz" >&2
   exit 1
 fi
-BIN="$(find "$TMP_DIR/x" -name wist-approve -type f -print -quit)"
-if [ -z "$BIN" ] || [ ! -s "$BIN" ]; then
+# 两件都是**必选件**：先全部校验，再统一落盘 —— 缺一个就中止，不留半截安装。
+CLI_BIN="$(find "$TMP_DIR/x" -name wist-approve -type f -print -quit)"
+if [ -z "$CLI_BIN" ] || [ ! -s "$CLI_BIN" ]; then
   echo "安装包里没有 wist-approve —— 已中止，未安装" >&2
   exit 1
 fi
-cp "$BIN" "$BIN_DIR/wist-approve"
+SVC_BIN="$(find "$TMP_DIR/x" -name wist-approve-svc -type f -print -quit)"
+if [ -z "$SVC_BIN" ] || [ ! -s "$SVC_BIN" ]; then
+  echo "安装包里没有 wist-approve-svc —— 已中止，未安装（旧包请重新录入或重新投放）" >&2
+  exit 1
+fi
+cp "$CLI_BIN" "$BIN_DIR/wist-approve"
+cp "$SVC_BIN" "$BIN_DIR/wist-approve-svc"
 chmod 0755 "$BIN_DIR/wist-approve"
+chmod 0755 "$BIN_DIR/wist-approve-svc"
 
 mkdir -p "$CONF_DIR"
 
@@ -108,13 +117,16 @@ if [ "$CONF_DIR" != "$HOME/.wist" ]; then
 fi
 
 # 旧版装到 `$HOME/.wist/bin`；留着这份陈旧副本只会让 `which` 指到旧二进制。
-STALE="$HOME/.wist/bin/wist-approve"
-if [ "$STALE" != "$BIN_DIR/wist-approve" ] && [ -f "$STALE" ]; then
-  note "注意：$STALE 是旧版装的位置，可以删掉（现在用 $BIN_DIR/wist-approve）"
-fi
+for name in wist-approve wist-approve-svc; do
+  STALE="$HOME/.wist/bin/$name"
+  if [ "$STALE" != "$BIN_DIR/$name" ] && [ -f "$STALE" ]; then
+    note "注意：$STALE 是旧版装的位置，可以删掉（现在用 $BIN_DIR/$name）"
+  fi
+done
 
 echo
 echo "已安装：$BIN_DIR/wist-approve"
+echo "        $BIN_DIR/wist-approve-svc（常驻审批服务）"
 echo "网关 CA：$CONF_DIR/gateway-ca.crt.pem"
 echo "连接配置：$CONF_DIR/config.toml（gateway = {{BASE_URL}}）"
 echo
@@ -131,5 +143,10 @@ echo "之后直接跑（不带参数就进入字符界面，方向键 + 回车�
 note "wist-approve"
 echo "脚本 / 无终端场景用子命令："
 note "wist-approve list  |  show <id>  |  approve <id>  |  sign <id>"
+echo
+echo "常驻审批服务（无人值守；默认只登记、等人用 CLI 批）："
+note "配置：$CONF_DIR/approve-svc.toml（见 wist-approve README 的示例）"
+note "wist-approve-svc --once   # 先跑一轮验证"
+note "wist-approve-svc          # 常驻"
 echo
 echo "注意：这份安装包是公开的，**不含任何凭据**。审批用的 token 必须由管理员单独签发。"

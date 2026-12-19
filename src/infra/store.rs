@@ -1221,7 +1221,7 @@ pub struct StoredOneShotWork {
 
 /// 灰度发布计划的一个阶段（对应模型 `RolloutPhase`）。
 ///
-/// 目标范围与推进闸门创建后不变，只有 `status` 在走（`pending` → `rolling` → `completed`）。
+/// 目标范围与推进闸门创建后不变，只有 `status` 在走（`pending` → `rolling` → `completed` / `canceled`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredRolloutPhase {
     pub phase_index: i64,
@@ -1259,7 +1259,7 @@ pub struct StoredRolloutPlanEntry {
     pub target_id: String,
     /// 物化出的那件一次性工作的 `work_id`；尚未派发时为 `None`。
     pub work_id: Option<String>,
-    /// `pending` | `dispatched` | `succeeded` | `failed`。
+    /// `pending` | `dispatched` | `succeeded` | `failed` | `canceled`。
     pub status: String,
     pub detail: String,
     pub updated_at: String,

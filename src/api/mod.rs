@@ -30,6 +30,7 @@ mod ingest;
 // 不在 jumo 静态模型 binding.mju 的声明里，重新生成控制面代码时需回补本模块与下方路由。
 mod action_approvals;
 mod action_plans;
+mod atlas_snapshots;
 // NOTE(hand-added): 审批公钥登记（**外部签发**模式：私钥在审批人手上，网关只收签名）。
 // 只有「挡垃圾 + 展示指纹」两个作用；真正的授权在执行侧 agentd 的锚。
 mod approver_keys;
@@ -227,8 +228,8 @@ use preflight::{run_agent_preflight, view_agent_preflight};
 use queue::{admin_agent_command_queue, admin_command_queue};
 use refresh::dispatch_agent_refresh;
 use rollout_ops::{
-    advance_rollout_plan, approve_rollout_plan, create_rollout_plan, list_rollout_plans,
-    retry_rollout_plan, view_rollout_plan,
+    advance_rollout_plan, approve_rollout_plan, cancel_rollout_plan, create_rollout_plan,
+    list_rollout_plans, retry_rollout_plan, view_rollout_plan,
 };
 use self_check::{gateway_launch_agent_self_check, get_agent_self_check, launch_agent_self_check};
 use version::gateway_version;
@@ -518,6 +519,17 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/gateway/approver-package",
             post(approver_package::receive_approver_package),
+        )
+        // NOTE(hand-added): Atlas 快照环回接收（gwlinkd 投递；raw bytes）。见 api/atlas_snapshots.rs。
+        .route(
+            "/api/v1/gateway/atlas-snapshot",
+            post(atlas_snapshots::receive_atlas_snapshot)
+                .layer(atlas_snapshots::snapshot_body_limit()),
+        )
+        // 第三方只读开放面：获取 Atlas 快照（Bearer `[open_data].api_token`）。
+        .route(
+            "/api/v1/open/atlas/snapshots/{kind}",
+            get(atlas_snapshots::get_open_atlas_snapshot),
         )
         .route(
             "/api/v1/agent/install/{platform}/install.sh",
@@ -1025,6 +1037,10 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/rollout-plans/retry",
             post(retry_rollout_plan),
+        )
+        .route(
+            "/api/v1/admin/rollout-plans/cancel",
+            post(cancel_rollout_plan),
         )
         .route(
             "/api/v1/admin/rollout-plans/{plan_id}",

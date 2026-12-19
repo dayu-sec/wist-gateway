@@ -28,6 +28,10 @@ collects status and host metrics, issues control commands, and aggregates execut
   (`AgentStatusAck.commands`); results come back as `command_acks`. First command:
   `POST /api/v1/admin/agents/{agent_id}/fact-refresh` (re-scan + re-report facts now).
 - **Admin API** — fleet overview, per-agent runtime status, pipeline topology.
+- **Atlas snapshots** — gwlinkd pushes snapshots received from Center through the loopback-only
+  `POST /api/v1/gateway/atlas-snapshot?kind=<kind>`; third-party services read them via
+  `GET /api/v1/open/atlas/snapshots/<kind>` with `Authorization: Bearer <open_data.api_token>`
+  (ETag / `If-None-Match` supported). Not configured → `503 open_data_api_disabled`.
 - **TLS-first** — serves HTTPS with rustls and injects the real peer address for rate limiting.
 
 ## Building

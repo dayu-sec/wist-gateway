@@ -1079,6 +1079,14 @@ pub async fn retry_rollout_plan(
         )
         .into_response();
     }
+    // 已放弃的计划不可恢复：要再升级请新建计划（不把 canceled 重开成 rolling）。
+    if plan.status == "canceled" {
+        return ApiError::conflict(
+            codes::ROLLOUT_PLAN_CONFLICT,
+            format!("rollout plan {plan_id} is canceled; create a new plan instead"),
+        )
+        .into_response();
+    }
     let entries = match state.store.list_rollout_plan_entries(&plan_id).await {
         Ok(entries) => entries,
         Err(err) => {
@@ -1181,6 +1189,144 @@ pub async fn retry_rollout_plan(
     apply_drafts(&mut plan.phases, drafts);
     plan.current_phase = current_phase;
     plan.status = status;
+    if let Err(err) = state.store.save_rollout_plan(&plan).await {
+        return ApiError::internal(
+            codes::ROLLOUT_PLAN_STORE_FAILED,
+            "failed to store rollout plan",
+            err,
+        )
+        .into_response();
+    }
+    Json(plan_view(&plan)).into_response()
+}
+
+/// 放弃（取消）一份计划：`POST /api/v1/admin/rollout-plans/cancel`。
+///
+/// 只允许 `draft` / `rolling` 的计划。放弃后：
+/// - 计划与未完成的阶段标记 `canceled`（已完成的阶段保留 `completed`）；
+/// - 尚未了结的条目（`pending` / `dispatched`）标记 `canceled`，在飞的一次性升级工作推入
+///   `canceled` 终态（agent 下一轮快照里不再看到它们）；
+/// - 已成功 / 已失败的条目原样保留（历史事实不改）。
+///
+/// 不可恢复：计划不在 `rolling` 后推进/重试都被拒，要继续升级请新建一份计划。
+#[allow(clippy::result_large_err)]
+pub async fn cancel_rollout_plan(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Json(input): Json<PlanRefRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let plan_id = input.plan_id.trim().to_string();
+    let Some(mut plan) = (match state.store.get_rollout_plan(&plan_id).await {
+        Ok(value) => value,
+        Err(err) => {
+            return ApiError::internal(
+                codes::ROLLOUT_PLAN_LOAD_FAILED,
+                "failed to load rollout plan",
+                err,
+            )
+            .into_response();
+        }
+    }) else {
+        return ApiError::not_found(
+            codes::ROLLOUT_PLAN_NOT_FOUND,
+            format!("unknown rollout plan {plan_id}"),
+        )
+        .into_response();
+    };
+    if !matches!(plan.status.as_str(), "draft" | "rolling") {
+        return ApiError::conflict(
+            codes::ROLLOUT_PLAN_CONFLICT,
+            format!(
+                "rollout plan {plan_id} is {}, only draft or rolling can be canceled",
+                plan.status
+            ),
+        )
+        .into_response();
+    }
+    let entries = match state.store.list_rollout_plan_entries(&plan_id).await {
+        Ok(entries) => entries,
+        Err(err) => {
+            return ApiError::internal(
+                codes::ROLLOUT_ENTRY_LIST_FAILED,
+                "failed to list rollout plan entries",
+                err,
+            )
+            .into_response();
+        }
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut affected_targets: Vec<String> = Vec::new();
+    for mut entry in entries {
+        if !matches!(entry.status.as_str(), "pending" | "dispatched") {
+            continue;
+        }
+        // 在飞的一次性工作推入 canceled 终态。条件更新幂等：agent 刚好报了终态时不会覆盖它。
+        // 返回 false 说明工作在我们读条目快照之后已经进入终态 —— 此时不能把条目盲改成
+        // canceled，要按工作的真实终态回填，避免「工作已 succeeded/failed、条目却 canceled」。
+        let mut entry_status = "canceled".to_string();
+        if let Some(work_id) = entry.work_id.as_deref() {
+            match state
+                .store
+                .terminate_outstanding_one_shot_work(work_id, "canceled")
+                .await
+            {
+                Ok(true) => {
+                    affected_targets.push(entry.target_id.clone());
+                }
+                Ok(false) => {
+                    if let Ok(Some(stored)) = state.store.get_one_shot_work(work_id).await {
+                        let mapped = rules::entry_status_for(&stored.work.status);
+                        if mapped != "dispatched" {
+                            entry_status = mapped.to_string();
+                        }
+                    }
+                }
+                Err(err) => {
+                    return ApiError::internal(
+                        codes::ROLLOUT_WORK_CANCEL_FAILED,
+                        "failed to cancel rollout one-shot work",
+                        err,
+                    )
+                    .into_response();
+                }
+            }
+        }
+        entry.status = entry_status;
+        entry.updated_at = now.clone();
+        if let Err(err) = state.store.upsert_rollout_plan_entry(&entry).await {
+            return ApiError::internal(
+                codes::ROLLOUT_PLAN_ENTRY_STORE_FAILED,
+                "failed to store rollout plan entry",
+                err,
+            )
+            .into_response();
+        }
+    }
+    // 撤回在飞工作也要 bump 受影响 Agent 的授权序号：否则 agent 认为快照没变，
+    // 已取消的工作可能留在本机视图里（与 revoke_work / retry 同一口径）。
+    affected_targets.sort();
+    affected_targets.dedup();
+    for target in &affected_targets {
+        if let Err(err) = state.store.next_work_sequence(target, &now).await {
+            return ApiError::internal(
+                codes::ROLLOUT_WORK_SEQUENCE_FAILED,
+                "failed to bump work sequence",
+                err,
+            )
+            .into_response();
+        }
+    }
+    for phase in &mut plan.phases {
+        if phase.status != "completed" {
+            phase.status = "canceled".to_string();
+        }
+    }
+    plan.status = "canceled".to_string();
     if let Err(err) = state.store.save_rollout_plan(&plan).await {
         return ApiError::internal(
             codes::ROLLOUT_PLAN_STORE_FAILED,

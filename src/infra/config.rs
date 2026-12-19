@@ -257,6 +257,8 @@ pub struct AdminConfig {
     pub plan_approval_ttl_seconds: i64,
     /// 已加载的签发器。`None` = 没配私钥 —— 端点必须回 503，**不**做“跳过签名”的降级。
     pub plan_signer: Option<std::sync::Arc<crate::infra::PlanSigner>>,
+    /// `[open_data].api_token` 的 sha256（None = 第三方只读数据接口关闭）。
+    pub open_data_api_token_hash: Option<String>,
 }
 
 pub use wist_error::ConfigError;
@@ -348,6 +350,20 @@ struct RawAdminConfig {
     /// `[plan_signing]` 段：执行计划的**审批与签发**（私钥、key_id、有效期）。
     #[serde(default)]
     plan_signing: RawPlanSigningConfig,
+    /// `[open_data]` 段：开放给第三方服务的只读数据接口（目前是 Atlas 快照）。
+    #[serde(default)]
+    open_data: RawOpenDataConfig,
+}
+
+/// `[open_data]`：第三方只读数据面（Atlas 快照）。
+///
+/// 缺省不配 `api_token` = 开放数据接口关闭（503），不会默认裸奔。
+#[derive(Debug, Default, Deserialize)]
+struct RawOpenDataConfig {
+    /// 第三方调 `GET /api/v1/open/atlas/snapshots/{kind}` 用的 Bearer token。
+    /// 推荐写 `${SEC_OPEN_DATA_TOKEN}`；未配置则开放接口拒绝服务。
+    #[serde(default)]
+    api_token: Option<String>,
 }
 
 /// `[plan_signing]` 段：执行计划的审批与签发。
@@ -808,6 +824,16 @@ impl AdminConfig {
             .plan_signing
             .ttl_seconds
             .unwrap_or(crate::infra::DEFAULT_ATTESTATION_TTL_SECONDS);
+        let open_data_api_token = normalize_optional(
+            raw.open_data
+                .api_token
+                .as_deref()
+                .map(|value| expand(&env, value))
+                .transpose()?,
+        );
+        if let Some(token) = open_data_api_token.as_deref() {
+            require_min_secret_length("open_data.api_token", token, 16)?;
+        }
         let plan_approval_ttl_seconds = raw.plan_signing.approval_ttl_seconds.unwrap_or(86_400);
         // 私钥格式错就地拒绝启动：它是信任链的起点，含糊地接受比验不了更糟。
         let plan_signer = match plan_signing_key_file.as_deref() {
@@ -1046,6 +1072,7 @@ impl AdminConfig {
             plan_signing_ttl_seconds,
             plan_approval_ttl_seconds,
             plan_signer,
+            open_data_api_token_hash: open_data_api_token.as_deref().map(sha256_hex),
         })
     }
 
@@ -1332,6 +1359,13 @@ impl AdminConfig {
     /// 某一个知识库内容包的目录。
     pub fn knowledge_package_dir(&self, package_id: &str) -> PathBuf {
         self.knowledge_dir().join(package_id)
+    }
+
+    /// Atlas 快照的本地落盘目录（`<state>/atlas-snapshots/`），与知识库同一约定：
+    /// 放在 SQLite 库同目录（`state/`）下，随 `state/` 一起备份。
+    pub fn atlas_snapshot_dir(&self) -> PathBuf {
+        let state_dir = self.sqlite_path.parent().unwrap_or(Path::new("."));
+        state_dir.join("atlas-snapshots")
     }
 
     /// 采集日志（数据面转发的 `LOGRAW:` 记录）的本地落盘文件。
@@ -1857,6 +1891,7 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
         plan_signing_ttl_seconds: crate::infra::DEFAULT_ATTESTATION_TTL_SECONDS,
         plan_approval_ttl_seconds: 86_400,
         plan_signer: None,
+        open_data_api_token_hash: None,
     }
 }
 

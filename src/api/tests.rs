@@ -12779,6 +12779,7 @@ impl TestEnv {
             plan_signing_ttl_seconds: crate::infra::DEFAULT_ATTESTATION_TTL_SECONDS,
             plan_approval_ttl_seconds: 86_400,
             plan_signer: None,
+            open_data_api_token_hash: None,
         };
         // A temp-file DB (not `:memory:`) because the router may use several
         // pooled connections; `SqliteStore` is `Clone` and shares the same pool.
@@ -15985,6 +15986,128 @@ async fn a_settled_last_phase_is_reconciled_when_the_plan_is_read() {
         detail["plan"]["phases"][0]["status"], "completed",
         "{detail}"
     );
+}
+
+async fn cancel_plan_request(env: &TestEnv, plan_id: &str) -> Response {
+    post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/rollout-plans/cancel",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "plan_id": plan_id }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn canceling_a_draft_plan_marks_phases_and_entries_canceled() {
+    let env = TestEnv::new().await;
+    enroll_fleet(&env).await;
+    let plan = create_rollout_plan(&env, &["agent-node-a", "agent-node-b"], 2).await;
+    let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
+
+    let response = cancel_plan_request(&env, &plan_id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let canceled: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(canceled["status"], "canceled", "{canceled}");
+    for phase in canceled["phases"].as_array().expect("phases") {
+        assert_eq!(phase["status"], "canceled", "{canceled}");
+    }
+
+    let detail = view_plan(&env, &plan_id).await;
+    assert_eq!(detail["plan"]["status"], "canceled", "{detail}");
+    assert!(
+        detail["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .all(|entry| entry["status"] == "canceled"),
+        "{detail}"
+    );
+
+    // 已取消的计划不能再批准、也不能再取消（状态冲突）。
+    let approve = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/rollout-plans/approve",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "plan_id": plan_id }),
+    )
+    .await;
+    assert_eq!(approve.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        cancel_plan_request(&env, &plan_id).await.status(),
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn canceling_a_rolling_plan_cancels_in_flight_work_and_blocks_retry() {
+    let env = TestEnv::new().await;
+    let credential = a_classified_macos_agent(&env).await;
+    let plan = create_rollout_plan(&env, &["agent-node-a"], 1).await;
+    let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
+    approve_plan(&env, &plan_id).await;
+    let work_id = crate::app::rollout::rollout_work_id(&plan_id, "agent-node-a");
+
+    let canceled: serde_json::Value =
+        decode_json_response(cancel_plan_request(&env, &plan_id).await).await;
+    assert_eq!(canceled["status"], "canceled", "{canceled}");
+    assert_eq!(canceled["phases"][0]["status"], "canceled", "{canceled}");
+
+    // 在飞的一次性工作被推入 canceled 终态，下一轮快照不再下发。
+    let work = env
+        .store_handle
+        .get_one_shot_work(&work_id)
+        .await
+        .expect("load work")
+        .expect("work exists");
+    assert_eq!(work.work.status, "canceled");
+    let grant: serde_json::Value =
+        decode_json_response(poll_work(&env, Some(&credential)).await).await;
+    assert!(
+        grant["one_shot"].as_array().expect("one_shot").is_empty(),
+        "{grant}"
+    );
+
+    let detail = view_plan(&env, &plan_id).await;
+    assert_eq!(detail["entries"][0]["status"], "canceled", "{detail}");
+
+    // 已放弃的计划不能推进，也不能重试（不可恢复）。
+    let advance = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/rollout-plans/advance",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "plan_id": plan_id }),
+    )
+    .await;
+    assert_eq!(advance.status(), StatusCode::CONFLICT);
+    let retry = retry_plan(&env, serde_json::json!({ "plan_id": plan_id })).await;
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn canceling_a_completed_plan_is_rejected() {
+    let env = TestEnv::new().await;
+    let credential = a_classified_macos_agent(&env).await;
+    let plan = create_rollout_plan(&env, &["agent-node-a"], 1).await;
+    let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
+    approve_plan(&env, &plan_id).await;
+    let work_id = crate::app::rollout::rollout_work_id(&plan_id, "agent-node-a");
+    submit_work_result(&env, Some(&credential), &work_id, "succeeded", "").await;
+    let detail = view_plan(&env, &plan_id).await;
+    assert_eq!(detail["plan"]["status"], "completed", "{detail}");
+
+    let response = cancel_plan_request(&env, &plan_id).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn canceling_an_unknown_plan_returns_not_found() {
+    let env = TestEnv::new().await;
+    let response = cancel_plan_request(&env, "plan-does-not-exist").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 fn entry_work_id(detail: &serde_json::Value, target: &str) -> String {
@@ -27576,4 +27699,160 @@ fn empty_flow_delivery_is_not_rendered() {
         !with_traffic.is_empty(),
         "有采集量就必须渲染（哪怕此刻队列是空的）"
     );
+}
+
+// ── Atlas 快照：gwlinkd 环回投递 + 第三方只读开放接口 ─────────────────────
+
+async fn post_atlas_snapshot_loopback(
+    env: &TestEnv,
+    peer: Option<std::net::SocketAddr>,
+    kind: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> Response {
+    use axum::extract::connect_info::MockConnectInfo;
+
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/gateway/atlas-snapshot?kind={kind}"))
+        .header("content-type", "application/json");
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder.body(Body::from(body.to_vec())).expect("request");
+    if let Some(addr) = peer {
+        request.extensions_mut().insert(MockConnectInfo(addr));
+    }
+    router(env.config.clone(), Arc::clone(&env.store_handle))
+        .oneshot(request)
+        .await
+        .expect("route response")
+}
+
+async fn open_atlas_get(
+    env: &TestEnv,
+    bearer: Option<&str>,
+    kind: &str,
+    if_none_match: Option<&str>,
+) -> Response {
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(format!("/api/v1/open/atlas/snapshots/{kind}"));
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(value) = if_none_match {
+        builder = builder.header("if-none-match", value);
+    }
+    router(env.config.clone(), Arc::clone(&env.store_handle))
+        .oneshot(builder.body(Body::empty()).expect("request"))
+        .await
+        .expect("route response")
+}
+
+#[tokio::test]
+async fn atlas_snapshot_loopback_push_and_open_read_round_trip() {
+    use std::net::SocketAddr;
+
+    let mut env = TestEnv::new_without_package().await;
+    let payload = br#"{"status":"ok","data":{"units":[{"id":"u1","addrs":["10.0.0.1"]}]}}"#;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 40_000)));
+
+    // 非环回拒绝（写给同机 gwlinkd 的通道）。
+    let remote = post_atlas_snapshot_loopback(
+        &env,
+        Some(SocketAddr::from(([192, 0, 2, 1], 40_001))),
+        "secure-access-units",
+        payload,
+        &[],
+    )
+    .await;
+    assert_eq!(remote.status(), StatusCode::FORBIDDEN);
+
+    // 环回写成功，原样落盘。
+    let stored =
+        post_atlas_snapshot_loopback(&env, loopback, "secure-access-units", payload, &[]).await;
+    assert_eq!(stored.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(stored).await;
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["sha256"], bytes_sha256_hex(payload));
+    assert_eq!(
+        std::fs::read(
+            env.config
+                .atlas_snapshot_dir()
+                .join("secure-access-units.snapshot")
+        )
+        .expect("snapshot file"),
+        payload
+    );
+
+    // 同内容再推一次：幂等。
+    let again =
+        post_atlas_snapshot_loopback(&env, loopback, "secure-access-units", payload, &[]).await;
+    assert_eq!(again.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(again).await;
+    assert_eq!(body["changed"], false);
+
+    // 摘要不符 / 非法 kind 拒绝。
+    let mismatch = post_atlas_snapshot_loopback(
+        &env,
+        loopback,
+        "secure-access-units",
+        payload,
+        &[("x-snapshot-sha256", "deadbeef")],
+    )
+    .await;
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    let bad_kind = post_atlas_snapshot_loopback(&env, loopback, "..", payload, &[]).await;
+    assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
+
+    // 未配置 `[open_data].api_token` → 开放接口明确 503（不裸奔）。
+    let disabled = open_atlas_get(&env, Some("whatever"), "secure-access-units", None).await;
+    assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = decode_json_response(disabled).await;
+    assert_eq!(body["error"]["code"], "open_data_api_disabled");
+
+    env.config.open_data_api_token_hash = Some(sha256_hex("third-party-token-0001"));
+    let missing = open_atlas_get(&env, None, "secure-access-units", None).await;
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    let body: serde_json::Value = decode_json_response(missing).await;
+    assert_eq!(body["error"]["code"], "missing_open_data_bearer_token");
+
+    let wrong = open_atlas_get(&env, Some("wrong-token"), "secure-access-units", None).await;
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    let body: serde_json::Value = decode_json_response(wrong).await;
+    assert_eq!(body["error"]["code"], "invalid_open_data_bearer_token");
+
+    let ok = open_atlas_get(
+        &env,
+        Some("third-party-token-0001"),
+        "secure-access-units",
+        None,
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let etag = ok
+        .headers()
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .expect("etag")
+        .to_string();
+    assert_eq!(etag, format!("\"{}\"", bytes_sha256_hex(payload)));
+    let bytes = to_bytes(ok.into_body(), usize::MAX).await.expect("body");
+    assert_eq!(&bytes[..], payload);
+
+    let not_modified = open_atlas_get(
+        &env,
+        Some("third-party-token-0001"),
+        "secure-access-units",
+        Some(&etag),
+    )
+    .await;
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+
+    let missing_kind =
+        open_atlas_get(&env, Some("third-party-token-0001"), "no-such-kind", None).await;
+    assert_eq!(missing_kind.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = decode_json_response(missing_kind).await;
+    assert_eq!(body["error"]["code"], "atlas_snapshot_not_found");
 }

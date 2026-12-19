@@ -3,6 +3,23 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.86.0-alpha] - 2026-12-19
+
+### 新增
+
+- 升级计划支持「放弃」：`POST /api/v1/admin/rollout-plans/cancel`，只接受 `draft` / `rolling`；
+  取消未完成阶段与条目、撤回在飞的一次性升级工作，已成功 / 失败结果保留，取消后不可推进或重试。
+- Atlas 数据快照开放读口：gwlinkd 经环回 `POST /api/v1/gateway/atlas-snapshot?kind=<kind>` 推送，
+  第三方用 Bearer `open_data.api_token` 走 `GET /api/v1/open/atlas/snapshots/<kind>` 读取
+  （支持 ETag / `If-None-Match`；未配置时 503 `open_data_api_disabled`）。
+
+### 变更
+
+- 审批终端安装脚本要求包内同时存在 `wist-approve` 与 `wist-approve-svc`，缺一即中止，
+  不再留下半截安装；旧包需重新录入或投放。
+- 管理面 TLS 证书生成统一 EC P-384（`docker/init-gateway.sh`），`keyUsage` 改为 `digitalSignature`。
+- 升级计划取消会 bump 受影响 Agent 的 `work_sequence`，并清理工作暂停状态；补充取消 / 重试 / 并发回填测试。
+
 ## [0.85.0-alpha] - 2026-12-18
 
 **调查定义正交化：保留 7 个 `EvidenceTable` 题面，迁出诊断 / 限时观测 / 事实抽取三条独立通道。**

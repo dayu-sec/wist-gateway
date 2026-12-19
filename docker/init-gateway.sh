@@ -46,7 +46,7 @@ mkdir -p "${STATE_DIR}"
 #
 # 这张证书既是网关的服务端证书、又被下发给 Agent 当信任锚。两个角色的要求不同：
 #   - 服务端：必须是**合法叶证书**（`basicConstraints: critical,CA:FALSE` + `keyUsage` 含
-#     digitalSignature/keyEncipherment + `extendedKeyUsage: serverAuth`）。
+#     digitalSignature（EC 证书不用 keyEncipherment）+ `extendedKeyUsage: serverAuth`）。
 #     `openssl req -x509` 的旧默认会给自签证书打上 `CA:TRUE`，而 rustls/webpki 会以
 #     `CaUsedAsEndEntity` 拒收它作服务端证书 —— Agent 一侧表现为 TLS 握手失败
 #     （日志里是 `error sending request for url (...)`）。
@@ -56,12 +56,13 @@ ensure_admin_tls_cert() {
     echo "缺少 openssl，无法生成 TLS 证书" >&2
     exit 1
   fi
-  openssl req -x509 -newkey rsa:2048 -nodes \
-    -keyout "${STATE_DIR}/admin-tls.key.pem" \
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 \
+    -out "${STATE_DIR}/admin-tls.key.pem" >/dev/null 2>&1
+  openssl req -x509 -new -key "${STATE_DIR}/admin-tls.key.pem" \
     -out "${STATE_DIR}/admin-tls.crt.pem" \
-    -days "${CERT_DAYS}" -subj "/CN=${CERT_CN}" \
+    -days "${CERT_DAYS}" -sha384 -subj "/CN=${CERT_CN}" \
     -addext "basicConstraints=critical,CA:FALSE" \
-    -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+    -addext "keyUsage=critical,digitalSignature" \
     -addext "extendedKeyUsage=serverAuth" \
     -addext "subjectAltName=DNS:${CERT_CN},IP:127.0.0.1" >/dev/null 2>&1
   echo "已生成 TLS 证书/私钥: ${STATE_DIR}/admin-tls.{crt,key}.pem"
