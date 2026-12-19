@@ -150,25 +150,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 国内镜像源（腾讯云 TCR）：国内服务器拉 ghcr.io 很慢，客户端改用 TCR 地址。
-      # 凭据在 TCR 控制台生成（访问凭证），存 GitHub Secrets：TCR_USERNAME / TCR_PASSWORD。
-      # `TCR_HOST` 是个 **variable**（不是 secret）：换中转地域（如香港实例）只改这一个值，
-      # 不配时回落到现有境内实例，行为与以前一致。
-      - name: Login to TCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ vars.TCR_HOST || 'dy-sec.tencentcloudcr.com' }}
-          username: ${{ secrets.TCR_USERNAME }}
-          password: ${{ secrets.TCR_PASSWORD }}
-
       # 单平台 tag 带架构后缀（`:v0.40.9-alpha-amd64`）；最终 tag 由 manifest job 合并出来。
       - name: Compute image tags
         id: meta
         run: |
-          tcr_host="${{ vars.TCR_HOST || 'dy-sec.tencentcloudcr.com' }}"
-          printf 'tags<<__EOF__\n%s\n%s\n__EOF__\n' \
+          printf 'tags<<__EOF__\n%s\n__EOF__\n' \
             "ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}" \
-            "${tcr_host}/cloud/wist-gateway:${{ github.ref_name }}-${{ matrix.arch }}" \
             >> "$GITHUB_OUTPUT"
 
       - name: Build and push
@@ -203,18 +190,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Login to TCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ vars.TCR_HOST || 'dy-sec.tencentcloudcr.com' }}
-          username: ${{ secrets.TCR_USERNAME }}
-          password: ${{ secrets.TCR_PASSWORD }}
-
       - name: Create manifest lists
         run: |
           set -euo pipefail
           ref="${{ github.ref_name }}"
-          tcr_host="${{ vars.TCR_HOST || 'dy-sec.tencentcloudcr.com' }}"
 
           merge() {
             local repo="$1"
@@ -233,7 +212,6 @@ jobs:
           }
 
           merge "ghcr.io/${{ github.repository }}"
-          merge "${tcr_host}/cloud/wist-gateway"
 
   # 4. 发布 tarball 到 GitHub Release
   release:
