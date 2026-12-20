@@ -112,6 +112,11 @@ New install codes and freshly rendered `install.sh` use the setting; already-iss
 keep the address they were generated with. Both are admin-bearer authenticated and stored in the
 `agent_install_package` table.
 
+Windows (`x86_64-pc-windows-msvc`) is handled by the same package registry: the script is served at
+`/api/v1/agent/install/{platform}/install.ps1`, its zip package is accepted (identity and
+`compat.json` are read from the zip), and the install-code responses carry an additional
+`windows_install_code` field. See `docs/design/windows-agent-install.md`.
+
 ### Package sources (one-click fill)
 
 The admin console's install-package entry can fill the three agentd artifacts from a GitHub

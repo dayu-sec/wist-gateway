@@ -12,6 +12,7 @@
 //! 来源地址支持两种形式（与 [`super::admin_ops::validate_package_address`] 的口径一致）：
 //! `https://…` 走 HTTP 拉取；`/absolute/path` 直接读本机文件。
 
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -178,8 +179,20 @@ pub async fn fetch_verified_package(
 ) -> Result<VerifiedInstallPackage, PackageFetchError> {
     let (bytes, sha256) = read_verified_source(source, expected_sha256).await?;
     let package_id = package_id_for_sha256(&sha256);
-    let (version, arch) = read_package_identity(&bytes);
-    let compat = wist_release::compat::read_manifest_from_tar(&bytes);
+    let (mut version, mut arch) = read_package_identity(&bytes);
+    // Windows 制品（zip）：wist-release 的身份解析只认 tar；zip 由本模块补上，口径一致
+    // （顶层目录名必须切出版本 + 已知 target-triple）。
+    if version.is_empty()
+        && arch.is_empty()
+        && let Some((zip_version, zip_arch)) = read_zip_identity(&bytes)
+    {
+        version = zip_version;
+        arch = zip_arch;
+    }
+    let mut compat = wist_release::compat::read_manifest_from_tar(&bytes);
+    if compat.is_none() {
+        compat = read_zip_compat(&bytes);
+    }
     Ok(VerifiedInstallPackage {
         bytes,
         sha256,
@@ -188,6 +201,69 @@ pub async fn fetch_verified_package(
         arch,
         compat,
     })
+}
+
+/// zip 包的顶层目录名 → `(version, arch)`。
+///
+/// 命名解析复用 `wist-release` 的口径（把目录名当"来源名"传进去），并和 tar 一样要求
+/// 版本与 target-triple 都切得出来；读不出返回 `None`。
+fn read_zip_identity(bytes: &[u8]) -> Option<(String, String)> {
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let entry = archive.by_index(0).ok()?;
+    let name = entry.name().to_string();
+    let dir = name
+        .split('/')
+        .find(|part| !part.is_empty() && *part != ".")?;
+    let (version, arch) = wist_release::package::read_package_identity(dir, bytes);
+    if version.is_empty() || arch.is_empty() {
+        return None;
+    }
+    Some((version, arch))
+}
+
+/// 从 zip 包读 `compat.json`：只看包根或第一层目录下，行为与 tar 口径一致。
+fn read_zip_compat(bytes: &[u8]) -> Option<wist_release::compat::CompatManifest> {
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let mut best: Option<(usize, wist_release::compat::CompatManifest)> = None;
+    for index in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(index) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let path = entry.name().to_string();
+        let name = path.rsplit('/').next().unwrap_or("");
+        if !wist_release::compat::COMPAT_MANIFEST_FILES.contains(&name) {
+            continue;
+        }
+        let depth = path.matches('/').count();
+        if depth > 2 || entry.size() == 0 || entry.size() > 64 * 1024 {
+            continue;
+        }
+        let mut text = String::new();
+        if entry.read_to_string(&mut text).is_err() {
+            continue;
+        }
+        let Ok(manifest) = serde_json::from_str::<wist_release::compat::CompatManifest>(&text)
+        else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .map(|(best_depth, _)| depth < *best_depth)
+            .unwrap_or(true)
+        {
+            best = Some((depth, manifest));
+        }
+    }
+    best.map(|(_, manifest)| manifest)
 }
 
 /// 把已经校验过的包写入两份缓存（按平台的当前缓存 + 按条副本）。
@@ -287,6 +363,7 @@ static PACKAGE_HASH_CACHE: Mutex<Option<PackageHashCacheEntry>> = Mutex::new(Non
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -532,5 +609,48 @@ mod tests {
             read_package_identity(&tar_gz(&[("wist-agentd-1.2.3/wist-agentd", b"x")])),
             (String::new(), String::new())
         );
+    }
+
+    /// zip 包（Windows 制品）：读顶层目录名 + `compat.json`，与 tar 同口径。
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            for (name, content) in entries {
+                writer
+                    .start_file(*name, zip::write::SimpleFileOptions::default())
+                    .expect("zip start file");
+                writer.write_all(content).expect("zip write");
+            }
+            writer.finish().expect("zip finish");
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn zip_package_identity_and_compat_are_read() {
+        let zip = zip_of(&[
+            (
+                "wist-agentd-0.74.0-x86_64-pc-windows-msvc/compat.json",
+                br#"{"component":"wist-agentd","requires":{"wist-gateway":">=0.92.0"}}"#,
+            ),
+            (
+                "wist-agentd-0.74.0-x86_64-pc-windows-msvc/wist-agentd.exe",
+                b"exe",
+            ),
+        ]);
+        assert_eq!(
+            read_zip_identity(&zip),
+            Some(("0.74.0".to_string(), "x86_64-pc-windows-msvc".to_string()))
+        );
+        let compat = read_zip_compat(&zip).expect("zip compat.json");
+        assert_eq!(compat.component, "wist-agentd");
+        assert_eq!(
+            compat.requires.get("wist-gateway").map(String::as_str),
+            Some(">=0.92.0")
+        );
+        // 非 zip 字节不误判。
+        assert!(read_zip_identity(b"not a zip").is_none());
+        assert!(read_zip_compat(b"not a zip").is_none());
     }
 }

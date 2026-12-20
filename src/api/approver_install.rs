@@ -23,7 +23,7 @@ use axum::{
 use crate::api::ApiState;
 use crate::api::codes;
 use crate::api::error::ApiError;
-use crate::api::install::{effective_advertise_base, supported_agent_platform};
+use crate::api::install::{effective_advertise_base, supported_approver_platform};
 use crate::infra::{AdminConfig, bytes_sha256_hex};
 
 const INSTALL_SCRIPT_TEMPLATE: &str = include_str!("approver-install.sh");
@@ -79,7 +79,7 @@ pub async fn download_approver_package(
     State(state): State<ApiState>,
     Path(platform): Path<String>,
 ) -> Response {
-    let Ok(platform) = supported_agent_platform(&platform) else {
+    let Ok(platform) = supported_approver_platform(&platform) else {
         return unknown_platform_response();
     };
     let bytes = match read_package(&state, platform).await {
@@ -116,7 +116,7 @@ pub async fn get_approver_digests(
     State(state): State<ApiState>,
     Path(platform): Path<String>,
 ) -> Response {
-    let Ok(platform) = supported_agent_platform(&platform) else {
+    let Ok(platform) = supported_approver_platform(&platform) else {
         return unknown_platform_response();
     };
     let bytes = match read_package(&state, platform).await {
@@ -138,7 +138,7 @@ pub async fn get_approver_install_script(
     State(state): State<ApiState>,
     Path(platform): Path<String>,
 ) -> Response {
-    let Ok(platform) = supported_agent_platform(&platform) else {
+    let Ok(platform) = supported_approver_platform(&platform) else {
         return unknown_platform_response();
     };
     let bytes = match read_package(&state, platform).await {
@@ -184,7 +184,7 @@ mod tests {
 
     /// 安装脚本的平台判定必须覆盖白名单里的**每一个** triple。
     ///
-    /// 白名单是 `supported_agent_platform`（与 agent 包共用），脚本里的 `case` 是**第二份**
+    /// 白名单是 `supported_approver_platform`（与 agent 包共用三平台，不含 Windows），脚本里的 `case` 是**第二份**
     /// 平行的平台表 —— 两份一旦不同步，症状是「路由认得、脚本却说不认识」直接中止，
     /// 而不是一个能看懂的报错。刚发布时就撞过一次同类型的错：白名单是 musl、CI 与脚本写 gnu。
     #[test]
@@ -194,7 +194,7 @@ mod tests {
         };
         for platform in [PLATFORM_LINUX_X86, PLATFORM_LINUX_ARM, PLATFORM_MACOS_ARM] {
             assert!(
-                supported_agent_platform(platform).is_ok(),
+                supported_approver_platform(platform).is_ok(),
                 "{platform} 必须仍在白名单里"
             );
             assert!(

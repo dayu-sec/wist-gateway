@@ -20,11 +20,14 @@ use super::ApiState;
 use super::error::ApiError;
 use super::install_package::{
     AgentPackageSource, PLATFORM_LINUX_ARM, PLATFORM_LINUX_X86, PLATFORM_MACOS_ARM,
-    effective_package_path, resolve_agent_package, resolve_agent_platform_packages,
+    PLATFORM_WINDOWS_X86, effective_package_path, resolve_agent_package,
+    resolve_agent_platform_packages,
 };
 use super::{admin_auth::require_admin_bearer, rate_limit};
 
 const INSTALL_SCRIPT_TEMPLATE: &str = include_str!("install.sh");
+/// Windows 安装脚本（PowerShell）：与 Linux/macOS 的 shell 脚本流程同形，见模板头部注释。
+const WINDOWS_INSTALL_SCRIPT_TEMPLATE: &str = include_str!("install.ps1");
 pub(crate) const ENROLLMENT_TOKEN_RESERVATION_TTL_SECONDS: i64 = 60;
 const BOOTSTRAP_AUTH_SCOPE: &str = "bootstrap";
 const NO_STORE: &str = "no-store";
@@ -40,13 +43,24 @@ pub async fn get_agent_install_code(
     }
     match issue_agent_install_code(&state.config, &state.store).await {
         Ok(install_code) => {
+            let base = effective_advertise_base(&state.config, &state.store).await;
+            let windows_install_code =
+                windows_install_code_for(&state.config, &base, &install_code);
             log::info!(
                 "audit install_code_issued tenant={} environment={} bundle={}",
                 state.config.tenant_id,
                 state.config.environment_id,
                 install_code.bootstrap_bundle.bundle_id,
             );
-            ([(header::CACHE_CONTROL, NO_STORE)], Json(install_code)).into_response()
+            (
+                [(header::CACHE_CONTROL, NO_STORE)],
+                // 追加字段（不改 jumo 模型）：Windows 命令由 `bootstrap_bundle.platforms` 反推。
+                Json(InstallCodeResponse {
+                    install_code: &install_code,
+                    windows_install_code,
+                }),
+            )
+                .into_response()
         }
         Err(err) => ApiError::internal(
             codes::INSTALL_CODE_ISSUE_FAILED,
@@ -55,6 +69,17 @@ pub async fn get_agent_install_code(
         )
         .into_response(),
     }
+}
+
+/// `AgentInstallCode` 的线上形状 + 追加的 `windows_install_code`。
+///
+/// `AgentInstallCode` 是 jumo 生成的模型（`wist-control`），没有 Windows 命令字段；
+/// 照批量码 `max_uses` 的先例，用纯追加字段承载，旧客户端忽略未知字段即可。
+#[derive(serde::Serialize)]
+struct InstallCodeResponse<'a> {
+    #[serde(flatten)]
+    install_code: &'a AgentInstallCode,
+    windows_install_code: String,
 }
 
 /// 批量安装码：短时（默认 5 分钟）、窗口内可多机复用。
@@ -72,6 +97,7 @@ struct BatchInstallCodeResponse<'a> {
     #[serde(flatten)]
     install_code: &'a AgentInstallCode,
     max_uses: u32,
+    windows_install_code: String,
 }
 
 pub async fn get_agent_batch_install_code(
@@ -85,6 +111,9 @@ pub async fn get_agent_batch_install_code(
     }
     match issue_batch_install_code(&state.config, &state.store).await {
         Ok((install_code, policy)) => {
+            let base = effective_advertise_base(&state.config, &state.store).await;
+            let windows_install_code =
+                windows_install_code_for(&state.config, &base, &install_code);
             log::info!(
                 "audit batch_install_code_issued tenant={} environment={} bundle={} ttl_seconds={} max_uses={} policy_source={}",
                 state.config.tenant_id,
@@ -103,6 +132,7 @@ pub async fn get_agent_batch_install_code(
                 Json(BatchInstallCodeResponse {
                     install_code: &install_code,
                     max_uses: policy.max_uses,
+                    windows_install_code,
                 }),
             )
                 .into_response()
@@ -169,6 +199,10 @@ pub async fn get_agent_install_script(
     let Ok(platform) = supported_agent_platform(&platform) else {
         return unknown_platform_response();
     };
+    // Windows 的脚本是 PowerShell（`install.ps1`）：`.sh` 路径不承接它。
+    if platform == PLATFORM_WINDOWS_X86 {
+        return unknown_platform_response();
+    }
     let base = effective_advertise_base(&state.config, &state.store).await;
     match crate::error::logged_op(
         module_path!(),
@@ -195,15 +229,66 @@ pub async fn get_agent_install_script(
     }
 }
 
-/// 安装脚本路径里的**平台**（target-triple）：只认 agentd 发布的三个平台。
-/// 其余一律 404（安装面是固定的：macOS-ARM + Linux x86_64/ARM64）；
+/// `GET /api/v1/agent/install/{platform}/install.ps1`：Windows 安装脚本。
+///
+/// 只有 `x86_64-pc-windows-msvc` 走这里；其它平台（以及 Windows 走 `.sh`）一律 404。
+pub async fn get_agent_windows_install_script(
+    State(state): State<ApiState>,
+    Path(platform): Path<String>,
+) -> Response {
+    let Ok(platform) = supported_agent_platform(&platform) else {
+        return unknown_platform_response();
+    };
+    if platform != PLATFORM_WINDOWS_X86 {
+        return unknown_platform_response();
+    }
+    let base = effective_advertise_base(&state.config, &state.store).await;
+    match crate::error::logged_op(
+        module_path!(),
+        "resolve agent package",
+        &[("platform", platform.to_string())],
+        resolve_agent_package(&state.config, &state.store, &base, platform).await,
+    ) {
+        Err(_) => ApiError::handled(
+            StatusCode::SERVICE_UNAVAILABLE,
+            codes::INSTALL_PACKAGE_UNAVAILABLE,
+            format!("agent package for platform {platform} is not available"),
+        )
+        .with_no_store()
+        .into_response(),
+        Ok(package) => (
+            [
+                // PowerShell 脚本按 UTF-8 下发；模板自带 BOM，Windows PowerShell 5.1 才会按 UTF-8 读中文。
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, NO_STORE),
+            ],
+            install_script(&state.config, platform, &package, &base),
+        )
+            .into_response(),
+    }
+}
+
+/// 安装脚本路径里的**平台**（target-triple）：agentd 发布的四个平台。
+/// 其余一律 404（安装面是固定的：macOS-ARM + Linux x86_64/ARM64 + Windows x86_64）；
 /// 具体某个平台是否有包，另由 `resolve_agent_package` 判定（无则 503）。
 pub(crate) fn supported_agent_platform(platform: &str) -> Result<&'static str, ()> {
     match platform.trim() {
         p if p == PLATFORM_LINUX_X86 => Ok(PLATFORM_LINUX_X86),
         p if p == PLATFORM_LINUX_ARM => Ok(PLATFORM_LINUX_ARM),
         p if p == PLATFORM_MACOS_ARM => Ok(PLATFORM_MACOS_ARM),
+        p if p == PLATFORM_WINDOWS_X86 => Ok(PLATFORM_WINDOWS_X86),
         _ => Err(()),
+    }
+}
+
+/// approver（`wist-approve`）安装包的平台白名单：只有 Linux/macOS 三平台。
+///
+/// 与 agentd 安装包共用 target-triple 常量，但 approver 没有 Windows 制品，不能跟着
+/// `supported_agent_platform` 一起放行 Windows。
+pub(crate) fn supported_approver_platform(platform: &str) -> Result<&'static str, ()> {
+    match supported_agent_platform(platform)? {
+        p if p == PLATFORM_WINDOWS_X86 => Err(()),
+        p => Ok(p),
     }
 }
 
@@ -762,7 +847,8 @@ pub fn agent_install_code(
     }
 }
 
-/// 渲染 install.sh，并把生效的安装包地址与校验摘要写进模板。
+/// 渲染安装脚本（Linux/macOS 为 install.sh，Windows 为 install.ps1），
+/// 并把生效的安装包地址与校验摘要写进模板。
 ///
 /// 调用方给的 [`AgentPackageSource`] 必须与**引导命令算摘要时用的那份**一致（同 platform + 同包来源）：
 /// 两侧各渲一次，换一份来源摘要就对不上、校验白装。
@@ -772,7 +858,12 @@ pub fn install_script(
     package: &AgentPackageSource,
     base: &str,
 ) -> String {
-    INSTALL_SCRIPT_TEMPLATE
+    let template = if platform == PLATFORM_WINDOWS_X86 {
+        WINDOWS_INSTALL_SCRIPT_TEMPLATE
+    } else {
+        INSTALL_SCRIPT_TEMPLATE
+    };
+    template
         .replace("{{ARCH}}", platform)
         .replace("{{AGENT_PACKAGE_URL}}", &package.url)
         .replace(
@@ -781,6 +872,19 @@ pub fn install_script(
         )
         .replace("{{AGENT_PACKAGE_SHA256}}", &package.sha256)
         .replace("{{TRUST_BUNDLE}}", &config.trust_bundle)
+}
+
+/// Windows 引导命令：下载 install.ps1，按内嵌的 sha256 校验通过后才执行。
+///
+/// 与 POSIX 版同理：脚本摘要由运维从已认证的管理面带外粘贴，
+/// token 不进命令（由安装页在命令外层注入 `$env:...`）。
+pub(super) fn install_command_windows(script_url: &str, script_sha256: &str) -> String {
+    // `--ssl-no-revoke`：Windows 的 curl 走 Schannel，内网 CA 没有 CRL/OCSP 时默认会报
+    // "revocation status is unknown"；脚本本身由摘要锚定，这里关掉吊销检查。
+    const TEMPLATE: &str = r#"$ErrorActionPreference='Stop'; $d=Join-Path $env:TEMP ('wist-install-'+[guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $d | Out-Null; try { $s=Join-Path $d 'install.ps1'; curl.exe -fsSLk --ssl-no-revoke '{{SCRIPT_URL}}' -o $s; if ($LASTEXITCODE -ne 0) { throw '下载安装脚本失败' }; $h=(Get-FileHash -Path $s -Algorithm SHA256).Hash.ToLower(); if ($h -ne '{{SCRIPT_SHA256}}') { throw '安装脚本摘要不匹配：已中止，未执行任何脚本' }; & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $s } finally { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }"#;
+    TEMPLATE
+        .replace("{{SCRIPT_URL}}", script_url)
+        .replace("{{SCRIPT_SHA256}}", script_sha256)
 }
 
 /// 引导命令：下载安装脚本，**按内嵌的 sha256 校验通过后才执行**。三个平台（Linux
@@ -824,13 +928,20 @@ fn platform_install_command(
     platform: &str,
 ) -> String {
     let Some(package) = package_for_platform(packages, platform) else {
-        return package_unavailable_command(platform);
+        return if platform == PLATFORM_WINDOWS_X86 {
+            windows_package_unavailable_command(platform)
+        } else {
+            package_unavailable_command(platform)
+        };
     };
     let script = install_script(config, platform, package, base);
-    install_command(
-        &config.install_script_url_at(base, platform),
-        &bytes_sha256_hex(script.as_bytes()),
-    )
+    let script_url = config.install_script_url_at(base, platform);
+    let script_sha256 = bytes_sha256_hex(script.as_bytes());
+    if platform == PLATFORM_WINDOWS_X86 {
+        install_command_windows(&script_url, &script_sha256)
+    } else {
+        install_command(&script_url, &script_sha256)
+    }
 }
 
 fn package_for_platform<'a>(
@@ -854,6 +965,42 @@ fn package_unavailable_command(platform: &str) -> String {
 printf '%s\n' "网关当前没有 {platform} 的 agent 安装包，这条命令不会做任何改动。" >&2
 printf '%s\n' "到网关「安装包」页为该平台录入安装包，再回本页重新复制命令。" >&2
 exit 1"#
+    )
+}
+
+/// Windows 平台**没有可用安装包**时下发的 PowerShell 提示：同样什么都不做。
+fn windows_package_unavailable_command(platform: &str) -> String {
+    format!(
+        r#"Write-Host "网关当前没有 {platform} 的 agent 安装包，这条命令不会做任何改动。" -ForegroundColor Red; Write-Host "到网关「安装包」页为该平台录入安装包，再回本页重新复制命令。"; exit 1"#
+    )
+}
+
+/// 从已签发的安装码反推 Windows 安装命令。
+///
+/// `AgentInstallCode` 模型没有 Windows 字段；`bootstrap_bundle.platforms` 已经带上该平台的
+/// 脚本地址、包地址与包摘要，据此重渲染同一份 PowerShell 脚本再算脚本摘要 —— 与
+/// `platform_install_command` 的算法同源。没录 Windows 包时给「去哪补包」的提示。
+pub(crate) fn windows_install_code_for(
+    config: &AdminConfig,
+    base: &str,
+    install_code: &AgentInstallCode,
+) -> String {
+    let Some(entry) = install_code
+        .bootstrap_bundle
+        .platforms
+        .iter()
+        .find(|entry| entry.platform == PLATFORM_WINDOWS_X86)
+    else {
+        return windows_package_unavailable_command(PLATFORM_WINDOWS_X86);
+    };
+    let package = AgentPackageSource {
+        url: entry.agent_package_url.clone(),
+        sha256: entry.agent_package_sha256.clone(),
+    };
+    let script = install_script(config, PLATFORM_WINDOWS_X86, &package, base);
+    install_command_windows(
+        &entry.install_script_url,
+        &bytes_sha256_hex(script.as_bytes()),
     )
 }
 

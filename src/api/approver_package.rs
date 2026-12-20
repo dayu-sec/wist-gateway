@@ -29,7 +29,7 @@ use crate::api::admin_ops::{
 };
 use crate::api::codes;
 use crate::api::error::ApiError;
-use crate::api::install::supported_agent_platform;
+use crate::api::install::supported_approver_platform;
 use crate::api::install_package::{PackageFetchError, fetch_verified_package, write_cache_to};
 use crate::api::{ApiState, rate_limit};
 use crate::infra::{AdminConfig, Store, StoredApproverInstallPackage};
@@ -103,7 +103,7 @@ async fn record_approver_install_package(
     origin: Option<&str>,
     requested_by: Option<&str>,
 ) -> Result<ApproverPackageView, ApiError> {
-    let platform = supported_agent_platform(platform_input.trim()).map_err(|()| {
+    let platform = supported_approver_platform(platform_input.trim()).map_err(|()| {
         ApiError::bad_request(
             codes::INSTALL_PACKAGE_PLATFORM_REQUIRED,
             "platform must be a known target triple",
@@ -358,7 +358,7 @@ pub async fn delete_approver_install_package(
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    let platform = match supported_agent_platform(platform.trim()) {
+    let platform = match supported_approver_platform(platform.trim()) {
         Ok(platform) => platform,
         Err(()) => {
             return ApiError::bad_request(

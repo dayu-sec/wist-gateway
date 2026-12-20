@@ -214,7 +214,7 @@ use ingest::{MAX_INGEST_BODY_BYTES, ingest_agent_facts};
 use install::{
     download_agent_package, download_agent_package_by_id, get_agent_batch_install_code,
     get_agent_initial_config_with_token, get_agent_install_code, get_agent_install_script,
-    revoke_batch_install_code,
+    get_agent_windows_install_script, revoke_batch_install_code,
 };
 use investigations::{
     gateway_launch_agent_investigation, launch_agent_investigation, list_agent_investigations,
@@ -590,6 +590,10 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/agent/install/{platform}/install.sh",
             get(get_agent_install_script),
+        )
+        .route(
+            "/api/v1/agent/install/{platform}/install.ps1",
+            get(get_agent_windows_install_script),
         )
         .route(
             "/api/v1/agent/initial-config",

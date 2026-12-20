@@ -1273,12 +1273,20 @@ impl AdminConfig {
 
     /// 同 [`Self::install_script_url`]，但基址由调用方给出（网关对外地址）。
     ///
-    /// 脚本按**平台（target-triple）**寻址：`/api/v1/agent/install/{platform}/install.sh`。
+    /// 脚本按**平台（target-triple）**寻址：`/api/v1/agent/install/{platform}/install.sh`；
+    /// Windows（`x86_64-pc-windows-msvc`）走 `/install.ps1`。
     /// 每个平台的脚本内嵌对应平台的托管包与摘要（agentd 是平台专用制品）。
     pub fn install_script_url_at(&self, base: &str, platform: &str) -> String {
+        // 与 `api::install_package::PLATFORM_WINDOWS_X86` 同一个 triple（infra 不反向依赖 api，
+        // 这里直接用字符串；两处一致性由网关测试 `windows_platform_constants_agree` 钉住）。
+        let script = if platform == "x86_64-pc-windows-msvc" {
+            "install.ps1"
+        } else {
+            "install.sh"
+        };
         format!(
-            "{}/api/v1/agent/install/{platform}/install.sh",
-            trim_base_url(base)
+            "{}/api/v1/agent/install/{platform}/{script}",
+            trim_base_url(base),
         )
     }
 

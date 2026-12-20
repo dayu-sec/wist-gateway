@@ -47,11 +47,12 @@ use super::{
     enrollment::{agent_enrollment_result, enroll_agent},
     install::{
         agent_initial_config_toml, agent_install_code, issue_agent_install_code,
-        issue_batch_install_code, token_hash, validate_bootstrap_token_for_config,
+        issue_batch_install_code, supported_agent_platform, supported_approver_platform,
+        token_hash, validate_bootstrap_token_for_config,
     },
     install_package::{
         AgentPackageSource, PLATFORM_LINUX_ARM, PLATFORM_LINUX_X86, PLATFORM_MACOS_ARM,
-        package_id_for_sha256, read_package_identity,
+        PLATFORM_WINDOWS_X86, package_id_for_sha256, read_package_identity,
     },
     overview::{
         OVERVIEW_RECENT_AGENT_LIMIT, RecentOnlineRegisteredAgentSource, agent_is_online,
@@ -118,6 +119,25 @@ async fn set_install_package_source(env: &TestEnv, name: &str, bytes: &[u8]) -> 
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     (source, bytes_sha256_hex(bytes))
+}
+
+/// 直接把某个平台的安装包种子写进 store + 缓存。
+///
+/// 不走管理面 POST：那条路的本地来源只接受 Unix 绝对路径（测试机若在 Windows 上会被 400 拒掉）。
+async fn seed_install_package_for(env: &TestEnv, platform: &str) {
+    let cached = env.config.install_package_cache_path(platform);
+    std::fs::create_dir_all(cached.parent().expect("cache dir")).expect("create cache dir");
+    std::fs::copy(&env.package_file, &cached).expect("seed package cache");
+    env.store_handle
+        .upsert_agent_install_package(&StoredAgentInstallPackageAddress {
+            address_id: platform.to_string(),
+            package_url: env.package_file.to_string_lossy().to_string(),
+            package_sha256: None,
+            updated_by: "test-ops".to_string(),
+            updated_at: "2026-09-01T00:00:00+00:00".to_string(),
+        })
+        .await
+        .expect("record install package");
 }
 
 /// Self-signed TLS leaf (CN=localhost, RSA) written into each TestEnv —— 测试服务端用。
@@ -611,6 +631,138 @@ async fn macos_install_code_pins_script_digest() {
     assert!(macos.contains("sh \"$D/s\""));
     assert!(!macos.contains("working dir"));
     assert!(!macos.contains("openssl pkeyutl"));
+}
+
+#[tokio::test]
+async fn windows_install_code_uses_powershell_script_that_matches_served_bytes() {
+    let env = TestEnv::new().await;
+    // `TestEnv::new()` 已给 macOS 种子；再补一份 Windows 包。
+    seed_install_package_for(&env, PLATFORM_WINDOWS_X86).await;
+
+    let response = get_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/install-code",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let payload: serde_json::Value = decode_json_response(response).await;
+    let command = payload["windows_install_code"]
+        .as_str()
+        .expect("windows_install_code")
+        .to_string();
+    assert!(command.contains("install.ps1"), "{command}");
+    assert!(!command.contains("install.sh"), "{command}");
+    // token 不进命令（由安装页在命令外层注入环境变量）。
+    assert!(
+        !command.contains(
+            payload["bootstrap_enrollment_token"]
+                .as_str()
+                .expect("token")
+        ),
+        "{command}"
+    );
+    assert!(
+        payload["bootstrap_bundle"]["platforms"]
+            .as_array()
+            .expect("platforms")
+            .iter()
+            .any(|entry| entry["platform"] == PLATFORM_WINDOWS_X86),
+        "bundle 必须带 Windows 平台条目"
+    );
+
+    let script = get_to_router(
+        &env.config,
+        &env.store_handle,
+        &format!("/api/v1/agent/install/{PLATFORM_WINDOWS_X86}/install.ps1"),
+        None,
+    )
+    .await;
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(
+        script
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    let served = body_bytes(script).await.to_vec();
+    // Windows PowerShell 5.1 只有见到 UTF-8 BOM 才会按 UTF-8 解析中文提示 / 注释。
+    assert!(
+        served.starts_with(b"\xef\xbb\xbf"),
+        "install.ps1 必须带 UTF-8 BOM"
+    );
+    assert!(
+        command.contains(&bytes_sha256_hex(&served)),
+        "命令钉的摘要必须等于端点下发的字节：{command}"
+    );
+    let text = String::from_utf8(served).expect("utf-8 script");
+    assert!(!text.contains("{{"), "install.ps1 还有未替换的占位符");
+    assert!(text.contains("wist-agentd.exe"));
+    assert!(text.contains("service install"));
+    assert!(text.contains("enroll"));
+    assert!(text.contains("WIST_AGENTD_REINSTALL"));
+    assert!(text.contains("x86_64-pc-windows-msvc"));
+
+    // `.sh` 不承接 Windows、`.ps1` 不承接非 Windows。
+    for uri in [
+        format!("/api/v1/agent/install/{PLATFORM_WINDOWS_X86}/install.sh"),
+        format!("/api/v1/agent/install/{PLATFORM_LINUX_X86}/install.ps1"),
+    ] {
+        let wrong = get_to_router(&env.config, &env.store_handle, &uri, None).await;
+        assert_eq!(wrong.status(), StatusCode::NOT_FOUND, "{uri}");
+        assert_no_store(&wrong);
+    }
+
+    // 批量安装码的响应同样带上 Windows 命令（纯追加字段）。
+    let batch = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/install-code/batch",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(batch.status(), StatusCode::OK);
+    let batch_payload: serde_json::Value = decode_json_response(batch).await;
+    assert!(
+        batch_payload["windows_install_code"]
+            .as_str()
+            .is_some_and(|command| command.contains("install.ps1")),
+        "{batch_payload}"
+    );
+}
+
+#[tokio::test]
+async fn windows_install_code_without_package_explains_instead_of_running() {
+    let env = TestEnv::new().await;
+    // 默认只有 macOS 包：Windows 槽必须给「去哪补包」的说明，而不是一条能下载却注定失败的命令。
+    let response = get_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/install-code",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = decode_json_response(response).await;
+    let command = payload["windows_install_code"]
+        .as_str()
+        .expect("windows_install_code");
+    assert!(command.contains("网关当前没有"), "{command}");
+    assert!(command.contains(PLATFORM_WINDOWS_X86), "{command}");
+    assert!(!command.contains("Get-FileHash"), "{command}");
+    assert!(!command.contains("install.ps1"), "{command}");
+    assert!(!command.contains("curl.exe"), "{command}");
+}
+
+#[test]
+fn windows_platform_is_agent_only_not_approver_install() {
+    assert!(supported_agent_platform(PLATFORM_WINDOWS_X86).is_ok());
+    assert!(supported_approver_platform(PLATFORM_WINDOWS_X86).is_err());
+    assert!(supported_approver_platform(PLATFORM_MACOS_ARM).is_ok());
 }
 
 #[tokio::test]
