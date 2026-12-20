@@ -3,6 +3,38 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.93.0-alpha] - 2026-12-20
+
+**Windows 机器的远程安装路径：`install.ps1` + `windows_install_code` + zip 安装包解析。**
+
+### 新增
+
+- `GET /api/v1/agent/install/{platform}/install.ps1`：Windows（`x86_64-pc-windows-msvc`）安装脚本；
+  平台白名单加入 Windows（`.sh` 路径拒绝 Windows），approver（`wist-approve`）仍只支持 Linux/macOS 三平台。
+- 安装码响应追加 `windows_install_code`（单次 + 批量；`AgentInstallCode` jumo 模型不变，从
+  `bootstrap_bundle.platforms` 的 Windows 条目重渲染脚本并钉脚本 sha256；`control_endpoint` 与签发同源）。
+  没录 Windows 包时给 PowerShell「去哪补包」提示（不下载、不改动）。
+- 网关读取 zip 安装包：顶层目录名 → 版本/target-triple、`compat.json` 参与 `requires` 兼容性检查
+  （新增 `zip` 依赖）；zip 条目支持 `/` 与 `\` 分隔。
+- `install.ps1`：平台校验（AMD64）、UAC 自提权（token / 布局 / 跳过托管参数随 UAC 传递）、内嵌 CA +
+  `curl.exe --ssl-no-revoke` 下载 zip / 初始配置、sha256 校验、停旧服务、三件 exe 安装到
+  `C:\Program Files\Wist\WARP Agent`（与 MSI 同布局）、`icacls` 收紧配置 ACL、
+  `enroll --token` + `service install --force`；支持重装（`enroll --force`）与
+  `WIST_AGENTD_SERVICE=0` / `-SkipService`（保留已有服务注册）。安装命令里的 URL / 摘要按 PowerShell
+  单引号规则转义。
+- 文档：`docs/design/windows-agent-install.md`；配套安装页 / 安装包录入页的 Windows 改动在
+  `wist-gateway-web`。
+
+### 测试
+
+- 11 个 Windows 安装相关单测通过：脚本摘要与服务端字节一致（含 UTF-8 BOM、`--ssl-no-revoke`）、
+  无包 503 / 错配路径 404、`install.ps1` URL 后缀、`control_endpoint` 固定、PowerShell 单引号转义、
+  zip 身份 + compat（含反斜杠）、approver 隔离、GitHub release 资产解析 Windows zip、
+  提权参数 / 服务保留回归守卫。
+- 本机模拟 HTTPS 网关 + 自签 CA 演练 `install.ps1`（非管理员、`-SkipService`；环境变量与显式参数
+  两种入口）：下载 → 验摘要 → 解包 → 安装三件 exe → `version` 自检 → 写初始配置全部通过。
+- 真实网关 `enroll` 与 SCM 服务注册仍待在管理员 Windows 主机上现场验收。
+
 ## [0.92.0-alpha] - 2026-12-20
 
 **依赖升级：`wist-contracts 0.24`（Windows Sysmon 流记录与 `SysmonFlow` 来源）。**
