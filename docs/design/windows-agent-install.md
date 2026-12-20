@@ -64,7 +64,9 @@ HTTP 层据此追加 `windows_install_code`；命令从 `bootstrap_bundle.platfo
 2. **token / 重装标记**：参数（自提权时用）→ `WIST_ENROLLMENT_TOKEN` / 旧名
    `WARP_INSIGHT_ENROLLMENT_TOKEN` → `WIST_AGENTD_REINSTALL=1`。
 3. **管理员**：不是管理员时 `Start-Process -Verb RunAs` 重新拉起自己（token / 重装标记作为参数
-   带过去；UAC 被取消则直接失败，不做任何改动）。建议直接以管理员 PowerShell 运行。
+   带过去；`WIST_AGENTD_BIN_DIR` / `WIST_AGENTD_HOME` / `WIST_AGENTD_SERVICE=0` 也先解析成
+   `-BinDir` / `-ConfigDir` / `-SkipService` 参数带过去 —— `Start-Process -Verb RunAs` 不继承
+   调用方改过的环境变量；UAC 被取消则直接失败，不做任何改动）。建议直接以管理员 PowerShell 运行。
 4. **下载并校验 zip**：`curl.exe --cacert <内嵌 CA>` + `Authorization: Bearer <token>`；
    `Get-FileHash -Algorithm SHA256` 与内嵌摘要比对；`Expand-Archive` 解包。
    `curl.exe` 依赖 Windows 10 1809+ / Server 2019+；**必须带 `--ssl-no-revoke`** —— Windows 的
@@ -77,8 +79,9 @@ HTTP 层据此追加 `windows_install_code`；命令从 `bootstrap_bundle.platfo
 7. **写初始配置**：`curl.exe --cacert` 下载到 `C:\ProgramData\wist-agentd\conf\agentd.toml`
    （与 agentd 系统级配置目录一致）；用 `icacls` 把配置目录 / 文件收紧为
    SYSTEM + Administrators（初始配置含一次性 token）。
-8. **跳过托管**：`WIST_AGENTD_SERVICE=0` 时只装二进制 + 配置，打印手工 `enroll` / `service install`
-   命令。
+8. **跳过托管**：`WIST_AGENTD_SERVICE=0` / `-SkipService` 时只装二进制 + 配置，打印手工
+   `enroll` / `service install` 命令。若本机已有 `wist-agentd` 服务，Windows 运行中的 exe
+   不能覆盖，所以仍会先停掉它，但**保留服务注册**（不删除、不重建）；装完需手工启动或重装服务。
 9. **注册 + 托管**：`enroll --config-dir … --token …`（重装模式 `--force`，丢弃旧身份、换新证书），
    再 `service install --bin … --config-dir … --force`（SCM 自动启动、LocalSystem、失败重启）。
    普通重跑时 `enroll` 见到已有身份会早返回并保留原证书（幂等升级）；首次安装失败不会留下

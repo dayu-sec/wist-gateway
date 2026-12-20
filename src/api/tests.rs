@@ -19,11 +19,11 @@ use wist_api::status::{AgentStatusAck, AgentStatusReport, AgentWorkState, AgentW
 use crate::app::knowledge::{KnowledgeSource, LoadedKnowledge};
 use crate::infra::{
     AdminConfig, AgentStatusUpdate, DEFAULT_AGENT_UPLINK_PORT, DEFAULT_AGENT_UPLINK_SETTING_ID,
-    KeyServiceConfig, KnowledgeActivation, LocalPeers, SqliteStore, Store, StoredAgentCommand,
-    StoredAgentInstallPackage, StoredAgentInstallPackageAddress, StoredAgentRevocation,
-    StoredAgentUplinkAddress, StoredCredentialStatus, StoredEnrollmentTokenStatus,
-    StoredInvestigationGrant, StoredKnowledgePackage, StoredResponseGrant, VerifiedAgentIdentity,
-    bytes_sha256_hex, sha256_hex,
+    KeyServiceConfig, KnowledgeActivation, LocalPeers, SqliteStore, Store, StoredAgentAdvertiseUrl,
+    StoredAgentCommand, StoredAgentInstallPackage, StoredAgentInstallPackageAddress,
+    StoredAgentRevocation, StoredAgentUplinkAddress, StoredCredentialStatus,
+    StoredEnrollmentTokenStatus, StoredInvestigationGrant, StoredKnowledgePackage,
+    StoredResponseGrant, VerifiedAgentIdentity, bytes_sha256_hex, sha256_hex,
 };
 use wist_api::action_result::{ReportActionResult, ResultAttestation};
 use wist_api::discovery_policies::{
@@ -46,9 +46,10 @@ use super::{
     AdminRuntimeState, ApiState,
     enrollment::{agent_enrollment_result, enroll_agent},
     install::{
-        agent_initial_config_toml, agent_install_code, issue_agent_install_code,
-        issue_batch_install_code, supported_agent_platform, supported_approver_platform,
-        token_hash, validate_bootstrap_token_for_config,
+        agent_initial_config_toml, agent_install_code, install_command_windows, install_script,
+        issue_agent_install_code, issue_batch_install_code, supported_agent_platform,
+        supported_approver_platform, token_hash, validate_bootstrap_token_for_config,
+        windows_install_code_for,
     },
     install_package::{
         AgentPackageSource, PLATFORM_LINUX_ARM, PLATFORM_LINUX_X86, PLATFORM_MACOS_ARM,
@@ -655,6 +656,8 @@ async fn windows_install_code_uses_powershell_script_that_matches_served_bytes()
         .to_string();
     assert!(command.contains("install.ps1"), "{command}");
     assert!(!command.contains("install.sh"), "{command}");
+    // Windows 的 curl 走 Schannel：内网 CA 无 CRL/OCSP 要靠 --ssl-no-revoke 才不报错。
+    assert!(command.contains("--ssl-no-revoke"), "{command}");
     // token 不进命令（由安装页在命令外层注入环境变量）。
     assert!(
         !command.contains(
@@ -705,6 +708,7 @@ async fn windows_install_code_uses_powershell_script_that_matches_served_bytes()
     assert!(text.contains("enroll"));
     assert!(text.contains("WIST_AGENTD_REINSTALL"));
     assert!(text.contains("x86_64-pc-windows-msvc"));
+    assert!(text.contains("--ssl-no-revoke"));
 
     // `.sh` 不承接 Windows、`.ps1` 不承接非 Windows。
     for uri in [
@@ -727,11 +731,17 @@ async fn windows_install_code_uses_powershell_script_that_matches_served_bytes()
     .await;
     assert_eq!(batch.status(), StatusCode::OK);
     let batch_payload: serde_json::Value = decode_json_response(batch).await;
+    let batch_command = batch_payload["windows_install_code"]
+        .as_str()
+        .expect("batch windows_install_code");
+    assert!(batch_command.contains("install.ps1"), "{batch_payload}");
     assert!(
-        batch_payload["windows_install_code"]
-            .as_str()
-            .is_some_and(|command| command.contains("install.ps1")),
-        "{batch_payload}"
+        !batch_command.contains(
+            batch_payload["bootstrap_enrollment_token"]
+                .as_str()
+                .expect("batch token")
+        ),
+        "批量命令也不能带 token"
     );
 }
 
@@ -756,6 +766,165 @@ async fn windows_install_code_without_package_explains_instead_of_running() {
     assert!(!command.contains("Get-FileHash"), "{command}");
     assert!(!command.contains("install.ps1"), "{command}");
     assert!(!command.contains("curl.exe"), "{command}");
+}
+
+#[tokio::test]
+async fn windows_install_code_uses_the_issued_control_endpoint() {
+    let env = TestEnv::new().await;
+    let issued_base = "https://issued.example.com";
+    let source = AgentPackageSource {
+        url: format!("{issued_base}/api/v1/agent/packages/current?platform={PLATFORM_WINDOWS_X86}"),
+        sha256: bytes_sha256_hex(b"windows-package"),
+    };
+    let code = agent_install_code(
+        &env.config,
+        "token-a",
+        chrono::Utc::now() + chrono::Duration::seconds(900),
+        &[(PLATFORM_WINDOWS_X86.to_string(), source.clone())],
+        issued_base,
+    );
+    // 签发之后管理面的对外地址又变了：已签发的 Windows 命令必须仍按签发时的
+    // `control_endpoint` 渲染，不能混进新地址（响应层不再二次读设置）。
+    env.store_handle
+        .upsert_agent_advertise_url(&StoredAgentAdvertiseUrl {
+            setting_id: "default".to_string(),
+            url: "https://later.example.com".to_string(),
+            updated_by: "test".to_string(),
+            updated_at: "2026-09-01T00:00:00+00:00".to_string(),
+        })
+        .await
+        .expect("set advertise url");
+    let command = windows_install_code_for(&env.config, &code);
+    assert!(command.contains(issued_base), "{command}");
+    assert!(!command.contains("later.example.com"), "{command}");
+    let expected = install_script(&env.config, PLATFORM_WINDOWS_X86, &source, issued_base);
+    assert!(
+        command.contains(&bytes_sha256_hex(expected.as_bytes())),
+        "{command}"
+    );
+}
+
+#[tokio::test]
+async fn windows_script_escapes_single_quotes_from_urls() {
+    let env = TestEnv::new().await;
+    let base = "https://gw.example.com/o'brien";
+    let package = AgentPackageSource {
+        url: format!("{base}/api/v1/agent/packages/current?platform={PLATFORM_WINDOWS_X86}"),
+        sha256: "ab".repeat(32),
+    };
+    let script = install_script(&env.config, PLATFORM_WINDOWS_X86, &package, base);
+    assert!(
+        script.contains(
+            "$PackageUrl = 'https://gw.example.com/o''brien/api/v1/agent/packages/current?platform=x86_64-pc-windows-msvc'"
+        ),
+        "{script}"
+    );
+    assert!(
+        script.contains(
+            "$InitialConfigUrl = 'https://gw.example.com/o''brien/api/v1/agent/initial-config'"
+        ),
+        "{script}"
+    );
+    // 引导命令里的脚本地址也要转义，否则单引号能把 PowerShell 命令截断。
+    let command = install_command_windows(
+        &format!("{base}/api/v1/agent/install/{PLATFORM_WINDOWS_X86}/install.ps1"),
+        &bytes_sha256_hex(script.as_bytes()),
+    );
+    assert!(command.contains("o''brien"), "{command}");
+}
+
+#[tokio::test]
+async fn windows_install_script_is_unavailable_without_package() {
+    // 默认只有 macOS 包：Windows 平台在白名单里，但没录包 → 503（不是 404）。
+    let env = TestEnv::new().await;
+    let response = get_to_router(
+        &env.config,
+        &env.store_handle,
+        &format!("/api/v1/agent/install/{PLATFORM_WINDOWS_X86}/install.ps1"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_no_store(&response);
+}
+
+#[tokio::test]
+async fn windows_install_script_url_uses_ps1_suffix() {
+    let env = TestEnv::new().await;
+    assert_eq!(
+        env.config
+            .install_script_url_at("https://gw.example.com", PLATFORM_WINDOWS_X86),
+        "https://gw.example.com/api/v1/agent/install/x86_64-pc-windows-msvc/install.ps1"
+    );
+    assert_eq!(
+        env.config
+            .install_script_url_at("https://gw.example.com", PLATFORM_LINUX_X86),
+        "https://gw.example.com/api/v1/agent/install/x86_64-unknown-linux-musl/install.sh"
+    );
+}
+
+#[tokio::test]
+async fn windows_script_keeps_elevation_arguments_and_schannel_workarounds() {
+    let env = TestEnv::new().await;
+    let package = local_package_for(&env, PLATFORM_WINDOWS_X86);
+    let script = install_script(
+        &env.config,
+        PLATFORM_WINDOWS_X86,
+        &package,
+        "https://gw.example.com",
+    );
+    assert!(
+        script.starts_with('\u{feff}'),
+        "install.ps1 必须带 UTF-8 BOM"
+    );
+    for needle in [
+        // 自提权不继承调用方环境：布局 / 跳过托管必须作为参数带过 UAC。
+        "[string]$BinDir",
+        "[string]$ConfigDir",
+        "[switch]$SkipService",
+        "-BinDir",
+        "-ConfigDir",
+        "-SkipService",
+        // Windows curl（Schannel）内网 CA 没有 CRL/OCSP 时的必需参数。
+        "--ssl-no-revoke",
+        // 这些是修过的行为，不要回退成 `-Path` / 等待“服务消失”。
+        "Get-FileHash -LiteralPath",
+        "Stop-ExistingService -KeepService:$SkipService",
+    ] {
+        assert!(script.contains(needle), "install.ps1 缺少 {needle}");
+    }
+}
+
+#[tokio::test]
+async fn approver_install_surface_stays_linux_macos_only() {
+    let env = TestEnv::new().await;
+    for uri in [
+        format!("/api/v1/approver/install/{PLATFORM_WINDOWS_X86}/install.sh"),
+        format!("/api/v1/approver/packages/{PLATFORM_WINDOWS_X86}"),
+    ] {
+        let response = get_to_router(&env.config, &env.store_handle, &uri, None).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        let body: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(body["error"]["code"], "unknown_platform", "{uri}");
+    }
+    // 管理面录入 approver 的 Windows 平台也要拒（approver 没有 Windows 制品）。
+    let root = crate::test_support::unique_temp_dir("approver-windows");
+    let source = root.join("wist-approve-windows.zip");
+    std::fs::write(&source, b"not an approver package").expect("write source");
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/approver/install-package",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({
+            "platform": PLATFORM_WINDOWS_X86,
+            "source": source.display().to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "install_package_platform_required");
 }
 
 #[test]

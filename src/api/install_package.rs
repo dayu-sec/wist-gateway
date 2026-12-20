@@ -213,7 +213,8 @@ fn read_zip_identity(bytes: &[u8]) -> Option<(String, String)> {
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
     let entry = archive.by_index(0).ok()?;
-    let name = entry.name().to_string();
+    // 正常 zip 用 `/` 分隔；个别 Windows 打包工具会写 `\`，两种都认。
+    let name = entry.name().replace('\\', "/");
     let dir = name
         .split('/')
         .find(|part| !part.is_empty() && *part != ".")?;
@@ -238,7 +239,7 @@ fn read_zip_compat(bytes: &[u8]) -> Option<wist_release::compat::CompatManifest>
         if entry.is_dir() {
             continue;
         }
-        let path = entry.name().to_string();
+        let path = entry.name().replace('\\', "/");
         let name = path.rsplit('/').next().unwrap_or("");
         if !wist_release::compat::COMPAT_MANIFEST_FILES.contains(&name) {
             continue;
@@ -652,5 +653,24 @@ mod tests {
         // 非 zip 字节不误判。
         assert!(read_zip_identity(b"not a zip").is_none());
         assert!(read_zip_compat(b"not a zip").is_none());
+        // 反斜杠分隔的条目（部分 Windows 打包工具）也要能读出身份 / compat。
+        let backslash = zip_of(&[
+            (
+                "wist-agentd-0.74.0-x86_64-pc-windows-msvc\\compat.json",
+                br#"{"component":"wist-agentd"}"#,
+            ),
+            (
+                "wist-agentd-0.74.0-x86_64-pc-windows-msvc\\wist-agentd.exe",
+                b"exe",
+            ),
+        ]);
+        assert_eq!(
+            read_zip_identity(&backslash),
+            Some(("0.74.0".to_string(), "x86_64-pc-windows-msvc".to_string()))
+        );
+        assert_eq!(
+            read_zip_compat(&backslash).map(|manifest| manifest.component),
+            Some("wist-agentd".to_string())
+        );
     }
 }

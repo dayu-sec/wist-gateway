@@ -43,9 +43,7 @@ pub async fn get_agent_install_code(
     }
     match issue_agent_install_code(&state.config, &state.store).await {
         Ok(install_code) => {
-            let base = effective_advertise_base(&state.config, &state.store).await;
-            let windows_install_code =
-                windows_install_code_for(&state.config, &base, &install_code);
+            let windows_install_code = windows_install_code_for(&state.config, &install_code);
             log::info!(
                 "audit install_code_issued tenant={} environment={} bundle={}",
                 state.config.tenant_id,
@@ -111,9 +109,7 @@ pub async fn get_agent_batch_install_code(
     }
     match issue_batch_install_code(&state.config, &state.store).await {
         Ok((install_code, policy)) => {
-            let base = effective_advertise_base(&state.config, &state.store).await;
-            let windows_install_code =
-                windows_install_code_for(&state.config, &base, &install_code);
+            let windows_install_code = windows_install_code_for(&state.config, &install_code);
             log::info!(
                 "audit batch_install_code_issued tenant={} environment={} bundle={} ttl_seconds={} max_uses={} policy_source={}",
                 state.config.tenant_id,
@@ -858,12 +854,20 @@ pub fn install_script(
     package: &AgentPackageSource,
     base: &str,
 ) -> String {
-    let template = if platform == PLATFORM_WINDOWS_X86 {
-        WINDOWS_INSTALL_SCRIPT_TEMPLATE
-    } else {
-        INSTALL_SCRIPT_TEMPLATE
-    };
-    template
+    if platform == PLATFORM_WINDOWS_X86 {
+        // PowerShell 单引号字符串里的 `'` 要写成 `''`；URL / 摘要来自配置，不能让一个 `'`
+        // 把脚本截断成可拼接 PowerShell 的形态。
+        let ps_quote = |value: &str| value.replace('\'', "''");
+        let initial_config = config.agent_initial_config_url_at(base);
+        return WINDOWS_INSTALL_SCRIPT_TEMPLATE
+            .replace("{{ARCH}}", &ps_quote(platform))
+            .replace("{{AGENT_PACKAGE_URL}}", &ps_quote(&package.url))
+            .replace("{{AGENT_INITIAL_CONFIG_URL}}", &ps_quote(&initial_config))
+            .replace("{{AGENT_PACKAGE_SHA256}}", &ps_quote(&package.sha256))
+            // 这里嵌在单引号 here-string（@' … '@）里：内容原样，不做引号转义。
+            .replace("{{TRUST_BUNDLE}}", &config.trust_bundle);
+    }
+    INSTALL_SCRIPT_TEMPLATE
         .replace("{{ARCH}}", platform)
         .replace("{{AGENT_PACKAGE_URL}}", &package.url)
         .replace(
@@ -881,10 +885,11 @@ pub fn install_script(
 pub(super) fn install_command_windows(script_url: &str, script_sha256: &str) -> String {
     // `--ssl-no-revoke`：Windows 的 curl 走 Schannel，内网 CA 没有 CRL/OCSP 时默认会报
     // "revocation status is unknown"；脚本本身由摘要锚定，这里关掉吊销检查。
-    const TEMPLATE: &str = r#"$ErrorActionPreference='Stop'; $d=Join-Path $env:TEMP ('wist-install-'+[guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $d | Out-Null; try { $s=Join-Path $d 'install.ps1'; curl.exe -fsSLk --ssl-no-revoke '{{SCRIPT_URL}}' -o $s; if ($LASTEXITCODE -ne 0) { throw '下载安装脚本失败' }; $h=(Get-FileHash -Path $s -Algorithm SHA256).Hash.ToLower(); if ($h -ne '{{SCRIPT_SHA256}}') { throw '安装脚本摘要不匹配：已中止，未执行任何脚本' }; & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $s } finally { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }"#;
+    const TEMPLATE: &str = r#"$ErrorActionPreference='Stop'; $d=Join-Path $env:TEMP ('wist-install-'+[guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $d | Out-Null; try { $s=Join-Path $d 'install.ps1'; curl.exe -fsSLk --ssl-no-revoke '{{SCRIPT_URL}}' -o $s; if ($LASTEXITCODE -ne 0) { throw '下载安装脚本失败' }; $h=(Get-FileHash -LiteralPath $s -Algorithm SHA256).Hash.ToLower(); if ($h -ne '{{SCRIPT_SHA256}}') { throw '安装脚本摘要不匹配：已中止，未执行任何脚本' }; & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $s } finally { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }"#;
+    let ps_quote = |value: &str| value.replace('\'', "''");
     TEMPLATE
-        .replace("{{SCRIPT_URL}}", script_url)
-        .replace("{{SCRIPT_SHA256}}", script_sha256)
+        .replace("{{SCRIPT_URL}}", &ps_quote(script_url))
+        .replace("{{SCRIPT_SHA256}}", &ps_quote(script_sha256))
 }
 
 /// 引导命令：下载安装脚本，**按内嵌的 sha256 校验通过后才执行**。三个平台（Linux
@@ -979,10 +984,11 @@ fn windows_package_unavailable_command(platform: &str) -> String {
 ///
 /// `AgentInstallCode` 模型没有 Windows 字段；`bootstrap_bundle.platforms` 已经带上该平台的
 /// 脚本地址、包地址与包摘要，据此重渲染同一份 PowerShell 脚本再算脚本摘要 —— 与
-/// `platform_install_command` 的算法同源。没录 Windows 包时给「去哪补包」的提示。
+/// `platform_install_command` 的算法同源。基址取 `bootstrap_bundle.control_endpoint`（签发时
+/// 算 `install_script_url` 用的同一个 base），不再二次读管理面设置 —— 否则响应里的脚本摘要
+/// 与刚签发的脚本地址可能来自两个不同的对外地址。没录 Windows 包时给「去哪补包」的提示。
 pub(crate) fn windows_install_code_for(
     config: &AdminConfig,
-    base: &str,
     install_code: &AgentInstallCode,
 ) -> String {
     let Some(entry) = install_code
@@ -997,7 +1003,12 @@ pub(crate) fn windows_install_code_for(
         url: entry.agent_package_url.clone(),
         sha256: entry.agent_package_sha256.clone(),
     };
-    let script = install_script(config, PLATFORM_WINDOWS_X86, &package, base);
+    let script = install_script(
+        config,
+        PLATFORM_WINDOWS_X86,
+        &package,
+        &install_code.bootstrap_bundle.control_endpoint,
+    );
     install_command_windows(
         &entry.install_script_url,
         &bytes_sha256_hex(script.as_bytes()),

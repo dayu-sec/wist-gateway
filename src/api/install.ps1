@@ -8,7 +8,10 @@
 # 脚本是 UTF-8（带 BOM）：Windows PowerShell 5.1 只有见到 BOM 才会按 UTF-8 解析中文。
 param(
     [string]$EnrollmentToken = "",
-    [switch]$Reinstall
+    [switch]$Reinstall,
+    [string]$BinDir = "",
+    [string]$ConfigDir = "",
+    [switch]$SkipService
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,6 +72,18 @@ if (-not $Reinstall -and $env:WIST_AGENTD_REINSTALL -eq '1') {
     $Reinstall = $true
 }
 
+# 可选布局 / 逃生口：先在这里从环境变量解析成参数值，自提权时才能把它们带过 UAC
+# （Start-Process -Verb RunAs 不会继承调用方改过的环境变量）。
+if ([string]::IsNullOrEmpty($BinDir) -and $env:WIST_AGENTD_BIN_DIR) {
+    $BinDir = $env:WIST_AGENTD_BIN_DIR
+}
+if ([string]::IsNullOrEmpty($ConfigDir) -and $env:WIST_AGENTD_HOME) {
+    $ConfigDir = $env:WIST_AGENTD_HOME
+}
+if (-not $SkipService -and $env:WIST_AGENTD_SERVICE -eq '0') {
+    $SkipService = $true
+}
+
 # 系统级安装需要管理员：不在管理员上下文时重新拉起自己（UAC），并把 token / 重装标记作为参数带过去。
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
@@ -78,6 +93,15 @@ if (-not $isAdmin) {
     $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -EnrollmentToken `"$EnrollmentToken`""
     if ($Reinstall) {
         $argLine = "$argLine -Reinstall"
+    }
+    if (-not [string]::IsNullOrEmpty($BinDir)) {
+        $argLine = "$argLine -BinDir `"$BinDir`""
+    }
+    if (-not [string]::IsNullOrEmpty($ConfigDir)) {
+        $argLine = "$argLine -ConfigDir `"$ConfigDir`""
+    }
+    if ($SkipService) {
+        $argLine = "$argLine -SkipService"
     }
     Write-Host "==> 系统级安装需要管理员权限，正在请求提权（UAC）..."
     try {
@@ -89,8 +113,12 @@ if (-not $isAdmin) {
 }
 
 # 与 MSI 同一个安装布局：二进制在 Program Files，配置在 ProgramData（服务参数里的 config-dir）。
-$BinDir = if ($env:WIST_AGENTD_BIN_DIR) { $env:WIST_AGENTD_BIN_DIR } else { 'C:\Program Files\Wist\WARP Agent' }
-$ConfigDir = if ($env:WIST_AGENTD_HOME) { $env:WIST_AGENTD_HOME } else { 'C:\ProgramData\wist-agentd\conf' }
+if ([string]::IsNullOrEmpty($BinDir)) {
+    $BinDir = 'C:\Program Files\Wist\WARP Agent'
+}
+if ([string]::IsNullOrEmpty($ConfigDir)) {
+    $ConfigDir = 'C:\ProgramData\wist-agentd\conf'
+}
 $ServiceName = 'wist-agentd'
 
 Write-Host "wist-agentd 安装程序"
@@ -118,14 +146,18 @@ $CaPath = Join-Path $TempDir 'gateway-ca.pem'
 $PackageZip = Join-Path $TempDir 'package.zip'
 $ExtractDir = Join-Path $TempDir 'package'
 
-function Stop-ExistingService {
+function Stop-ExistingService([switch]$KeepService) {
     $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if (-not $existing) {
         return
     }
-    Write-Host "    停止并移除已存在的服务 $ServiceName（Windows 上运行中的 exe 不能覆盖，必须先停）"
+    if ($KeepService) {
+        Write-Host "    停止已存在的服务 $ServiceName（WIST_AGENTD_SERVICE=0 / -SkipService：保留服务注册，不重新托管）"
+    } else {
+        Write-Host "    停止并移除已存在的服务 $ServiceName（Windows 上运行中的 exe 不能覆盖，必须先停）"
+    }
     $oldExe = Join-Path $BinDir 'wist-agentd.exe'
-    if (Test-Path -LiteralPath $oldExe) {
+    if (-not $KeepService -and (Test-Path -LiteralPath $oldExe)) {
         try {
             & $oldExe service uninstall --config-dir $ConfigDir 2>&1 | Out-Null
         } catch {
@@ -134,16 +166,30 @@ function Stop-ExistingService {
     }
     if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
         & sc.exe stop $ServiceName 2>&1 | Out-Null
-    }
-    for ($i = 0; $i -lt 60; $i++) {
-        if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
-            break
+        # 先等它真正 Stopped 再 delete：只等“服务消失”会空等 30 秒（停服务不会删除注册项）。
+        for ($i = 0; $i -lt 60; $i++) {
+            $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+            if (-not $svc -or $svc.Status -eq 'Stopped') {
+                break
+            }
+            Start-Sleep -Milliseconds 500
         }
-        Start-Sleep -Milliseconds 500
+    }
+    if ($KeepService) {
+        $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -ne 'Stopped') {
+            Fail "无法停止现有服务 $ServiceName（当前状态 $($svc.Status)）：请先手工停止，再重跑本脚本。"
+        }
+        return
     }
     if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
         & sc.exe delete $ServiceName 2>&1 | Out-Null
-        Start-Sleep -Seconds 2
+        for ($i = 0; $i -lt 30; $i++) {
+            if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
     }
     $running = Get-Process -Name 'wist-agentd' -ErrorAction SilentlyContinue
     if ($running) {
@@ -161,7 +207,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 if (-not [string]::IsNullOrEmpty($PackageSha256)) {
     $expected = $PackageSha256.ToLower() -replace '^sha256:', ''
-    $actual = (Get-FileHash -Path $PackageZip -Algorithm SHA256).Hash.ToLower()
+    $actual = (Get-FileHash -LiteralPath $PackageZip -Algorithm SHA256).Hash.ToLower()
     if ($actual -ne $expected) {
         Fail "agent package sha256 mismatch: expected $expected got $actual`n  下发内容与网关记录的摘要不一致，已中止（本地已有安装未被改动）。"
     }
@@ -194,7 +240,8 @@ foreach ($name in $exeNames) {
 }
 
 # 先停旧服务再换二进制：Windows 上运行中的 exe 不能被覆盖 / 改名。
-Stop-ExistingService
+# 跳过托管时只停服务、保留注册（不删除别人的服务定义）。
+Stop-ExistingService -KeepService:$SkipService
 
 Write-Step "[2/4] 安装二进制到 $BinDir"
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
@@ -219,17 +266,23 @@ Write-Step "[3/4] 写入初始配置"
 New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
 # 配置目录只给 SYSTEM + Administrators：初始配置里有一次性 token，写盘后立刻收紧 ACL。
 & icacls.exe $ConfigDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "    警告：收紧配置目录 ACL 失败（icacls 退出码 $LASTEXITCODE），继续安装。" -ForegroundColor Yellow
+}
 $ConfigFile = Join-Path $ConfigDir 'agentd.toml'
 & $CurlExe -fsSL --ssl-no-revoke --cacert $CaPath -H "authorization: Bearer $EnrollmentToken" $InitialConfigUrl -o $ConfigFile
 if ($LASTEXITCODE -ne 0) {
     Fail "下载初始配置失败：见上方 curl 报错。"
 }
 & icacls.exe $ConfigFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "    警告：收紧配置文件 ACL 失败（icacls 退出码 $LASTEXITCODE），继续安装。" -ForegroundColor Yellow
+}
 Write-Host "    $ConfigFile（注册成功后 token 会被清掉）"
 
-if ($env:WIST_AGENTD_SERVICE -eq '0') {
+if ($SkipService) {
     Write-Host ""
-    Write-Host "已跳过注册（WIST_AGENTD_SERVICE=0）"
+    Write-Host "已跳过注册（WIST_AGENTD_SERVICE=0 / -SkipService）"
     Write-Host "    自行注册：`"$BinDir\wist-agentd.exe`" enroll --config-dir `"$ConfigDir`" --token <token>"
     Write-Host "    再装服务：`"$BinDir\wist-agentd.exe`" service install --bin `"$BinDir\wist-agentd.exe`" --config-dir `"$ConfigDir`" --force"
     Write-Host "    或前台运行：`"$BinDir\wist-agentd.exe`" --config-dir `"$ConfigDir`""
