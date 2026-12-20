@@ -653,6 +653,8 @@ struct KnowledgeLocksReconcileView {
     narrowed: usize,
     expanded: usize,
     failed: usize,
+    /// 采集面已从当前生效目录删除、旧常驻工作退场的数量（预演只计数不写库）。
+    retired: usize,
     items: Vec<KnowledgeLockReconcileItem>,
 }
 
@@ -663,7 +665,7 @@ struct KnowledgeLockReconcileItem {
     family: String,
     from_catalog_version: i64,
     to_catalog_version: i64,
-    /// `same` | `narrowed` | `expanded` | `failed`
+    /// `same` | `narrowed` | `expanded` | `retired` | `failed`
     action: &'static str,
     applied: bool,
     added_units: Vec<String>,
@@ -680,6 +682,9 @@ struct KnowledgeLockReconcileItem {
 ///     确实要应用需显式传 `allow_expand: true`。
 ///   * **等价只重贴版本号**：spec 语义一致时只更新 `catalog_version`，不动 `plan_version`、
 ///     不 bump `work_sequence`，Agent 无需重新确认。
+///   * **采集面已下线的旧工作自动退场**：当前生效目录里已经没有这个面（C1 删除）时，
+///     旧工作不可能再派生新 spec，归类为 `retired`：预演只报告，apply 时把工作置为
+///     `revoked` 并 bump 授权序号（Agent 下一次拉快照即停止），不再停留在失败项里。
 ///   * **派生失败保留原锁**：无事实、单元被事实裁空、能力不支持、自定义日志面无目录等
 ///     都列成 `failed` 并给出原因，不清空、不改写工作。
 ///   * 幂等可重入：第二次跑 `total` 只剩仍未对齐的（正常为 0）。
@@ -749,38 +754,30 @@ pub async fn reconcile_knowledge_locks(
     let mut narrowed = 0usize;
     let mut expanded = 0usize;
     let mut failed = 0usize;
+    let mut retired = 0usize;
 
     for (agent_id, agent_works) in targets_by_agent {
-        let families: std::collections::BTreeSet<String> =
-            agent_works.iter().map(|work| work.family.clone()).collect();
-        let (specs, skipped) = match super::agent_ops::derive_agent_family_specs(
-            &state,
-            content.as_ref(),
-            &agent_id,
-            None,
-            &families,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(reason) => {
-                for work in agent_works {
-                    failed += 1;
-                    items.push(KnowledgeLockReconcileItem {
-                        work_id: work.work_id,
-                        agent_id: work.agent_id,
-                        family: work.family,
-                        from_catalog_version: work.catalog_version,
-                        to_catalog_version: active_catalog_version,
-                        action: "failed",
-                        applied: false,
-                        added_units: Vec::new(),
-                        removed_units: Vec::new(),
-                        changed_units: Vec::new(),
-                        reason: Some(reason.clone()),
-                    });
-                }
-                continue;
+        // 采集面已从当前生效目录删除的旧工作不需要再派生：直接归类 `retired`。
+        // 其余仍存在面才交给模板展开，避免已下线面的“no unit selected”混进 failed。
+        let derivable_families: std::collections::BTreeSet<String> = agent_works
+            .iter()
+            .filter(|work| content.family(&work.family).is_some())
+            .map(|work| work.family.clone())
+            .collect();
+        let (specs, skipped, derive_error) = if derivable_families.is_empty() {
+            (Default::default(), Default::default(), None)
+        } else {
+            match super::agent_ops::derive_agent_family_specs(
+                &state,
+                content.as_ref(),
+                &agent_id,
+                None,
+                &derivable_families,
+            )
+            .await
+            {
+                Ok((specs, skipped)) => (specs, skipped, None),
+                Err(reason) => (Default::default(), Default::default(), Some(reason)),
             }
         };
         let mut sequence_dirty = false;
@@ -805,6 +802,79 @@ pub async fn reconcile_knowledge_locks(
                     changed_units,
                     reason,
                 };
+            // 面已从当前生效目录删除：旧工作不可能再派生出有效 spec，统一退场。
+            if content.family(&work.family).is_none() {
+                if input.dry_run {
+                    retired += 1;
+                    items.push(item_base(
+                        "retired",
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Some(format!(
+                            "采集面 {} 已从当前生效目录（v{}）删除；应用时会自动撤回旧常驻工作",
+                            work.family, active_catalog_version
+                        )),
+                    ));
+                    continue;
+                }
+                let revoked = wist_contracts::work::StandingWork {
+                    status: "revoked".to_string(),
+                    updated_at: now.clone(),
+                    ..work.clone()
+                };
+                match state.store.save_standing_work(&revoked).await {
+                    Ok(()) => {
+                        applied += 1;
+                        retired += 1;
+                        sequence_dirty = true;
+                        log::info!(
+                            "event=StandingWorkRetired agent_id={} work_id={} family={} from_catalog_version={} active_catalog_version={} actor={actor}",
+                            work.agent_id,
+                            work.work_id,
+                            work.family,
+                            from_catalog_version,
+                            active_catalog_version
+                        );
+                        items.push(item_base(
+                            "retired",
+                            true,
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Some(format!(
+                                "采集面 {} 已从当前生效目录（v{}）删除；旧常驻工作已撤回",
+                                work.family, active_catalog_version
+                            )),
+                        ));
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        items.push(item_base(
+                            "failed",
+                            false,
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Some(format!("撤回旧工作写库失败：{err}")),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if let Some(reason) = &derive_error {
+                failed += 1;
+                items.push(item_base(
+                    "failed",
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some(reason.clone()),
+                ));
+                continue;
+            }
             let Some((new_spec, new_version)) = specs.get(&work.family) else {
                 let reason = skipped
                     .get(&work.family)
@@ -922,7 +992,7 @@ pub async fn reconcile_knowledge_locks(
     }
 
     log::info!(
-        "event=KnowledgeLocksReconciled actor={actor} active_catalog_version={active_catalog_version} dry_run={} allow_expand={} total={total} applied={applied} same={same} narrowed={narrowed} expanded={expanded} failed={failed}",
+        "event=KnowledgeLocksReconciled actor={actor} active_catalog_version={active_catalog_version} dry_run={} allow_expand={} total={total} applied={applied} same={same} narrowed={narrowed} expanded={expanded} retired={retired} failed={failed}",
         input.dry_run,
         input.allow_expand
     );
@@ -936,6 +1006,7 @@ pub async fn reconcile_knowledge_locks(
         narrowed,
         expanded,
         failed,
+        retired,
         items,
     })
     .into_response()

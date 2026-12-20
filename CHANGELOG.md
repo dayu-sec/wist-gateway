@@ -3,6 +3,22 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.91.0-alpha] - 2026-12-20
+
+**目录更新时，已删除采集面的旧常驻工作自动退场。**
+
+### 新增
+
+- `POST /api/v1/admin/knowledge/locks:reconcile` 新增 `retired` 分类：当前生效目录里已删除的采集面，
+  其旧常驻工作不再落入 `failed`，而是归类为 `retired`；预演只报告，应用时自动置为 `revoked`
+  并 bump 授权序号（Agent 下次拉取快照即停止）。
+- 对齐结果新增 `retired` 计数与 `action: "retired"` 明细；旧网关/旧客户端字段兼容。
+- 仍在目录里但暂时派生失败的面（无事实、无可用单元等）继续归为 `failed`，保留原锁不改写。
+
+### 测试
+
+- 补充已删除面退场（含无事实摘要 Agent）、已删除面与派生失败面混合、计数守恒等用例。
+
 ## [0.90.1-alpha] - 2026-12-20
 
 **镜像发布改为单一多架构 tag，不再发布单平台镜像。**

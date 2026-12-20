@@ -28268,6 +28268,232 @@ async fn knowledge_lock_reconcile_reports_undefinable_works_without_touching_the
     assert_eq!(still.plan_version, 1);
 }
 
+/// 采集面已从当前目录删除：对齐时统一归为 `retired`，apply 自动撤回旧工作并通知 Agent。
+#[tokio::test]
+async fn knowledge_lock_reconcile_retires_work_for_removed_family() {
+    let env = TestEnv::new().await;
+    let work = macos_host_metrics_work(&env).await;
+    let mut stale_host = work.clone();
+    stale_host.catalog_version = 0;
+    env.store
+        .save_standing_work(&stale_host)
+        .await
+        .expect("seed stale host work");
+    let removed = wist_contracts::work::StandingWork {
+        work_id: "work-agent-node-a-NetworkFirewall".to_string(),
+        agent_id: "agent-node-a".to_string(),
+        family: "NetworkFirewall".to_string(),
+        spec: r#"{"units":[]}"#.to_string(),
+        catalog_version: 0,
+        plan_version: 1,
+        effective_from: "2026-01-01T00:00:00Z".to_string(),
+        status: "active".to_string(),
+        grant_origin: "admin".to_string(),
+        spec_origin: "curated".to_string(),
+        updated_by: "admin".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    env.store
+        .save_standing_work(&removed)
+        .await
+        .expect("seed removed-family work");
+    let sequence_before = env
+        .store
+        .work_sequence("agent-node-a")
+        .await
+        .expect("work sequence");
+
+    // 预演：报告 retired，不写库。
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": true })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["retired"], 1, "{body}");
+    assert_eq!(body["failed"], 0, "{body}");
+    assert_eq!(body["applied"], 0, "{body}");
+    let retired_item = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["work_id"] == removed.work_id)
+        .expect("retired item");
+    assert_eq!(retired_item["action"], "retired");
+    assert_eq!(retired_item["applied"], false);
+    assert!(
+        retired_item["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("删除"),
+        "{body}"
+    );
+    let still = env
+        .store
+        .get_standing_work(&removed.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(still.status, "active");
+
+    // 应用：旧工作被自动撤回，bump 授权序号（Agent 下次拉快照就停止它）。
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": false })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["retired"], 1, "{body}");
+    assert_eq!(body["applied"], 2, "{body}");
+    assert_eq!(body["failed"], 0, "{body}");
+    assert_eq!(body["same"], 1, "{body}");
+    // 分类计数守恒：same + narrowed + expanded + retired + failed == total。
+    let total = body["total"].as_u64().expect("total");
+    let sum = ["same", "narrowed", "expanded", "retired", "failed"]
+        .iter()
+        .map(|key| body[*key].as_u64().expect(key))
+        .sum::<u64>();
+    assert_eq!(sum, total, "{body}");
+    let retired_item = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["work_id"] == removed.work_id)
+        .expect("retired item");
+    assert_eq!(retired_item["action"], "retired");
+    assert_eq!(retired_item["applied"], true);
+    let after = env
+        .store
+        .get_standing_work(&removed.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(after.status, "revoked");
+    assert!(
+        env.store
+            .work_sequence("agent-node-a")
+            .await
+            .expect("work sequence")
+            > sequence_before,
+        "旧工作退场必须 bump 授权序号"
+    );
+
+    // 幂等：退场后的工作不再出现在旧锁里。
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": true })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 0, "{body}");
+    assert_eq!(body["retired"], 0, "{body}");
+}
+
+/// 已删除面的旧工作退场不依赖事实/平台：没有事实摘要的 Agent 也要能退场。
+#[tokio::test]
+async fn knowledge_lock_reconcile_retires_removed_family_without_facts() {
+    let env = TestEnv::new().await;
+    let removed = wist_contracts::work::StandingWork {
+        work_id: "work-agent-missing-NetworkFirewall".to_string(),
+        agent_id: "agent-missing".to_string(),
+        family: "NetworkFirewall".to_string(),
+        spec: r#"{"units":[]}"#.to_string(),
+        catalog_version: 0,
+        plan_version: 1,
+        effective_from: "2026-01-01T00:00:00Z".to_string(),
+        status: "active".to_string(),
+        grant_origin: "admin".to_string(),
+        spec_origin: "curated".to_string(),
+        updated_by: "admin".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    env.store
+        .save_standing_work(&removed)
+        .await
+        .expect("seed removed-family work");
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": true })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["retired"], 1, "{body}");
+    assert_eq!(body["failed"], 0, "{body}");
+    assert_eq!(body["items"][0]["action"], "retired");
+    assert_eq!(body["items"][0]["applied"], false);
+
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": false })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["retired"], 1, "{body}");
+    assert_eq!(body["failed"], 0, "{body}");
+    assert_eq!(body["applied"], 1, "{body}");
+    let after = env
+        .store
+        .get_standing_work(&removed.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(after.status, "revoked");
+}
+
+/// 已删除面与仍在目录但派不出来的面混在同机时：前者退场、后者保留 failed。
+#[tokio::test]
+async fn knowledge_lock_reconcile_mixes_retired_and_failed_works() {
+    let env = TestEnv::new().await;
+    let _ = a_classified_macos_agent(&env).await;
+    let seed = |work_id: &str, family: &str| wist_contracts::work::StandingWork {
+        work_id: work_id.to_string(),
+        agent_id: "agent-node-a".to_string(),
+        family: family.to_string(),
+        spec: r#"{"units":[]}"#.to_string(),
+        catalog_version: 0,
+        plan_version: 1,
+        effective_from: "2026-01-01T00:00:00Z".to_string(),
+        status: "active".to_string(),
+        grant_origin: "admin".to_string(),
+        spec_origin: "curated".to_string(),
+        updated_by: "admin".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    let removed = seed("work-agent-node-a-NetworkFirewall", "NetworkFirewall");
+    let underivable = seed("work-agent-node-a-ApplicationLog", "ApplicationLog");
+    env.store
+        .save_standing_work(&removed)
+        .await
+        .expect("seed removed work");
+    env.store
+        .save_standing_work(&underivable)
+        .await
+        .expect("seed underivable work");
+
+    let response = post_lock_reconcile(&env, &serde_json::json!({ "dry_run": false })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 2, "{body}");
+    assert_eq!(body["retired"], 1, "{body}");
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["applied"], 1, "{body}");
+    let items = body["items"].as_array().expect("items");
+    let retired_item = items
+        .iter()
+        .find(|item| item["work_id"] == removed.work_id)
+        .expect("removed item");
+    assert_eq!(retired_item["action"], "retired");
+    assert_eq!(retired_item["applied"], true);
+    let failed_item = items
+        .iter()
+        .find(|item| item["work_id"] == underivable.work_id)
+        .expect("underivable item");
+    assert_eq!(failed_item["action"], "failed");
+    assert_eq!(failed_item["applied"], false);
+
+    let removed_after = env
+        .store
+        .get_standing_work(&removed.work_id)
+        .await
+        .expect("read removed")
+        .expect("removed row");
+    assert_eq!(removed_after.status, "revoked");
+    let underivable_after = env
+        .store
+        .get_standing_work(&underivable.work_id)
+        .await
+        .expect("read underivable")
+        .expect("underivable row");
+    assert_eq!(underivable_after.status, "active");
+    assert_eq!(underivable_after.catalog_version, 0);
+}
+
 /// 给 spec 追加一个旧单元（构造「旧 spec 是超集」的场景）。
 fn append_legacy_unit(spec: &str, unit_id: &str) -> String {
     let mut value: serde_json::Value = serde_json::from_str(spec).expect("parse spec json");
