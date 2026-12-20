@@ -176,6 +176,10 @@ mod tests {
             &[],
         );
         assert_eq!(musl, "x86_64-unknown-linux-musl");
+        // Windows 制品是 zip：安装包页的一键填充也要能认出它（平台从资产名解析）。
+        let (_, windows) =
+            read_package_identity("wist-agentd-v0.74.0-alpha-x86_64-pc-windows-msvc.zip", &[]);
+        assert_eq!(windows, "x86_64-pc-windows-msvc");
         // 非制品（如 .sha256 清单）：读不出平台。
         let (_, none) = read_package_identity("wist-agentd-0.2.1-alpha.sha256", &[]);
         assert!(none.is_empty());
