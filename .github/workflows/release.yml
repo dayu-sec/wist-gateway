@@ -103,45 +103,33 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # 2. 用 Linux 二进制打包并推送**单平台**镜像（每架构一个 job，并行）
+  # 2. 用 Linux 二进制构建并推送多架构镜像（单一 manifest list）
   #
-  # 为什么不 `--platform linux/amd64,linux/arm64` 一次构建（Prometheus 官方发布流水线
-  # 也是拆开做的：每架构 build+push，最后 `docker buildx imagetools create` 合并）：
-  #   · 单次多平台构建是**串行**的，两个架构一个接一个；
-  #   · build context 里要同时放两份二进制（~50MB），一次传给 builder；
-  #   · 一个架构失败会拖死整条链；拆开 + `fail-fast: false` 时另一份照常产出。
-  # manifest list 由下面的 `manifest` job 合并。
+  # 直接产出多架构 tag（`:<ref>`，稳定版另加 `:latest`），**不再发布 `-amd64` / `-arm64`
+  # 单平台 tag**。Dockerfile 没有 `RUN`（distroless 自带运行时依赖），不需要 QEMU，
+  # BuildKit 可一次组装两平台的 manifest list。
   docker:
     needs: [build-binaries, test]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            platform: linux/amd64
-            target: x86_64-unknown-linux-gnu
-          - arch: arm64
-            platform: linux/arm64
-            target: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v8
         with:
-          name: wist-gateway-${{ matrix.target }}
+          pattern: wist-gateway-*-unknown-linux-gnu
           path: staged
+          merge-multiple: true
 
-      - name: Stage binary for docker build
+      - name: Stage binaries for docker build
         run: |
-          mkdir -p "docker/${{ matrix.arch }}"
-          tar -xzf "staged/wist-gateway-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C "docker/${{ matrix.arch }}"
-          ls -R "docker/${{ matrix.arch }}"
+          mkdir -p docker/amd64 docker/arm64
+          tar -xzf "staged/wist-gateway-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz" -C docker/amd64
+          tar -xzf "staged/wist-gateway-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz" -C docker/arm64
+          ls -R docker/amd64 docker/arm64
 
-      # 不需要 QEMU：Dockerfile 里没有任何 `RUN`（distroless 自带运行时依赖）。
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -150,13 +138,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 单平台 tag 带架构后缀（`:v0.40.9-alpha-amd64`）；最终 tag 由 manifest job 合并出来。
       - name: Compute image tags
         id: meta
         run: |
-          printf 'tags<<__EOF__\n%s\n__EOF__\n' \
-            "ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}" \
-            >> "$GITHUB_OUTPUT"
+          # 预发布 tag（`-alpha` / `-beta` / `-rc`）**不覆盖 :latest**：
+          # 否则 :latest 会指向预发布产物。注意 on.push.tags 的 `v*.*.*`
+          # 也会匹配 `v0.1.3-alpha`，不能指望触发条件区分。
+          tags="ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
+          case "${{ github.ref_name }}" in
+            *-*) ;;
+            *) tags="$(printf '%s\n%s' "$tags" "ghcr.io/${{ github.repository }}:latest")" ;;
+          esac
+          printf 'tags<<__EOF__\n%s\n__EOF__\n' "$tags" >> "$GITHUB_OUTPUT"
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -164,54 +157,12 @@ jobs:
           context: docker
           push: true
           tags: ${{ steps.meta.outputs.tags }}
-          platforms: ${{ matrix.platform }}
-          # 关掉 provenance：合并 manifest 时它只会多出 `unknown/unknown` 条目。
+          platforms: linux/amd64,linux/arm64
+          # 关掉 provenance：否则 manifest list 会多出 `unknown/unknown` 条目。
           provenance: false
-          # `mode=min`（默认）：单镜像就三层，`max` 会把基础镜像层也导出到 gha cache，
-          # 官方文档里那种 `preparing build cache for export … maximum timeout reached`
-          # 就是这么撞出来的。按架构分 scope，避免两个 job 互相覆盖。
-          cache-from: type=gha,scope=wist-gateway-${{ matrix.arch }}
-          cache-to: type=gha,mode=min,scope=wist-gateway-${{ matrix.arch }}
-
-  # 3. 把两个单平台镜像合并成 manifest list（最终 tag / latest 在这里产生）
-  manifest:
-    name: Merge manifest list
-    needs: [docker]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create manifest lists
-        run: |
-          set -euo pipefail
-          ref="${{ github.ref_name }}"
-
-          merge() {
-            local repo="$1"
-            docker buildx imagetools create -t "${repo}:${ref}" \
-              "${repo}:${ref}-amd64" "${repo}:${ref}-arm64"
-            # 预发布 tag（`-alpha` / `-beta` / `-rc`）**不覆盖 :latest**：
-            # 否则 :latest 会指向预发布产物。注意 on.push.tags 的 `v*.*.*`
-            # 也会匹配 `v0.1.3-alpha`，不能指望触发条件区分。
-            case "${ref}" in
-              *-*) ;;
-              *)
-                docker buildx imagetools create -t "${repo}:latest" \
-                  "${repo}:${ref}-amd64" "${repo}:${ref}-arm64"
-                ;;
-            esac
-          }
-
-          merge "ghcr.io/${{ github.repository }}"
+          # `mode=min`（默认）：单镜像就三层，`max` 会把基础镜像层也导出到 gha cache。
+          cache-from: type=gha,scope=wist-gateway
+          cache-to: type=gha,mode=min,scope=wist-gateway
 
   # 4. 发布 tarball 到 GitHub Release
   release:
