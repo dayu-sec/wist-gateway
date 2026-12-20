@@ -3,6 +3,17 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.90.1-alpha] - 2026-12-20
+
+**镜像发布改为单一多架构 tag，不再发布单平台镜像。**
+
+### 变更
+
+- Release workflow 合并 `docker` 与 `manifest` 两个 job：一次 Buildx 多架构构建直接产出
+  `ghcr.io/dayu-sec/wist-gateway:<版本>`（稳定版另加 `:latest`）。
+- 不再推送 `-amd64` / `-arm64` 单平台 tag；`linux/amd64` 与 `linux/arm64` 只在多架构
+  manifest list 内提供。
+
 ## [0.90.0-alpha] - 2026-12-20
 
 **采集面词表清理：删除空转与重复面，精简目录单元。**
