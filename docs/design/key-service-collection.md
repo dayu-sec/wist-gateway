@@ -298,7 +298,7 @@ agent 离线、网关重启、文件轮转都不计数，否则一次抖动会�
 与「永远采不到」相矛盾。所以页面不展示 `intent`，改用派生的 `collectable`：
 
 ```
-collectable = family_for_service_type(type).is_some()
+collectable = service_faces.has_collectable_face(type)
            && (!endpoints.is_empty() || container_id.is_some())
 exposure    = published（有宿主端点）/ container（无宿主端口，有容器身份）/ internal（都没有）
 ```
@@ -322,7 +322,7 @@ exposure    = published（有宿主端点）/ container（无宿主端口，有�
 | `未采 · 无采集面` | 该类型暂无探针（draft） |
 | `未采 · 采不到（无宿主端口，也不是容器）` | 真采不到 |
 
-探针清单仍然只在 `family_for_service_type` 一处维护，前端不复制。
+服务类型→面清单现在只在 `wist-software-kb` 的 `service-faces.toml` 一处维护（网关装载为 `ServiceFacesTable`，D4 已落），前端不复制。
 
 ### 6.5.2 实例级授权例外（`grants.json`）
 
