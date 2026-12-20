@@ -3,6 +3,16 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.91.1-alpha] - 2026-12-20
+
+**采集日志记录的来源（family / unit）口径同步。**
+
+### 变更
+
+- `AgentLogRecord` 注释同步 P1 契约口径：`family` / `unit` 按采集产物必填处理，
+  空串只可能来自旧落盘记录（`#[serde(default)]` 兼容读取）。
+- 依赖锁同步 `wist-contracts 0.23.1`（旧报文仍兼容读取）。
+
 ## [0.91.0-alpha] - 2026-12-20
 
 **目录更新时，已删除采集面的旧常驻工作自动退场。**

@@ -65,7 +65,9 @@ pub struct AgentLogRecord {
     ///
     /// 为什么要有它：正文规则未就绪时 `category` 恒为泛化的 `agent.log`，
     /// 于是“这条来自哪个面”在数据里没有位置 —— 两个面一起跑就分不出来。
-    /// 空串 = 不是平台派活来的（本机运维手工配置的输入）。
+    ///
+    /// 采集产物必须非空（`TelemetryRecord::validate_origin`，D8 配套）；
+    /// 空串只可能来自旧落盘记录（`#[serde(default)]` 兼容读取）。
     #[serde(default)]
     pub family: String,
     #[serde(default)]
