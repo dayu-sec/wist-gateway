@@ -5,7 +5,7 @@
 //! `wist-design/scripts/check-collection-surfaces.sh` 钉住（改 profile 必须同步）。
 //!
 //! 服务实例的两类面：
-//!   * `log_faces`  —— 服务自己的日志面（DatabaseService / NetworkService …）；
+//!   * `log_faces`  —— 服务自己的日志面（DatabaseService …）；
 //!   * `metric_faces` —— 服务自己的指标面（DatabaseMetrics / MessageQueueMetrics …）。
 //! 载体面（容器日志/指标）由运行方式在消费方派生，不在本表。
 //! 自动开面目前只消费 `metric_faces`（保持既有行为与探针范围）；`log_faces` 先用于展示。
@@ -163,7 +163,7 @@ mod tests {
     fn the_checked_in_projection_maps_databases_and_kafka() {
         let path = crate::test_support::knowledge_file("service-faces.toml");
         let table = load_optional(&path).expect("load").expect("present");
-        assert_eq!(table.catalog_version, Some(39));
+        assert_eq!(table.catalog_version, Some(42));
         assert_eq!(
             table.metric_faces_for("postgres"),
             vec!["DatabaseMetrics".to_string()]

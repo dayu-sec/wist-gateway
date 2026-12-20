@@ -3,6 +3,21 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.90.0-alpha] - 2026-12-20
+
+**采集面词表清理：删除空转与重复面，精简目录单元。**
+
+### 变更
+
+- 采集面闭集由 27 个精简为 19 个：删除 `MiscSystem`、`NetworkService`、`NetworkFirewall`、
+  `PrivacyTcc`、`GatekeeperQuarantine`、`DevToolchain`、`ComputeWorkload`、`BackupJob`；
+  对应单元一并下线。
+- 知识库激活时的追加式校验：同时从模型 / 网关闭集退场的面允许删除；从未可采（全 draft）
+  的面也允许一次性删除；仍在闭集内却被误删的面继续拒绝。
+- 服务面映射与敏感度策略的 `catalog_version` 跟随知识库更新。
+- 采集面展示与测试夹具同步新词表；`CrashPanic` / `KernelSystem` / `RebootPower` 归属拆分
+  （非 systemd 的 dmesg panic 兜底单元）见知识库 0.23.0。
+
 ## [0.89.0-alpha] - 2026-12-20
 
 **采集敏感度 v3 物化与采集结果/授权模型收尾（D5/D6/D9/D10）。**

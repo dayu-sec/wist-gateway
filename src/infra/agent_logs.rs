@@ -61,7 +61,7 @@ impl Default for LogRetention {
 pub struct AgentLogRecord {
     /// 上送该记录的 Agent（帧信封 `agent`；接入时已核对过登记表）。
     pub agent_id: String,
-    /// **采集面**（闭集，如 `NetworkFirewall`）与**目录单元 id**（如 `mac-network-wifi`）。
+    /// **采集面**（闭集，如 `TrafficInspection`）与**目录单元 id**（如 `linux-suricata-eve`）。
     ///
     /// 为什么要有它：正文规则未就绪时 `category` 恒为泛化的 `agent.log`，
     /// 于是“这条来自哪个面”在数据里没有位置 —— 两个面一起跑就分不出来。
@@ -419,10 +419,10 @@ mod tests {
         let mut launchd = record("agent-a", 1, "from launchd");
         launchd.family = "ServiceLifecycle".to_string();
         launchd.unit = "mac-launchd-service".to_string();
-        let mut wifi = record("agent-a", 2, "from wifi");
-        wifi.family = "NetworkFirewall".to_string();
-        wifi.unit = "mac-network-wifi".to_string();
-        file.append(&[launchd, wifi]).expect("append");
+        let mut eve = record("agent-a", 2, "from eve");
+        eve.family = "TrafficInspection".to_string();
+        eve.unit = "linux-suricata-eve".to_string();
+        file.append(&[launchd, eve]).expect("append");
 
         let tail = file.tail(None, Some("ServiceLifecycle"), 10).expect("tail");
         assert_eq!(tail.records.len(), 1);

@@ -1385,7 +1385,7 @@ mod tests {
         let face_table = test_faces();
 
         // redis 只有日志面（DatabaseService，就绪）→ 可采；
-        // nginx 的 NetworkService 目前是 draft → 不可采（与 `/hosts/{id}/faces` 同口径）。
+        // nginx 没有服务日志面 → 不可采（与 `/hosts/{id}/faces` 同口径）。
         let mut redis = record(Some("redis"), "127.0.0.1", 6379);
         redis.service.service_type = "redis".to_string();
         redis.service.key = "host-a::redis::6379".to_string();

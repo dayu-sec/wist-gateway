@@ -349,7 +349,7 @@ exposure    = published（有宿主端点）/ container（无宿主端口，有�
 | postgres / mysql / doris | `DatabaseMetrics` | 知识库单元 `active`；端点由 agentd 自探 |
 | kafka | `MessageQueueMetrics` | 同上 |
 | redis / mongodb / rabbitmq / nats / pulsar / clickhouse / oracle … | — | 暂无探针：`granted + off` |
-| nginx / httpd / caddy / haproxy / envoy … | —（以后是 `NetworkService`） | 日志面目前是 `draft`，转 `active` 后加一行映射即可 |
+| nginx / httpd / caddy / haproxy / envoy … | — | 暂无服务日志面（原 `NetworkService` 面已删除） |
 
 下发的三条命令：
 

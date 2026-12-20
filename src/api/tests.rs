@@ -4885,7 +4885,7 @@ async fn the_collection_family_travels_with_the_record_and_can_be_filtered_on() 
     enroll_agent_credential(&env).await;
     for (family, unit, raw) in [
         ("ServiceLifecycle", "mac-launchd-service", "from launchd"),
-        ("NetworkFirewall", "mac-network-wifi", "from wifi"),
+        ("TrafficInspection", "linux-suricata-eve", "from eve"),
     ] {
         let response = post_logs_to_ingest_router(
             &env,
@@ -4901,12 +4901,12 @@ async fn the_collection_family_travels_with_the_record_and_can_be_filtered_on() 
     assert_eq!(stored[0].unit, "mac-launchd-service");
 
     let body: serde_json::Value =
-        decode_json_response(get_admin(&env, "/api/v1/admin/logs?family=NetworkFirewall").await)
+        decode_json_response(get_admin(&env, "/api/v1/admin/logs?family=TrafficInspection").await)
             .await;
     let logs = body["logs"].as_array().expect("logs");
     assert_eq!(logs.len(), 1, "{body}");
-    assert_eq!(logs[0]["raw"], "from wifi");
-    assert_eq!(logs[0]["unit"], "mac-network-wifi");
+    assert_eq!(logs[0]["raw"], "from eve");
+    assert_eq!(logs[0]["unit"], "linux-suricata-eve");
 }
 
 #[tokio::test]
@@ -20835,7 +20835,7 @@ async fn key_services_list_filters_and_counts_instances() {
     assert_eq!(postgres["exposure"], "published");
     // 有探针 + 宿主可达 → 可采集。
     assert_eq!(postgres["collectable"], true);
-    // nginx 目前没有采集面（NetworkService 还是 draft）：有端点也不可采。
+    // nginx 目前没有服务日志面：有端点也不可采。
     let nginx = services
         .iter()
         .find(|service| service["service_type"] == "nginx")

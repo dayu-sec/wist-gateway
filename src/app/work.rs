@@ -1494,12 +1494,12 @@ kind = "MetricInterval"
 target = "15s"
 
 [[units]]
-unit_id = "mac-tcc"
-family = "PrivacyTcc"
+unit_id = "mac-software"
+family = "SoftwareChange"
 capability = "collect_logs"
 platform = "macos"
 match = ""
-rule_ref = "macos/tcc"
+rule_ref = "macos/software"
 requires_privilege = "fda"
 status = "active"
 
@@ -1508,11 +1508,11 @@ status = "active"
 # 由 agentd 如实报成 unsupported，不影响这个面能被派下去。
 [[units.sources]]
 kind = "UnifiedLogPredicate"
-target = "subsystem == tccd"
+target = "subsystem == softwareupdated"
 
 [[units.sources]]
 kind = "FileGlob"
-target = "/var/log/tcc.log"
+target = "/var/log/software.log"
 
 [[units]]
 unit_id = "linux-metrics"
@@ -1542,19 +1542,7 @@ status = "active"
 kind = "FileGlob"
 target = "/var/log/postgresql.log"
 
-[[units]]
-unit_id = "linux-compute-draft"
-family = "ComputeWorkload"
-capability = "collect_logs"
-platform = "linux"
-match = ""
-rule_ref = ""
-requires_privilege = "none"
-status = "draft"
 
-[[units.sources]]
-kind = "FileGlob"
-target = "/var/log/slurm/*"
 "#;
 
     const PACKS: &str = r#"
@@ -1569,11 +1557,11 @@ catalog_version = 1
 status = "active"
 
 [[pack]]
-pack_id = "macos-privacy"
+pack_id = "macos-software"
 platform = "macos"
 kind = "Feature"
-families = ["PrivacyTcc"]
-unit_refs = ["mac-tcc"]
+families = ["SoftwareChange"]
+unit_refs = ["mac-software"]
 catalog_version = 1
 status = "active"
 
@@ -1586,14 +1574,6 @@ unit_refs = ["linux-metrics"]
 catalog_version = 1
 status = "active"
 
-[[pack]]
-pack_id = "linux-compute"
-platform = "linux"
-kind = "Feature"
-families = ["ComputeWorkload"]
-unit_refs = ["linux-compute-draft"]
-catalog_version = 1
-status = "draft"
 
 [[pack]]
 pack_id = "linux-datastore"
@@ -1611,7 +1591,7 @@ status = "active"
 template_id = "macos-daily"
 machine_class = "MacDaily"
 platform = "macos"
-pack_refs = ["macos-base", "macos-privacy"]
+pack_refs = ["macos-base", "macos-software"]
 catalog_version = 1
 template_version = 1
 status = "active"
@@ -1673,20 +1653,20 @@ status = "active"
 
     #[test]
     fn a_platform_specific_family_is_not_grantable_on_the_other_platform() {
-        // PrivacyTcc 是 macOS 专有面。对一台 Linux 机器报「采集未就绪」是把
-        // 「不适用」说成了「没准备好」，会把人引向错误的下一步。
+        // DatabaseService 仅 Linux 单元（旧包回落词表把 macOS 之外的平台判成不适用）。
+        // 对一台 macOS 报「采集未就绪」是把「不适用」说成了「没准备好」。
         let content = content();
-        let err = check_family_grantable(&content, "PrivacyTcc", "linux").unwrap_err();
+        let err = check_family_grantable(&content, "DatabaseService", "macos").unwrap_err();
         assert!(matches!(err, WorkRejection::BadRequest(_)));
-        assert!(err.message().contains("does not apply to platform linux"));
+        assert!(err.message().contains("does not apply to platform macos"));
 
-        assert!(check_family_grantable(&content, "PrivacyTcc", "macos").is_ok());
+        assert!(check_family_grantable(&content, "DatabaseService", "linux").is_ok());
     }
 
     #[test]
     fn a_family_without_active_units_is_blocked_as_collect_not_ready() {
         let content = content();
-        let err = check_family_grantable(&content, "ComputeWorkload", "linux").unwrap_err();
+        let err = check_family_grantable(&content, "InternalFlow", "linux").unwrap_err();
         assert!(matches!(err, WorkRejection::Conflict(_)));
         assert!(err.message().contains("collect_not_ready"));
     }
@@ -1838,7 +1818,8 @@ status = "active"
         assert!(err.message().contains("not in the collection catalog"));
 
         // 单元存在但属于别的面：也得报错，不能默默收下。
-        let err = validate_spec(&content, "macos", "HostMetrics", "mac-tcc", None).unwrap_err();
+        let err =
+            validate_spec(&content, "macos", "HostMetrics", "mac-software", None).unwrap_err();
         assert!(err.message().contains("not to HostMetrics on macos"));
 
         // 空 spec：交给调用方去走「按事实展开」那条路。
@@ -1850,14 +1831,14 @@ status = "active"
 
     #[test]
     fn an_absent_explicit_path_is_not_dispatched() {
-        // tcc 单元还有一条 UnifiedLogPredicate；文件被确认不存在时只裁掉文件来源。
+        // mac-software 还有一条 UnifiedLogPredicate；文件被确认不存在时只裁掉文件来源。
         let content = content();
         let (spec, _) = derive_spec(
             &content,
             "MacDaily",
             "macos",
-            "PrivacyTcc",
-            &facts_with_paths("macos", &[], &["/var/log/tcc.log"], &[]),
+            "SoftwareChange",
+            &facts_with_paths("macos", &[], &["/var/log/software.log"], &[]),
             None,
         )
         .unwrap();
@@ -2609,7 +2590,7 @@ status = "active"
             "k8s 节点上 docker 单元不应该再命中：{spec:?}"
         );
 
-        // 没有 docker 目录 → 该单元不派（`linux-compute-workload` 仍是 draft）。
+        // 没有 docker 目录 → 该单元不派（match 不成立）。
         let absent = facts_with_paths(
             "linux",
             &["postgresql"],
@@ -2657,41 +2638,6 @@ status = "active"
         assert_eq!(
             containers.selected_units,
             vec!["linux-docker-container-stdout".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_ready_family_does_not_dispatch_its_draft_units() {
-        // 面就绪（至少一条 active）不等于面里每个单元都已就绪。
-        // 容器面（`ContainerWorkload`）有两条 active 单元；作业/加速卡面（`ComputeWorkload`）
-        // 只剩 draft 的 slurm/nvidia 单元 —— 后者即使 `match` 命中也不能派
-        // （否则会派下 agentd 不保证能执行的来源）。
-        let content = real_content();
-        let facts = facts_with_paths(
-            "linux",
-            &["slurm", "kubelet"],
-            &["/var/log/containers"],
-            &["/var/log/containers"],
-        );
-        let expansion = content
-            .expand("linux-host", &facts, Default::default())
-            .expect("expand");
-        let containers = expansion
-            .works
-            .iter()
-            .find(|work| work.family == "ContainerWorkload")
-            .expect("ContainerWorkload work");
-        assert_eq!(
-            containers.selected_units,
-            vec!["linux-container-stdout".to_string()]
-        );
-        // slurm 装了、kubelet 也跑了（`match` 命中），但单元还是 draft。
-        assert!(
-            expansion.excluded_units.iter().any(|unit| {
-                unit.unit_id == "linux-compute-workload" && unit.reason_code == "collect_not_ready"
-            }),
-            "{:?}",
-            expansion.excluded_units
         );
     }
 
@@ -2782,10 +2728,15 @@ status = "active"
             &[
                 "/var/log/dpkg.log",
                 "/var/log/apt/history.log",
+                "/var/log/alternatives.log",
                 "/var/log/dnf.log",
                 "/var/log/yum.log",
             ],
-            &["/var/log/dpkg.log", "/var/log/apt/history.log"],
+            &[
+                "/var/log/dpkg.log",
+                "/var/log/apt/history.log",
+                "/var/log/alternatives.log",
+            ],
         );
         let (spec, _) = derive_spec(
             &content,
@@ -2804,7 +2755,11 @@ status = "active"
             .collect();
         assert_eq!(
             targets,
-            vec!["/var/log/dpkg.log", "/var/log/apt/history.log"]
+            vec![
+                "/var/log/dpkg.log",
+                "/var/log/apt/history.log",
+                "/var/log/alternatives.log"
+            ]
         );
     }
 

@@ -246,10 +246,11 @@ mod tests {
                 "{service_type}"
             );
         }
-        // 有日志面的类型在页面上仍可能「可采」；只有两者都没有（或引用了 draft 面）
-        // 才判不可采。ready 判定由调用方传入（见 `has_ready_collectable_face`）。
+        // 有日志面的类型在页面上仍可能「可采」；两者都没有（或日志面已删除）判不可采。
+        // ready 判定由调用方传入（见 `has_ready_collectable_face`）。
         assert!(faces.has_collectable_face("redis"));
-        assert!(faces.has_collectable_face("nginx"));
+        // `NetworkService` 面删除后，nginx 暂无服务日志面。
+        assert!(!faces.has_collectable_face("nginx"));
         assert!(!faces.has_collectable_face("rabbitmq"));
         assert!(!faces.has_collectable_face("mongodb"));
     }

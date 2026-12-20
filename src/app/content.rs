@@ -50,24 +50,15 @@ pub const FAMILIES: &[&str] = &[
     "SoftwareChange",
     "ServiceLifecycle",
     "CrashPanic",
-    "NetworkFirewall",
     "RebootPower",
-    "MiscSystem",
     "HostMetrics",
-    "PrivacyTcc",
-    "GatekeeperQuarantine",
-    "DevToolchain",
     "KernelSystem",
     "DatabaseService",
     "StorageHealth",
     "ContainerWorkload",
-    "ComputeWorkload",
-    "BackupJob",
-    "NetworkService",
     "TrafficInspection",
-    // 主机流记录（五元组窗口聚合）。与 `TrafficInspection`（IDS 事件）、`NetworkFirewall`
-    //（规则快照/拦截事件）两回事：这一面回答「和谁、哪个端口、多大量」，
-    // 不是「被拦了什么」。载体是 Linux 的 tc + eBPF。
+    // 主机流记录（五元组窗口聚合）。与 `TrafficInspection`（IDS 事件）两回事：
+    // 这一面回答「和谁、哪个端口、多大量」。载体是 Linux 的 tc + eBPF。
     "NetworkFlow",
     // 内网关注流（D7：常驻 WatchFlow 规则命中；与 NetworkFlow 共用内核，控制形态分开）。
     "InternalFlow",
@@ -83,21 +74,18 @@ pub const FAMILIES: &[&str] = &[
     // 应用日志：Windows 有 curated 知识库单元 `windows-evtlog-application`；Linux/macOS
     // （及可选 Windows）的自定义目录由管理 API 按主机配置，物化为 `host_config` 单元
     // `application-log-<source_id>`（D8）。描述“业务应用自己的日志”，
-    // 与 `MiscSystem`（系统杂项）量级/保留期/消费者都不同，所以单开一面。
+    // 与系统日志类面量级/保留期/消费者都不同，所以单开一面。
     "ApplicationLog",
 ];
 /// 只在 macOS 出现的面（照 `families.mju` 的分类）。**仅用于旧包回落**：
 /// 带 `[[families]]` 的包按词表里的 `platforms` 判，不看这里。
-const MACOS_ONLY_FAMILIES: &[&str] = &["PrivacyTcc", "GatekeeperQuarantine", "DevToolchain"];
+const MACOS_ONLY_FAMILIES: &[&str] = &[];
 /// 只在 Linux 出现的面（同样仅用于旧包回落）。
 const LINUX_ONLY_FAMILIES: &[&str] = &[
     "KernelSystem",
     "DatabaseService",
     "StorageHealth",
     "ContainerWorkload",
-    "ComputeWorkload",
-    "BackupJob",
-    "NetworkService",
     "TrafficInspection",
     // 主机流记录：首版载体是 Linux 的 tc + eBPF（macOS 侧无此载体）。
     "NetworkFlow",
@@ -1567,18 +1555,35 @@ pub fn baseline_machine_class(platform: &str) -> Option<&'static str> {
     }
 }
 
-/// 词表**追加式**校验：新词表不得删除旧面。
+/// 词表**追加式**校验：新词表不得删除已生效的旧面。
 ///
 /// 改名在值集上等同于「删旧名 + 加新名」，因此只能验「删」——但这已经能挡住两类真实错误：
 /// 手滑删掉一条，或把改名当成无害修改。返回被删掉的面（供报错直接列出）。
+///
+/// 例外：
+///   * 旧包里**从未可采**的面（没有任何 `active` 单元）允许一次性删除 —— 它从未被派过活、
+///     不会有对应数据；确认过无历史数据的清理不必为全 draft 的面保留空壳。
+///   * 已经从网关闭集 [`FAMILIES`]（即模型闭集）退场的面允许删除 —— 删面本来就要同时改
+///     模型与网关闭集；「仍写进闭集、却从知识库里消失」才是误删，依旧会被拒。
 ///
 /// 回滚不走这里（`activate` 的 `reason = rollback` 是有意的旧版落地，见 `knowledge_ops`）。
 pub fn check_vocabulary_append_only(old: &ContentSet, new: &ContentSet) -> Result<(), Vec<String>> {
     let removed: Vec<String> = old
         .families
         .keys()
-        .filter(|id| !new.families.contains_key(*id))
-        .cloned()
+        .filter_map(|id| {
+            if new.families.contains_key(id) {
+                return None;
+            }
+            if !FAMILIES.contains(&id.as_str()) {
+                return None;
+            }
+            let was_active = old
+                .units
+                .values()
+                .any(|unit| unit.family.as_str() == id.as_str() && unit.collect_ready());
+            was_active.then(|| id.clone())
+        })
         .collect();
     if removed.is_empty() {
         Ok(())
@@ -1786,8 +1791,8 @@ impl ContentSet {
     ///
     /// 用来回答“一台新机器开箱该采什么”：基线 = 策展已经认定的「主机普遍能力」。
     ///
-    /// 服务面（`DatabaseMetrics` / `DatabaseService` / `MessageQueueMetrics` /
-    /// `NetworkService`）都在 Feature 包里，因此**不会**被自动开通 —— 这条边界由
+    /// 服务面（`DatabaseMetrics` / `DatabaseService` / `MessageQueueMetrics`）
+    /// 都在 Feature 包里，因此**不会**被自动开通 —— 这条边界由
     /// 内容结构保证，不靠代码里的黑名单（策展要把某个面提成基线，那是有意的决定）。
     pub fn baseline_families(&self, platform: &str) -> BTreeSet<String> {
         let mut families = BTreeSet::new();
@@ -2846,20 +2851,41 @@ target = "/var/log/x.log"
         assert!(err.to_string().contains("unknown family"));
     }
 
-    /// 词表只增：删掉一个面要报出来（改名在值集上就是「删 + 增」）。
+    /// 词表只增：删掉一个仍在闭集、且有 active 单元的面要报出来。
     #[test]
     fn the_vocabulary_is_append_only() {
-        let old = content_with_families(&["Alpha", "Beta"]);
-        let same = content_with_families(&["Alpha", "Beta"]);
-        let added = content_with_families(&["Alpha", "Beta", "Gamma"]);
-        let removed = content_with_families(&["Alpha"]);
+        let old = content_with_families(&["LoginSession", "CrashPanic"]);
+        let same = content_with_families(&["LoginSession", "CrashPanic"]);
+        let added = content_with_families(&["LoginSession", "CrashPanic", "RebootPower"]);
+        let removed = content_with_families(&["LoginSession"]);
 
         assert!(check_vocabulary_append_only(&old, &same).is_ok());
         assert!(check_vocabulary_append_only(&old, &added).is_ok());
         assert_eq!(
             check_vocabulary_append_only(&old, &removed),
-            Err(vec!["Beta".to_string()])
+            Err(vec!["CrashPanic".to_string()])
         );
+    }
+
+    /// 从未可采（全 draft）的面没有历史数据，允许一次性删除。
+    #[test]
+    fn deleting_a_never_ready_family_is_allowed() {
+        let mut old = content_with_families(&["LoginSession", "CrashPanic"]);
+        for unit in old.units.values_mut() {
+            if unit.family == "CrashPanic" {
+                unit.status = "draft".to_string();
+            }
+        }
+        let new = content_with_families(&["LoginSession"]);
+        assert_eq!(check_vocabulary_append_only(&old, &new), Ok(()));
+    }
+
+    /// 同时从模型/网关闭集退场的面允许删除（即使旧包里有 active 单元）。
+    #[test]
+    fn deleting_a_retired_family_is_allowed() {
+        let old = content_with_families(&["LoginSession", "MiscSystem"]);
+        let new = content_with_families(&["LoginSession"]);
+        assert_eq!(check_vocabulary_append_only(&old, &new), Ok(()));
     }
 
     /// 改名在值集上就是「旧名消失 + 新名出现」—— 必须当成删除报出来。
@@ -2880,8 +2906,8 @@ target = "/var/log/x.log"
         assert_eq!(vocabulary.len(), FAMILIES.len());
         assert!(vocabulary.contains_key("LoginSession"));
         assert_eq!(
-            vocabulary["PrivacyTcc"].platforms,
-            vec!["macos".to_string()],
+            vocabulary["KernelSystem"].platforms,
+            vec!["linux".to_string()],
             "基线里的平台归属也要跟着推出来"
         );
     }
@@ -3009,7 +3035,7 @@ target = "/var/log/x.log"
         }
     }
 
-    /// 只带词表的 `ContentSet`：追加式校验只看面集合，不需要单元/包/模板。
+    /// 只带词表与每个面一个 active 单元的 `ContentSet`：追加式校验不需要包/模板。
     fn content_with_families(ids: &[&str]) -> ContentSet {
         let families = ids
             .iter()
@@ -3033,12 +3059,36 @@ target = "/var/log/x.log"
                 )
             })
             .collect();
+        let units = ids
+            .iter()
+            .map(|id| {
+                let unit_id = format!("unit-{id}");
+                (
+                    unit_id.clone(),
+                    Unit {
+                        unit_id,
+                        family: (*id).to_string(),
+                        capability: "collect_logs".to_string(),
+                        platform: "linux".to_string(),
+                        origin: wist_contracts::work::unit_origin::CURATED.to_string(),
+                        service: String::new(),
+                        match_expr: String::new(),
+                        rule_ref: String::new(),
+                        search_roots: Vec::new(),
+                        min_agentd_version: None,
+                        requires_privilege: "none".to_string(),
+                        status: "active".to_string(),
+                        sources: Vec::new(),
+                    },
+                )
+            })
+            .collect();
         ContentSet {
             catalog_version: 1,
             catalog_origin: "Gateway".to_string(),
             superseded_by: None,
             families,
-            units: Default::default(),
+            units,
             packs: Default::default(),
             templates: Default::default(),
         }
@@ -3107,20 +3157,18 @@ target = "/var/log/x.log"
         );
         // 3 个模板：macOS **一份** + Linux **一份** + Windows **一份**（都按平台统一，面由事实门裁剪）。
         assert_eq!(set.templates().count(), 3);
-        assert_eq!(set.template("macos").expect("macos").family_scope.len(), 15);
+        // 19 面去掉 macOS 不出现的面后，macOS 模板覆盖 7 个面。
+        assert_eq!(set.template("macos").expect("macos").family_scope.len(), 7);
         // 采集就绪与解析就绪是**两个轴**，分开看：
-        //   采集就绪（显式单路径 / 指标周期）：SoftwareChange / NetworkFirewall /
-        //     ServiceLifecycle / RebootPower / HostMetrics —— 注意 NetworkFirewall 与
-        //     ServiceLifecycle 都是**会轮转**的文件族，靠**显式路径 + inode 跟踪**采，
-        //     不是靠 `wifi.log*` 这种通配（通配会把历史轮转产物也纳进来）；
+        //   采集就绪（显式单路径 / 指标周期）：SoftwareChange / ServiceLifecycle /
+        //     RebootPower / HostMetrics —— 注意 ServiceLifecycle 是**会轮转**的文件族，
+        //     靠**显式路径 + inode 跟踪**采，不是靠 `wifi.log*` 这种通配；
         //   RebootPower 的 rule_ref 为空 → **解析未就绪**，但照样可采；
-        //   PrivacyTcc 的来源是 Exporter（agentd 还没实现）。
+        //   CrashPanic 在 macOS 没有单元，面未就绪。
         assert!(set.is_family_ready("macos", "HostMetrics"));
         assert!(set.is_family_ready("macos", "SoftwareChange"));
         assert!(set.is_family_ready("macos", "RebootPower"));
-        assert!(set.is_family_ready("macos", "NetworkFirewall"));
         assert!(set.is_family_ready("macos", "ServiceLifecycle"));
-        assert!(!set.is_family_ready("macos", "PrivacyTcc"));
         assert!(!set.is_family_ready("macos", "CrashPanic"));
 
         let readiness = set.family_readiness("macos");
@@ -3140,21 +3188,16 @@ target = "/var/log/x.log"
             (1, 0, 1)
         );
         assert!(reboot.collect_ready() && !reboot.parse_ready());
-        let tcc = by_family("PrivacyTcc");
-        assert!(!tcc.collect_ready());
-
-        // Linux 侧现在 12 个面全开：文件来源（auth/secure、sudo.log、dpkg/apt/dnf/yum、
+        // Linux 侧全开：文件来源（auth/secure、sudo.log、dpkg/apt/dnf/yum、
         //   audit.log 整文件、**容器 stdout（独立面 ContainerWorkload）**、DB csvlog/slow）+ 导出器
-        //   （ServiceLifecycle/CrashPanic/NetworkFirewall/RebootPower/KernelSystem/StorageHealth）+ 指标面。
+        //   （ServiceLifecycle/CrashPanic/RebootPower/KernelSystem/StorageHealth）+ 指标面。
         //   日志面 `rule_ref` 为空 = **可采但解析未就绪**（原文照收，只归在泛化 agent.log）。
-        //   `ComputeWorkload`（作业/加速卡）**不在这个名单里**：它只剩一个 draft 单元，面未就绪。
         for family in [
             "LoginSession",
             "PrivilegeExecution",
             "SoftwareChange",
             "ServiceLifecycle",
             "CrashPanic",
-            "NetworkFirewall",
             "RebootPower",
             "KernelSystem",
             "StorageHealth",
@@ -3168,8 +3211,7 @@ target = "/var/log/x.log"
                 "linux {family} 应当采集就绪"
             );
         }
-        // 作业/加速卡仍是 draft（单位一个都没 active）——这是诚实状态，不是遗漏。
-        assert!(!set.is_family_ready("linux", "ComputeWorkload"));
+
         let linux_readiness = set.family_readiness("linux");
         let linux_by_family = |family: &str| {
             linux_readiness
@@ -3281,7 +3323,7 @@ target = "/var/log/x.log"
     /// 基线面 = **`kind = Baseline` 的包**覆盖的面。方案 A 靠它决定“开箱就采什么”。
     ///
     /// 这条同时钉住：**服务面永不在基线里** —— `DatabaseMetrics` / `DatabaseService` /
-    /// `MessageQueueMetrics` / `NetworkService` 全在 Feature 包里，所以“读别人的库”
+    /// `MessageQueueMetrics` 全在 Feature 包里，所以“读别人的库”
     /// 不可能被自动打开。这条边界由内容结构保证，不靠代码黑名单。
     #[test]
     fn baseline_families_exclude_feature_packs_and_service_faces() {
@@ -3310,10 +3352,8 @@ target = "/var/log/x.log"
             "DatabaseMetrics",
             "DatabaseService",
             "MessageQueueMetrics",
-            "NetworkService",
             "NetworkFlow",
             "TrafficInspection",
-            "ComputeWorkload",
         ] {
             assert!(
                 !linux.contains(excluded),
@@ -3323,12 +3363,7 @@ target = "/var/log/x.log"
 
         let macos = set.baseline_families("macos");
         assert!(macos.contains("HostMetrics"));
-        for excluded in [
-            "DatabaseMetrics",
-            "DatabaseService",
-            "StorageHealth",
-            "DevToolchain",
-        ] {
+        for excluded in ["DatabaseMetrics", "DatabaseService", "StorageHealth"] {
             assert!(
                 !macos.contains(excluded),
                 "{excluded} 在 macos-dev（Feature）包里，不该被自动开：{macos:?}"
@@ -3428,7 +3463,6 @@ target = "/var/log/x.log"
                 .collect::<Vec<_>>(),
             vec![
                 "SoftwareChange",
-                "NetworkFirewall",
                 "ServiceLifecycle",
                 "RebootPower",
                 "HostMetrics",
@@ -3440,8 +3474,11 @@ target = "/var/log/x.log"
             expansion.works[0].selected_units,
             vec!["mac-software-change"]
         );
-        assert_eq!(expansion.works[1].selected_units, vec!["mac-network-wifi"]);
-        assert_eq!(expansion.works[4].selected_units, vec!["mac-host-metrics"]);
+        assert_eq!(
+            expansion.works[1].selected_units,
+            vec!["mac-launchd-service"]
+        );
+        assert_eq!(expansion.works[3].selected_units, vec!["mac-host-metrics"]);
         assert_eq!(
             expansion
                 .excluded_units
@@ -3449,14 +3486,7 @@ target = "/var/log/x.log"
                 .map(|unit| unit.unit_id.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "mac-login-session",
-                "mac-crash-panic",
-                "mac-privacy-tcc",
-                "mac-gatekeeper",
-                "mac-misc-system",
-                // dev 包里的单元：draft 的、或等事实（库日志目录 / 端口 / 容器名）的。
-                "mac-privilege-exec",
-                "mac-dev-toolchain",
+                // dev 包里的单元：等事实（库日志目录 / 端口 / 容器名）的。
                 "mac-db-service",
                 "mac-doris-metrics",
                 "mac-mysql-metrics",
@@ -3556,7 +3586,6 @@ target = "/var/log/x.log"
                 "SoftwareChange",
                 "ServiceLifecycle",
                 "CrashPanic",
-                "NetworkFirewall",
                 "RebootPower",
                 "KernelSystem",
                 "StorageHealth",
@@ -3588,13 +3617,13 @@ target = "/var/log/x.log"
                 .map(|unit| (unit.unit_id.as_str(), unit.reason_code.as_str()))
                 .collect::<Vec<_>>(),
             vec![
+                // 本夹具是 systemd 主机（`/run/systemd/journal` 已在 present_paths）→
+                // 非 systemd 的 dmesg panic 兜底单元不展开；内核 panic 由 KernelSystem 独占。
+                ("linux-crash-panic-dmesg", "match_unsatisfied"),
                 ("linux-container-stdout", "fact_not_collected"),
                 ("linux-docker-container-stdout", "fact_not_collected"),
-                // 合并后新增的包带进来的单元：作业面 / 备份面 / 运维杂项面还没到可采（draft），
-                // db 日志面等路径/端口事实（本夹具没探）—— 都不展开，也就不会空转。
-                ("linux-compute-workload", "collect_not_ready"),
+                // db 日志面等路径/端口事实（本夹具没探）—— 不展开，也就不会空转。
                 ("linux-db-service", "fact_not_collected"),
-                ("linux-backup-job", "collect_not_ready"),
                 ("linux-keyproc-kafka", "agent_too_old"),
                 ("linux-keyproc-nginx", "agent_too_old"),
                 ("linux-keyproc-postgres", "agent_too_old"),
@@ -3603,9 +3632,6 @@ target = "/var/log/x.log"
                 // 本夹具没上报 agentd 版本 → 在派下之前就被裁掉。够版本的机器若没容器运行时，
                 // 会以 `match_unsatisfied` 排除（面不适用，不是失败）。
                 ("linux-container-metrics", "agent_too_old"),
-                // 运维杂项面（`linux-ops-extra`）的两个单元还是 draft：不展开。
-                ("linux-misc-system", "collect_not_ready"),
-                ("linux-network-service", "collect_not_ready"),
                 ("linux-suricata-eve", "fact_not_collected"),
                 // 三个流单元都带 `capability = collect_flows`，该能力名从 agentd 0.71.0 起才有：
                 // 本夹具没上报 agentd 版本 → 在派下之前就被裁掉（与容器指标同一种姿态）。
@@ -3614,6 +3640,48 @@ target = "/var/log/x.log"
                 ("linux-internal-flow", "agent_too_old"),
             ],
             "LinuxHost 只应排除事实门不成立的单元（容器根 / 关键进程 / Suricata 输出）"
+        );
+    }
+
+    #[test]
+    fn crash_panic_dmesg_fallback_applies_only_without_systemd_journal() {
+        let set = load_content(
+            &crate::test_support::knowledge_file("catalog.toml"),
+            &crate::test_support::knowledge_file("packs.toml"),
+            &crate::test_support::knowledge_file("templates.toml"),
+        )
+        .expect("load checked-in content");
+
+        // systemd 主机：journald 内核流归 KernelSystem；CrashPanic 只采 coredump / crash dump，
+        // 不得再挂 dmesg:panic 兜底单元。
+        let mut systemd = facts("linux", &[]);
+        systemd.probed_paths = vec!["/run/systemd/journal".to_string()];
+        systemd.present_paths = systemd.probed_paths.clone();
+        let systemd_expansion = set
+            .expand("linux-host", &systemd, Default::default())
+            .expect("expand");
+        let crash = systemd_expansion
+            .works
+            .iter()
+            .find(|work| work.family == "CrashPanic")
+            .expect("CrashPanic work");
+        assert_eq!(crash.selected_units, vec!["linux-crash-panic"]);
+
+        // 非 systemd 主机：/run/systemd/journal 探过且不存在 → dmesg 兜底单元接上。
+        let mut non_systemd = facts("linux", &[]);
+        non_systemd.probed_paths = vec!["/run/systemd/journal".to_string()];
+        non_systemd.present_paths = Vec::new();
+        let non_systemd_expansion = set
+            .expand("linux-host", &non_systemd, Default::default())
+            .expect("expand");
+        let crash = non_systemd_expansion
+            .works
+            .iter()
+            .find(|work| work.family == "CrashPanic")
+            .expect("CrashPanic work");
+        assert_eq!(
+            crash.selected_units,
+            vec!["linux-crash-panic", "linux-crash-panic-dmesg"]
         );
     }
 
@@ -5215,7 +5283,7 @@ summary_en = "x"
     fn rejects_a_pack_family_mismatch() {
         let packs = PACKS.replacen(
             "families = [\"HostMetrics\"]\nunit_refs = [\"linux-metrics\"]",
-            "families = [\"MiscSystem\"]\nunit_refs = [\"linux-metrics\"]",
+            "families = [\"SoftwareChange\"]\nunit_refs = [\"linux-metrics\"]",
             1,
         );
         let err = parse_with(CATALOG, &packs, TEMPLATES).expect_err("family mismatch");
@@ -5373,7 +5441,7 @@ summary_en = "x"
             "{CATALOG}\n\
              [[units]]\n\
              unit_id = \"mac-shared\"\n\
-             family = \"MiscSystem\"\n\
+             family = \"SoftwareChange\"\n\
              capability = \"collect_logs\"\n\
              platform = \"macos\"\n\
              match = \"\"\n\
@@ -5385,7 +5453,7 @@ summary_en = "x"
              target = \"/var/log/shared.log\"\n\n\
              [[units]]\n\
              unit_id = \"linux-shared\"\n\
-             family = \"MiscSystem\"\n\
+             family = \"SoftwareChange\"\n\
              capability = \"collect_logs\"\n\
              platform = \"linux\"\n\
              match = \"\"\n\

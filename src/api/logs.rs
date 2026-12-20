@@ -312,10 +312,10 @@ fn append(state: &ApiState, records: &[AgentLogRecord]) -> std::io::Result<()> {
 pub struct AgentLogQuery {
     /// 只留这台 Agent 的记录；不填 = 全部。
     pub agent_id: Option<String>,
-    /// 只留这个**采集面**的记录（闭集，如 `NetworkFirewall`）；不填 = 所有面。
+    /// 只留这个**采集面**的记录（闭集，如 `TrafficInspection`）；不填 = 所有面。
     ///
     /// 为什么需要它：正文规则未就绪时 `category` 恒为泛化的 `agent.log`，
-    /// 面是唯一能把“这些是 launchd 的、那些是 wifi 的”分开的字段。
+    /// 面是唯一能把不同来源的原文分开的字段。
     pub family: Option<String>,
     /// 最多返回多少条（默认 200，上限 1000）。
     pub limit: Option<usize>,
