@@ -184,7 +184,7 @@ pub fn derive_spec_with_origins(
         log_sources,
     );
     let host_units = if supports_host && !custom_log_sources.is_empty() {
-        materialize_custom_log_units(custom_log_sources, capabilities)?
+        materialize_custom_log_units(custom_log_sources, capabilities, log_sources.sensitivity)?
     } else {
         Vec::new()
     };
@@ -529,7 +529,11 @@ pub(crate) fn derive_family_specs(
             None => curated_reason = Some("no unit selected".to_string()),
         }
         let host_units = if supports_host && !custom_log_sources.is_empty() {
-            match materialize_custom_log_units(custom_log_sources, capabilities) {
+            match materialize_custom_log_units(
+                custom_log_sources,
+                capabilities,
+                log_sources.sensitivity,
+            ) {
                 Ok(units) => units,
                 Err(rejection) => {
                     skipped.insert(family.clone(), rejection.message().to_string());
@@ -614,8 +618,17 @@ pub struct ScopeDiff {
 /// 返回 `Err` 仅当旧/新 spec 解析失败：旧 spec 损坏的工作应保留原样并报给人，
 /// 而不是被当成空工作或直接覆盖。
 pub fn classify_scope(old_spec: &str, new_spec: &str) -> Result<ScopeDiff, String> {
-    let old = WorkSpec::parse_any(old_spec).map_err(|err| format!("旧 spec 解析失败：{err}"))?;
-    let new = WorkSpec::parse_any(new_spec).map_err(|err| format!("新 spec 解析失败：{err}"))?;
+    let mut old =
+        WorkSpec::parse_any(old_spec).map_err(|err| format!("旧 spec 解析失败：{err}"))?;
+    let mut new =
+        WorkSpec::parse_any(new_spec).map_err(|err| format!("新 spec 解析失败：{err}"))?;
+    // 敏感度元数据（v3）不是采集范围：只看策略变化不能判成 `expanded`。
+    for unit in &mut old.units {
+        unit.sensitivity = None;
+    }
+    for unit in &mut new.units {
+        unit.sensitivity = None;
+    }
     if old == new {
         return Ok(ScopeDiff {
             relation: ScopeRelation::Same,
@@ -761,6 +774,7 @@ pub fn custom_log_work_id(agent_id: &str) -> String {
 pub fn materialize_custom_log_units(
     sources: &[StoredCustomLogSource],
     capabilities: Option<&LogsCapabilities>,
+    sensitivity: crate::app::sensitivity::SensitivityResolver<'_>,
 ) -> Result<Vec<WorkSpecUnit>, WorkRejection> {
     // 一个来源一个单元：`input_id = work-{family}-{unit}` 才会稳定 —— 同一单元里增删
     // 一条来源会让其它来源的 `input_id` 变（后缀序号/无后缀），checkpoint 就接不回原位置。
@@ -801,6 +815,10 @@ pub fn materialize_custom_log_units(
             "no collectable custom log source: {detail}"
         )));
     }
+    let unit_sensitivity = sensitivity.resolve_family(
+        wist_contracts::work::CUSTOM_LOG_FAMILY,
+        wist_contracts::work::capability::COLLECT_LOGS,
+    );
     Ok(kept
         .into_iter()
         .map(|(source_id, candidate)| WorkSpecUnit {
@@ -812,6 +830,7 @@ pub fn materialize_custom_log_units(
             // 读不读得到是文件系统事实，由 agentd 报读失败；这里不写死 root。
             requires_privilege: "none".to_string(),
             sources: vec![candidate],
+            sensitivity: Some(unit_sensitivity.clone()),
         })
         .collect())
 }
@@ -819,8 +838,9 @@ pub fn materialize_custom_log_units(
 pub fn materialize_custom_log_spec(
     sources: &[StoredCustomLogSource],
     capabilities: Option<&LogsCapabilities>,
+    sensitivity: crate::app::sensitivity::SensitivityResolver<'_>,
 ) -> Result<Option<String>, WorkRejection> {
-    let units = materialize_custom_log_units(sources, capabilities)?;
+    let units = materialize_custom_log_units(sources, capabilities, sensitivity)?;
     encode_work_spec(&WorkSpec { units }, capabilities)
         .map(Some)
         .map_err(WorkRejection::Conflict)
@@ -963,6 +983,7 @@ fn materialize_spec(
             rule_ref: unit.rule_ref.clone(),
             requires_privilege: unit.requires_privilege.clone(),
             sources,
+            sensitivity: Some(log_sources.sensitivity.resolve_unit(unit)),
         });
     }
     if units.is_empty() {
@@ -1031,11 +1052,18 @@ fn materialize_spec(
 
 /// 按 agent 能力协商出的 WorkSpec schema 版本编码（D5）：
 /// 上报了 v2 的 agent 收强类型；其余（含旧 agent 未上报）一律发 v1 平铺。
+///
+/// v1 服务窗口见 `wist_contracts::work` 的下线窗口注释（计划 contracts 0.24 /
+/// gateway 0.90 / agentd 0.73 删除）。
 fn encode_work_spec(
     spec: &WorkSpec,
     capabilities: Option<&LogsCapabilities>,
 ) -> Result<String, String> {
     let schema = if capabilities.is_some_and(|caps| {
+        caps.supports_work_spec_schema(wist_contracts::work::WORK_SPEC_SCHEMA_VERSION_V3)
+    }) {
+        wist_contracts::work::WORK_SPEC_SCHEMA_VERSION_V3
+    } else if capabilities.is_some_and(|caps| {
         caps.supports_work_spec_schema(wist_contracts::work::WORK_SPEC_SCHEMA_VERSION_V2)
     }) {
         wist_contracts::work::WORK_SPEC_SCHEMA_VERSION_V2
@@ -2996,6 +3024,7 @@ status = "active"
             roots: &[],
             agent_version: None,
             flow_interface: ifname,
+            sensitivity: Default::default(),
         };
 
         let unset = resolve_unit_sources(&unit, None, context(None));
@@ -3023,8 +3052,8 @@ status = "active"
             log_sources: &overrides,
             roots: &roots,
             agent_version: None,
-
             flow_interface: None,
+            sensitivity: Default::default(),
         };
 
         let (spec, _) = super::derive_spec(
@@ -3062,8 +3091,8 @@ status = "active"
             log_sources: &[],
             roots: &roots,
             agent_version: None,
-
             flow_interface: None,
+            sensitivity: Default::default(),
         };
         let err = super::derive_spec(
             &content,
@@ -3091,8 +3120,8 @@ status = "active"
             log_sources: &overrides,
             roots: &roots,
             agent_version: None,
-
             flow_interface: None,
+            sensitivity: Default::default(),
         };
         let err = super::derive_spec(
             &content,
@@ -3127,8 +3156,8 @@ status = "active"
             log_sources: &overrides,
             roots: &roots,
             agent_version: version,
-
             flow_interface: None,
+            sensitivity: Default::default(),
         };
 
         let err = super::validate_spec(
@@ -3281,6 +3310,7 @@ status = "active"
                 custom_source("other", &[]),
             ],
             Some(&custom_caps()),
+            Default::default(),
         )
         .expect("materializes")
         .expect("has sources");
@@ -3306,15 +3336,22 @@ status = "active"
             suffixes: Vec::new(),
             ..custom_caps()
         };
-        let err =
-            super::materialize_custom_log_spec(&[custom_source("myproj", &["log"])], Some(&caps))
-                .expect_err("must not dispatch");
+        let err = super::materialize_custom_log_spec(
+            &[custom_source("myproj", &["log"])],
+            Some(&caps),
+            Default::default(),
+        )
+        .expect_err("must not dispatch");
         assert!(err.message().contains("suffixes:literal"), "{err:?}");
 
         // 不要后缀的那条仍然可派（后缀为空 = 不依赖这项能力）。
-        let spec = super::materialize_custom_log_spec(&[custom_source("plain", &[])], Some(&caps))
-            .expect("materializes")
-            .expect("has sources");
+        let spec = super::materialize_custom_log_spec(
+            &[custom_source("plain", &[])],
+            Some(&caps),
+            Default::default(),
+        )
+        .expect("materializes")
+        .expect("has sources");
         assert!(spec.contains("/data/logs/myproj"));
     }
 
@@ -3323,7 +3360,7 @@ status = "active"
         let mut source = custom_source("myproj", &["log"]);
         source.drop_if_contains = vec!["noise".to_string()];
         let caps = custom_caps(); // 没有声明 drop_if_contains
-        let spec = super::materialize_custom_log_spec(&[source], Some(&caps))
+        let spec = super::materialize_custom_log_spec(&[source], Some(&caps), Default::default())
             .expect("materializes")
             .expect("has sources");
         assert!(!spec.contains("drop_if_contains"), "{spec}");
@@ -3355,6 +3392,7 @@ status = "active"
             rule_ref: "agent_uplink".to_string(),
             requires_privilege: requires_privilege.to_string(),
             sources,
+            sensitivity: None,
         }
     }
 
@@ -3529,5 +3567,164 @@ status = "active"
         assert!(err.contains("旧 spec"), "{err}");
         let err = super::classify_scope(&good, "{bad").expect_err("new spec broken");
         assert!(err.contains("新 spec"), "{err}");
+    }
+
+    #[test]
+    fn classify_scope_ignores_sensitivity_metadata_changes() {
+        let base = scope_unit("auth-log", "none", vec![scope_source("/var/log/auth.log")]);
+        let old = encode_units(vec![base.clone()]);
+        let mut aware = base;
+        aware.sensitivity = Some(wist_contracts::work::UnitSensitivity {
+            impact_scope: wist_contracts::sensitivity::impact_scope::INDIVIDUAL.to_string(),
+            exploitability: wist_contracts::sensitivity::exploitability::HIGH_COST.to_string(),
+            policy_tier: wist_contracts::sensitivity::policy_tier::STRICT.to_string(),
+            redaction_groups: vec!["secrets_strict".to_string()],
+        });
+        let new = encode_units(vec![aware]);
+        assert_ne!(old, new, "元数据变了，序列化字节应当不同");
+        let diff = super::classify_scope(&old, &new).expect("classify");
+        assert_eq!(diff.relation, super::ScopeRelation::Same);
+        assert!(diff.changed_units.is_empty());
+    }
+
+    fn v3_logs_caps() -> LogsCapabilities {
+        LogsCapabilities {
+            file_inputs: vec![
+                FILE_INPUT_ABSOLUTE_PATH.to_string(),
+                FILE_INPUT_GLOB.to_string(),
+            ],
+            work_spec_schema_versions: vec!["v1".to_string(), "v2".to_string(), "v3".to_string()],
+            ..LogsCapabilities::default()
+        }
+    }
+
+    #[test]
+    fn v3_spec_carries_gateway_computed_sensitivity_and_tenant_floor_only_tightens() {
+        let content = real_content();
+        let policy = crate::app::sensitivity::load_optional(&crate::test_support::knowledge_file(
+            "sensitivity-policy.toml",
+        ))
+        .expect("load policy")
+        .expect("present");
+        let facts = facts_with_paths(
+            "linux",
+            &[],
+            &["/var/log/auth.log", "/var/log/secure"],
+            &["/var/log/auth.log"],
+        );
+        fn context<'a>(
+            content: &'a ContentSet,
+            policy: &'a crate::app::sensitivity::SensitivityPolicyTable,
+            tenant_floor: Option<&'a BTreeMap<String, String>>,
+        ) -> crate::app::log_source::SourceContext<'a> {
+            crate::app::log_source::SourceContext {
+                log_sources: &[],
+                roots: &[],
+                agent_version: None,
+                flow_interface: None,
+                sensitivity: crate::app::sensitivity::SensitivityResolver {
+                    content: Some(content),
+                    policy: Some(policy),
+                    tenant_floor,
+                },
+            }
+        }
+        let (encoded, _) = super::derive_spec(
+            &content,
+            "LinuxHost",
+            "linux",
+            "LoginSession",
+            &facts,
+            Some(&v3_logs_caps()),
+            context(&content, &policy, None),
+        )
+        .expect("derives v3");
+        let v3 = wist_contracts::work::WorkSpecV3::parse(&encoded).expect("v3 spec");
+        let sensitivity = &v3.units[0].sensitivity;
+        assert_eq!(sensitivity.impact_scope, "individual");
+        assert_eq!(sensitivity.exploitability, "low_cost");
+        assert_eq!(sensitivity.policy_tier, "strict");
+        assert_eq!(
+            sensitivity.redaction_groups,
+            vec!["secrets_strict".to_string(), "identity_hash".to_string()]
+        );
+
+        // 租户覆盖只能收紧：更宽的 `open` 不会把 strict 放宽。
+        let looser_floor = BTreeMap::from([("Logs".to_string(), "open".to_string())]);
+        let (encoded, _) = super::derive_spec(
+            &content,
+            "LinuxHost",
+            "linux",
+            "LoginSession",
+            &facts,
+            Some(&v3_logs_caps()),
+            context(&content, &policy, Some(&looser_floor)),
+        )
+        .expect("derives v3");
+        let v3 = wist_contracts::work::WorkSpecV3::parse(&encoded).expect("v3 spec");
+        assert_eq!(v3.units[0].sensitivity.policy_tier, "strict");
+
+        // 旧 agent 只报 v2/v1：仍然发 v2/v1，不带 sensitivity 字段。
+        let v2_only = LogsCapabilities {
+            work_spec_schema_versions: vec!["v1".to_string(), "v2".to_string()],
+            ..v3_logs_caps()
+        };
+        let (encoded, _) = super::derive_spec(
+            &content,
+            "LinuxHost",
+            "linux",
+            "LoginSession",
+            &facts,
+            Some(&v2_only),
+            context(&content, &policy, None),
+        )
+        .expect("derives v2");
+        assert!(!encoded.contains("sensitivity"), "{encoded}");
+        assert_eq!(
+            wist_contracts::work::WorkSpecV2::parse(&encoded)
+                .expect("v2")
+                .schema_version,
+            "v2"
+        );
+    }
+
+    #[test]
+    fn v3_spec_tenant_floor_tightens_a_less_strict_family() {
+        let content = content();
+        let policy = crate::app::sensitivity::load_optional(&crate::test_support::knowledge_file(
+            "sensitivity-policy.toml",
+        ))
+        .expect("load policy")
+        .expect("present");
+        let facts = facts(&["postgresql"]);
+        let floor = BTreeMap::from([("Logs".to_string(), "strict".to_string())]);
+        let context = crate::app::log_source::SourceContext {
+            log_sources: &[],
+            roots: &[],
+            agent_version: None,
+            flow_interface: None,
+            sensitivity: crate::app::sensitivity::SensitivityResolver {
+                content: Some(&content),
+                policy: Some(&policy),
+                tenant_floor: Some(&floor),
+            },
+        };
+        let (encoded, _) = super::derive_spec(
+            &content,
+            "LinuxCompute",
+            "linux",
+            "DatabaseService",
+            &facts,
+            Some(&v3_logs_caps()),
+            context,
+        )
+        .expect("derives v3");
+        let v3 = wist_contracts::work::WorkSpecV3::parse(&encoded).expect("v3 spec");
+        let sensitivity = &v3.units[0].sensitivity;
+        assert_eq!(sensitivity.policy_tier, "strict");
+        assert_eq!(
+            sensitivity.redaction_groups,
+            vec!["secrets_strict".to_string(), "identity_hash".to_string()]
+        );
     }
 }

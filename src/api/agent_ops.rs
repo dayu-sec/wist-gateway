@@ -1781,6 +1781,134 @@ pub(crate) async fn reconcile_family_specs(state: &ApiState, agent_id: &str, fam
 /// `Err(reason)` 表示这台 Agent 整体无法派生（无事实 / 平台未知 / 取数失败）——
 /// 调用方据此跳过整台机器（或把它记成对齐失败）。单个面裁不出来（含模板展开失败、
 /// 单元被事实裁空、自定义日志面无采集目录）记在 `skipped` 里，不连坐同机其它面。
+/// 租户敏感度策略档下限变更后，重算受影响内容形态下已经授权工作的 spec（D9/P6）。
+///
+/// 只重算内容形态匹配且 `active`/`paused` 的工作；新 spec 与旧值一致时
+/// 不落库、不 bump `plan_version` / 授权序号。单个 agent 派生失败只记日志，
+/// 不回退策略保存本身（保存是安全收紧动作，不能被某一台机器的缺事实挡住）。
+pub(crate) async fn reconcile_sensitivity_works(
+    state: &ApiState,
+    content_kind_value: &str,
+) -> usize {
+    let knowledge = state.knowledge();
+    let Some(content) = knowledge.content.as_deref() else {
+        return 0;
+    };
+    let families: std::collections::BTreeSet<String> = content
+        .families()
+        .filter(|meta| {
+            let declared = meta.content_kind.trim();
+            if !declared.is_empty() {
+                return declared == content_kind_value;
+            }
+            // 旧包没有 `content_kind`：按该面首个单元的能力反推（与物化解析器同一口径）。
+            content
+                .units()
+                .find(|unit| unit.family == meta.id)
+                .and_then(|unit| match unit.capability.as_str() {
+                    "collect_metrics" => Some("Metrics"),
+                    "collect_flows" => Some("FlowRecords"),
+                    "collect_logs" => Some("Logs"),
+                    _ => None,
+                })
+                .is_some_and(|derived| derived == content_kind_value)
+        })
+        .map(|meta| meta.id.clone())
+        .collect();
+    if families.is_empty() {
+        return 0;
+    }
+    let works = match state.store.list_effective_standing_work().await {
+        Ok(works) => works,
+        Err(err) => {
+            log::warn!(
+                "warn sensitivity work reconcile skipped content_kind={content_kind_value}: {err}"
+            );
+            return 0;
+        }
+    };
+    let mut by_agent: std::collections::BTreeMap<String, Vec<wist_contracts::work::StandingWork>> =
+        std::collections::BTreeMap::new();
+    for work in works {
+        if !families.contains(&work.family) || !matches!(work.status.as_str(), "active" | "paused")
+        {
+            continue;
+        }
+        by_agent
+            .entry(work.agent_id.clone())
+            .or_default()
+            .push(work);
+    }
+    if by_agent.is_empty() {
+        return 0;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut updated_total = 0usize;
+    for (agent_id, agent_works) in by_agent {
+        let agent_families: std::collections::BTreeSet<String> =
+            agent_works.iter().map(|work| work.family.clone()).collect();
+        let (specs, skipped) = match derive_agent_family_specs(
+            state,
+            content,
+            &agent_id,
+            None,
+            &agent_families,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(reason) => {
+                log::warn!(
+                    "warn sensitivity work reconcile skipped agent_id={agent_id} content_kind={content_kind_value}: {reason}"
+                );
+                continue;
+            }
+        };
+        let mut sequence_dirty = false;
+        for work in agent_works {
+            let Some((spec, catalog_version)) = specs.get(&work.family) else {
+                if let Some(reason) = skipped.get(&work.family) {
+                    log::debug!(
+                        "event=SensitivityWorkReconcileSkipped agent_id={agent_id} family={} reason={reason}",
+                        work.family
+                    );
+                }
+                continue;
+            };
+            if spec == &work.spec && *catalog_version == work.catalog_version {
+                continue;
+            }
+            let updated = wist_contracts::work::StandingWork {
+                spec: spec.clone(),
+                catalog_version: *catalog_version,
+                plan_version: work.plan_version + 1,
+                updated_at: now.clone(),
+                ..work.clone()
+            };
+            if let Err(err) = state.store.save_standing_work(&updated).await {
+                log::warn!(
+                    "warn sensitivity work reconcile save failed agent_id={agent_id} family={}: {err}",
+                    work.family
+                );
+                continue;
+            }
+            sequence_dirty = true;
+            updated_total += 1;
+        }
+        if sequence_dirty && let Err(err) = state.store.next_work_sequence(&agent_id, &now).await {
+            log::warn!(
+                "warn sensitivity work reconcile sequence bump failed agent_id={agent_id}: {err}"
+            );
+        }
+    }
+    if updated_total > 0 {
+        log::info!(
+            "event=SensitivityWorksReconciled content_kind={content_kind_value} updated={updated_total}"
+        );
+    }
+    updated_total
+}
+
 pub(crate) async fn derive_agent_family_specs(
     state: &ApiState,
     content: &crate::app::content::ContentSet,
@@ -1841,11 +1969,16 @@ pub(crate) async fn derive_agent_family_specs(
         crate::app::flow_interface::effective_ifname(state.store.as_ref(), agent_id)
             .await
             .map_err(|err| format!("读取平台网卡配置失败：{err}"))?;
+    let sensitivity_snapshot = state
+        .sensitivity_snapshot()
+        .await
+        .map_err(|err| format!("读取敏感度租户覆盖失败：{err}"))?;
     let source_context = crate::app::log_source::SourceContext {
         log_sources: &log_sources,
         roots: &state.config.allowed_source_roots,
         agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
         flow_interface: flow_interface.as_deref(),
+        sensitivity: sensitivity_snapshot.resolver_for(content),
     };
 
     let needs_host_config = families.iter().any(|family| {

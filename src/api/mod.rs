@@ -311,7 +311,52 @@ pub struct ApiState {
     pub key_services: Arc<std::sync::RwLock<crate::app::key_service::KeyServiceSnapshot>>,
 }
 
+/// 物化 `WorkSpec v3` 用的敏感度快照（知识库策略表 + 租户覆盖）。
+pub(crate) struct SensitivitySnapshot {
+    knowledge: Arc<LoadedKnowledge>,
+    tenant_floor: std::collections::BTreeMap<String, String>,
+}
+
+impl SensitivitySnapshot {
+    pub(crate) fn resolver(&self) -> crate::app::sensitivity::SensitivityResolver<'_> {
+        crate::app::sensitivity::SensitivityResolver {
+            content: self.knowledge.content.as_deref(),
+            policy: self.knowledge.sensitivity_policy.as_deref(),
+            tenant_floor: Some(&self.tenant_floor),
+        }
+    }
+
+    pub(crate) fn resolver_for<'a>(
+        &'a self,
+        content: &'a crate::app::content::ContentSet,
+    ) -> crate::app::sensitivity::SensitivityResolver<'a> {
+        crate::app::sensitivity::SensitivityResolver {
+            content: Some(content),
+            policy: self.knowledge.sensitivity_policy.as_deref(),
+            tenant_floor: Some(&self.tenant_floor),
+        }
+    }
+}
+
 impl ApiState {
+    /// 敏感度物化快照（D9/P6）：同一时刻的知识库策略表 + 租户收紧下限。
+    pub(crate) async fn sensitivity_snapshot(
+        &self,
+    ) -> Result<SensitivitySnapshot, crate::infra::StoreError> {
+        let knowledge = self.knowledge();
+        let tenant_floor = self
+            .store
+            .list_sensitivity_tenant_overrides()
+            .await?
+            .into_iter()
+            .map(|row| (row.content_kind, row.min_tier))
+            .collect();
+        Ok(SensitivitySnapshot {
+            knowledge,
+            tenant_floor,
+        })
+    }
+
     /// 当前装载着的知识库内容（采集目录 / 用途规则 / 发现策略三块的整体快照）。
     ///
     /// 返回 `Arc` 快照而不是 guard：读写锁的 guard 不是 `Send`，持着它跨 `.await`

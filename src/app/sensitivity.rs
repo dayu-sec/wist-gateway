@@ -12,13 +12,15 @@ use std::path::Path;
 
 use serde::Deserialize;
 use wist_contracts::sensitivity::{
-    derive_policy_tier, exploitability, impact_scope, legacy_6_to_two_dims, policy_tier,
+    derive_policy_tier, exploitability, impact_scope, legacy_6_to_two_dims,
+    normalize_exploitability, normalize_impact_scope, policy_tier,
 };
+use wist_contracts::work::UnitSensitivity;
+use wist_contracts::work::capability;
 use wist_contracts::work::content_kind;
 
-/// 允许的脱敏规则组（正文在 agentd `collection/redaction-policy.toml`，D11）。
-pub const REDACTION_GROUPS: [&str; 4] =
-    ["none", "secrets_basic", "secrets_strict", "identity_hash"];
+/// 允许的脱敏规则组（与契约闭集同源；规则正文由数据面执行，agentd 只硬编码密钥禁采）。
+pub const REDACTION_GROUPS: [&str; 4] = wist_contracts::sensitivity::REDACTION_GROUPS;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +148,72 @@ impl SensitivityPolicyTable {
             .get(legacy)
             .map(|(impact, exploitability)| (impact.as_str(), exploitability.as_str()))
             .or_else(|| legacy_6_to_two_dims(legacy))
+    }
+}
+
+/// 物化 `WorkSpec v3` 时按「面两维 + 策略表 + 租户只收紧」算出每单元有效敏感度（D9/P6）。
+///
+/// 缺知识库/策略表/面元数据时按保守默认 `(organization, high_cost)`（`restricted`）解释：
+/// 宁可让数据按更严档流转，也不因配置缺件放宽策略。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SensitivityResolver<'a> {
+    pub content: Option<&'a crate::app::content::ContentSet>,
+    pub policy: Option<&'a SensitivityPolicyTable>,
+    /// `content_kind -> min_tier`（租户运行时覆盖，只收紧）。
+    pub tenant_floor: Option<&'a BTreeMap<String, String>>,
+}
+
+impl<'a> SensitivityResolver<'a> {
+    pub fn resolve_unit(&self, unit: &crate::app::content::Unit) -> UnitSensitivity {
+        let meta = self
+            .content
+            .and_then(|content| content.family(&unit.family));
+        self.resolve(meta, &unit.capability)
+    }
+
+    pub fn resolve_family(&self, family: &str, capability: &str) -> UnitSensitivity {
+        let meta = self.content.and_then(|content| content.family(family));
+        self.resolve(meta, capability)
+    }
+
+    fn resolve(
+        &self,
+        meta: Option<&crate::app::content::FamilyMeta>,
+        capability: &str,
+    ) -> UnitSensitivity {
+        let impact = match meta {
+            Some(meta) => normalize_impact_scope(&meta.impact_scope),
+            None => wist_contracts::sensitivity::CONSERVATIVE_IMPACT_SCOPE,
+        };
+        let exploitability = match meta {
+            Some(meta) => normalize_exploitability(&meta.exploitability),
+            None => wist_contracts::sensitivity::CONSERVATIVE_EXPLOITABILITY,
+        };
+        let kind = meta
+            .map(|meta| meta.content_kind.trim())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| match capability {
+                capability::COLLECT_METRICS => content_kind::METRICS,
+                capability::COLLECT_FLOWS => content_kind::FLOW_RECORDS,
+                _ => content_kind::LOGS,
+            });
+        let base = derive_policy_tier(impact, exploitability);
+        let tier = self
+            .tenant_floor
+            .and_then(|floors| floors.get(kind))
+            .map(|floor| policy_tier::tighter(base, floor))
+            .unwrap_or(base);
+        let redaction_groups = self
+            .policy
+            .and_then(|policy| policy.params(tier))
+            .map(|params| params.redaction_groups.clone())
+            .unwrap_or_default();
+        UnitSensitivity {
+            impact_scope: impact.to_string(),
+            exploitability: exploitability.to_string(),
+            policy_tier: tier.to_string(),
+            redaction_groups,
+        }
     }
 }
 

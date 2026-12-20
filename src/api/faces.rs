@@ -459,7 +459,6 @@ mod tests {
             family: family.to_string(),
             spec: "{}".to_string(),
             catalog_version: 39,
-            proposal_id: None,
             plan_version: 1,
             effective_from: "2026-12-19T00:00:00Z".to_string(),
             status: status.to_string(),

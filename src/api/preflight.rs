@@ -366,6 +366,7 @@ pub async fn evaluate(state: &ApiState, agent_id: &str) -> Result<PreflightView,
         roots: &state.config.allowed_source_roots,
         agent_version: agent_version.as_deref(),
         flow_interface: flow_interface.as_deref(),
+        sensitivity: Default::default(),
     };
     // D8：宿主配置来源（自定义采集目录）与策展单元同属一个面，预检必须看到同一份配置。
     let custom_log_sources = state

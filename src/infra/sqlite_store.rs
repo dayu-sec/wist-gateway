@@ -700,7 +700,6 @@ fn harvest_standing_from_row(row: &SqliteRow) -> StoreResult<StoredHarvestStandi
         family: column!(row, "family"),
         spec,
         catalog_version: column!(row, "catalog_version"),
-        proposal_id: column!(row, "proposal_id"),
         plan_version: column!(row, "plan_version"),
         effective_from: column!(row, "effective_from"),
         status: column!(row, "status"),
@@ -1712,7 +1711,7 @@ impl Store for SqliteStore {
         worker_id: &str,
     ) -> StoreResult<Option<StoredHarvestStanding>> {
         let row = sqlx::query(
-            "SELECT work_id, worker_id, family, spec, catalog_version, proposal_id, plan_version, \
+            "SELECT work_id, worker_id, family, spec, catalog_version, plan_version, \
              effective_from, status, updated_by, updated_at FROM harvest_standing_work \
              WHERE worker_id = ?1",
         )
@@ -1728,7 +1727,7 @@ impl Store for SqliteStore {
         work_id: &str,
     ) -> StoreResult<Option<StoredHarvestStanding>> {
         let row = sqlx::query(
-            "SELECT work_id, worker_id, family, spec, catalog_version, proposal_id, plan_version, \
+            "SELECT work_id, worker_id, family, spec, catalog_version, plan_version, \
              effective_from, status, updated_by, updated_at FROM harvest_standing_work \
              WHERE work_id = ?1",
         )
@@ -1747,7 +1746,7 @@ impl Store for SqliteStore {
             .await
             .map_err(|err| sql_error(err, "begin harvest grant read"))?;
         let standing_row = sqlx::query(
-            "SELECT work_id, worker_id, family, spec, catalog_version, proposal_id, plan_version, \
+            "SELECT work_id, worker_id, family, spec, catalog_version, plan_version, \
              effective_from, status, updated_by, updated_at FROM harvest_standing_work \
              WHERE worker_id = ?1",
         )
@@ -1794,11 +1793,11 @@ impl Store for SqliteStore {
             .map_err(|err| sql_error(err, "encode harvest standing spec"))?;
         sqlx::query(
             "INSERT INTO harvest_standing_work (work_id, worker_id, family, spec, catalog_version, \
-             proposal_id, plan_version, effective_from, status, updated_by, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             plan_version, effective_from, status, updated_by, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
              ON CONFLICT (work_id) DO UPDATE SET family = excluded.family, \
                spec = excluded.spec, catalog_version = excluded.catalog_version, \
-               proposal_id = excluded.proposal_id, plan_version = excluded.plan_version, \
+               plan_version = excluded.plan_version, \
                effective_from = excluded.effective_from, status = excluded.status, \
                updated_by = excluded.updated_by, updated_at = excluded.updated_at",
         )
@@ -1807,7 +1806,6 @@ impl Store for SqliteStore {
         .bind(&standing.family)
         .bind(spec)
         .bind(standing.catalog_version)
-        .bind(&standing.proposal_id)
         .bind(standing.plan_version)
         .bind(&standing.effective_from)
         .bind(&standing.status)
@@ -1833,11 +1831,10 @@ impl Store for SqliteStore {
         // 版本在 SQL 里 +1：不能「读出来 +1 再写回」（两个管理员并发会丢掉一次改动）。
         let row = sqlx::query(
             "INSERT INTO harvest_standing_work (work_id, worker_id, family, spec, catalog_version, \
-             proposal_id, plan_version, effective_from, status, updated_by, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10) \
+             plan_version, effective_from, status, updated_by, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9) \
              ON CONFLICT (work_id) DO UPDATE SET family = excluded.family, \
                spec = excluded.spec, catalog_version = excluded.catalog_version, \
-               proposal_id = excluded.proposal_id, \
                plan_version = harvest_standing_work.plan_version + 1, \
                effective_from = excluded.effective_from, status = excluded.status, \
                updated_by = excluded.updated_by, updated_at = excluded.updated_at \
@@ -1848,7 +1845,6 @@ impl Store for SqliteStore {
         .bind(&standing.family)
         .bind(spec)
         .bind(standing.catalog_version)
-        .bind(&standing.proposal_id)
         .bind(&standing.effective_from)
         .bind(&standing.status)
         .bind(&standing.updated_by)
@@ -1926,7 +1922,7 @@ impl Store for SqliteStore {
 
     async fn list_harvest_standings(&self) -> StoreResult<Vec<StoredHarvestStanding>> {
         let rows = sqlx::query(
-            "SELECT work_id, worker_id, family, spec, catalog_version, proposal_id, plan_version, \
+            "SELECT work_id, worker_id, family, spec, catalog_version, plan_version, \
              effective_from, status, updated_by, updated_at FROM harvest_standing_work \
              ORDER BY worker_id",
         )
@@ -4193,12 +4189,12 @@ impl Store for SqliteStore {
         }
         sqlx::query(
             "INSERT INTO standing_work (work_id, agent_id, family, spec, catalog_version, \
-             proposal_id, plan_version, effective_from, status, grant_origin, spec_origin, \
+             plan_version, effective_from, status, grant_origin, spec_origin, \
              updated_by, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT (work_id) DO UPDATE SET agent_id = excluded.agent_id, \
              family = excluded.family, spec = excluded.spec, \
-             catalog_version = excluded.catalog_version, proposal_id = excluded.proposal_id, \
+             catalog_version = excluded.catalog_version, \
              plan_version = excluded.plan_version, effective_from = excluded.effective_from, \
              status = excluded.status, grant_origin = excluded.grant_origin, \
              spec_origin = excluded.spec_origin, updated_by = excluded.updated_by, \
@@ -4209,7 +4205,6 @@ impl Store for SqliteStore {
         .bind(&work.family)
         .bind(&work.spec)
         .bind(work.catalog_version)
-        .bind(&work.proposal_id)
         .bind(work.plan_version)
         .bind(&work.effective_from)
         .bind(&work.status)
@@ -5029,7 +5024,7 @@ impl Store for SqliteStore {
 
 /// 列清单单独提出来：读单行与读全表必须选同一组列，
 /// 两处各写一遍迟早会漏掉新列（而漏掉的列在那个查询里静默变成默认值）。
-const STANDING_WORK_COLUMNS: &str = "work_id, agent_id, family, spec, catalog_version, proposal_id, \
+const STANDING_WORK_COLUMNS: &str = "work_id, agent_id, family, spec, catalog_version, \
      plan_version, effective_from, status, grant_origin, spec_origin, updated_by, updated_at";
 
 const ONE_SHOT_WORK_COLUMNS: &str = "work_id, agent_id, action, spec, scheduled_at, deadline_at, \
@@ -5100,7 +5095,6 @@ fn standing_work_from_row(row: &SqliteRow) -> StoreResult<StandingWork> {
         family: column!(row, "family"),
         spec: column!(row, "spec"),
         catalog_version: column!(row, "catalog_version"),
-        proposal_id: column!(row, "proposal_id"),
         plan_version: column!(row, "plan_version"),
         effective_from: column!(row, "effective_from"),
         status: column!(row, "status"),
@@ -5319,7 +5313,6 @@ mod tests {
                 rate: None,
             },
             catalog_version: 0,
-            proposal_id: None,
             plan_version,
             effective_from: "2026-11-14T00:00:00Z".to_string(),
             status: "active".to_string(),
@@ -6467,6 +6460,24 @@ mod tests {
             instances.iter().all(|row| row.instance_id != "inst-2"),
             "心跳不该再落 agent_instances：{instances:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn migration_drops_the_legacy_proposal_id_columns() {
+        // 迁移 0057 删除两张工作表上恒空的 `proposal_id`；旧迁移 0009/0042 仍保留历史建表语句。
+        let store = store().await;
+        for table in ["standing_work", "harvest_standing_work"] {
+            let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT name FROM pragma_table_info('{table}')"
+            )))
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+            assert!(
+                columns.iter().all(|name| name != "proposal_id"),
+                "{table} 仍残留 proposal_id：{columns:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9684,7 +9695,6 @@ mod tests {
             family: family.to_string(),
             spec: "unit-a".to_string(),
             catalog_version: 1,
-            proposal_id: None,
             plan_version,
             effective_from: "2026-09-23T00:00:00Z".to_string(),
             status: "active".to_string(),

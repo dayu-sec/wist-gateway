@@ -1088,11 +1088,24 @@ pub(crate) async fn grant_standing_work_as(
                 .into_response();
             }
         };
+    let sensitivity_snapshot = match state.sensitivity_snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            return ApiError::internal(
+                codes::COLLECTION_SENSITIVITY_OVERRIDE_UNAVAILABLE,
+                "failed to load sensitivity tenant overrides",
+                err,
+            )
+            .into_response();
+        }
+    };
+    let sensitivity = sensitivity_snapshot.resolver_for(content);
     let source_context = crate::app::log_source::SourceContext {
         log_sources: &log_sources,
         roots: &state.config.allowed_source_roots,
         agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
         flow_interface: flow_interface.as_deref(),
+        sensitivity,
     };
     // D8：来源统一按面的 origins 管线处理（curated + host_config 合并选中）。
     let custom_log_sources =
@@ -1223,7 +1236,6 @@ pub(crate) async fn grant_standing_work_as(
         family: family.to_string(),
         spec,
         catalog_version,
-        proposal_id: None,
         plan_version,
         effective_from: now.clone(),
         status: "active".to_string(),

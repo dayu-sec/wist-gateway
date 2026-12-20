@@ -138,48 +138,6 @@ async fn gateway_agents(
     })
 }
 
-/// 新模型 `(prerequisites, result)` → 旧兼容 `status`（D10：旧字段由新字段派生）。
-fn collection_status_from_result(
-    value: &wist_contracts::local_work::AgentLocalCollection,
-) -> Option<&'static str> {
-    use wist_contracts::local_work::{collection_result, collection_status};
-    if value.result.is_empty() {
-        return None;
-    }
-    Some(match value.result.as_str() {
-        collection_result::SUCCESS => collection_status::OK,
-        collection_result::PARTIAL => collection_status::DEGRADED,
-        collection_result::FAILURE => collection_status::FAILED,
-        collection_result::CANCELLED => collection_status::PAUSED,
-        collection_result::PENDING => collection_status::UNKNOWN,
-        _ => collection_status::UNKNOWN,
-    })
-}
-
-/// 新模型 `reasons` → 旧兼容 `detail`（无原因时返回旧 `detail`）。
-fn derived_collection_detail(
-    value: &wist_contracts::local_work::AgentLocalCollection,
-) -> Option<String> {
-    if value.reasons.is_empty() {
-        return None;
-    }
-    let text = value
-        .reasons
-        .iter()
-        .map(|reason| {
-            if reason.subject.is_empty() {
-                reason.detail.clone()
-            } else if reason.detail.is_empty() {
-                reason.subject.clone()
-            } else {
-                format!("{}: {}", reason.subject, reason.detail)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("；");
-    non_empty(&text)
-}
-
 /// 数据清单里最多带多少份调查报告（摘要，按新 → 旧）。
 ///
 /// 与网关自己的「调查报告」页（最近 50 条）不同：上报给中心的是**清单**，
@@ -223,15 +181,6 @@ async fn agent_data_manifest(
                 status: work.status.clone(),
                 plan_version: work.plan_version,
                 acknowledged_version: local_work.and_then(|entry| entry.acknowledged_version),
-                // 兼容字段：优先旧字段；旧字段缺席时由新模型派生（D10）。
-                collection_status: collection.and_then(|value| {
-                    non_empty(&value.status).or_else(|| {
-                        collection_status_from_result(value).map(str::to_string)
-                    })
-                }),
-                collection_detail: collection.and_then(|value| {
-                    non_empty(&value.detail).or_else(|| derived_collection_detail(value))
-                }),
                 // 新模型三字段：新消费方以 `collection_result` 为准。
                 collection_prerequisites: collection
                     .and_then(|value| non_empty(&value.prerequisites)),
@@ -365,8 +314,6 @@ mod tests {
                         status: "active".into(),
                         plan_version: 2,
                         acknowledged_version: Some(2),
-                        collection_status: Some("ok".into()),
-                        collection_detail: None,
                         collection_prerequisites: None,
                         collection_result: None,
                         collection_reasons: None,

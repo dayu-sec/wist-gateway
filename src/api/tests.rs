@@ -2884,8 +2884,6 @@ async fn agent_status_rejects_invalid_closed_set_report_fields() {
                 result: result.to_string(),
                 reasons: Vec::new(),
                 observed_at: "2026-12-19T00:00:00Z".to_string(),
-                status: String::new(),
-                detail: String::new(),
                 targets: Vec::new(),
             }),
         }],
@@ -3723,7 +3721,6 @@ async fn an_incomplete_auto_granted_set_is_completed_on_the_next_report() {
             family: "HostMetrics".to_string(),
             spec: r#"{"units":[]}"#.to_string(),
             catalog_version: 7,
-            proposal_id: None,
             plan_version: 1,
             effective_from: "2026-10-01T00:00:00Z".to_string(),
             status: "active".to_string(),
@@ -6425,8 +6422,6 @@ async fn the_work_view_exposes_the_agents_local_work_report() {
                 result: wist_contracts::local_work::collection_result::FAILURE.to_string(),
                 reasons: Vec::new(),
                 observed_at: "2026-09-26T08:00:02Z".to_string(),
-                status: wist_contracts::local_work::collection_status::FAILED.to_string(),
-                detail: "/var/log/system.log: source path does not exist".to_string(),
                 targets: Vec::new(),
             }),
         }],
@@ -6480,16 +6475,16 @@ async fn the_work_view_exposes_the_agents_local_work_report() {
     assert_eq!(view["local"]["metrics_interval_seconds"], 15);
     // 采集结果：网关只透传，但必须完整落库/回读（页面靠它回答「到底采成没采成」）。
     assert_eq!(
-        view["local"]["standing"][0]["collection"]["status"],
-        "failed"
+        view["local"]["standing"][0]["collection"]["prerequisites"],
+        "ready"
+    );
+    assert_eq!(
+        view["local"]["standing"][0]["collection"]["result"],
+        "failure"
     );
     assert_eq!(
         view["local"]["standing"][0]["collection"]["observed_at"],
         "2026-09-26T08:00:02Z"
-    );
-    assert_eq!(
-        view["local"]["standing"][0]["collection"]["detail"],
-        "/var/log/system.log: source path does not exist"
     );
 }
 
@@ -19770,6 +19765,43 @@ async fn a_log_source_override_outside_roots_is_rejected() {
 }
 
 /// 给 API 用例准备一台“已上报能力”的 agent：自定义采集目录要求 agent 声明后缀能力。
+async fn seed_v3_capabilities(env: &TestEnv) {
+    let caps = wist_contracts::capability_report::LogsCapabilities {
+        file_inputs: vec![
+            wist_contracts::work::FILE_INPUT_ABSOLUTE_PATH.to_string(),
+            wist_contracts::work::FILE_INPUT_GLOB.to_string(),
+        ],
+        work_spec_schema_versions: wist_contracts::work::WORK_SPEC_SCHEMA_VERSIONS
+            .iter()
+            .map(|value| value.to_string())
+            .collect(),
+        ..Default::default()
+    };
+    assert!(
+        env.store
+            .record_agent_status(&crate::infra::AgentStatusUpdate {
+                agent_id: "agent-node-a",
+                instance_id: "inst-1",
+                boot_id: "boot-1",
+                version: "0.71.0",
+                last_seen_at: "2026-12-20T00:00:00Z",
+                memory_bytes: None,
+                cpu_percent: None,
+                cpu_cores: None,
+                admin_latency_ms: None,
+                discovery_policy_version: None,
+                work_state_changes: None,
+                local_work: None,
+                uplink_state: None,
+                logs_capabilities: Some(caps),
+                investigation_capabilities: None,
+                exec_capabilities: None,
+            })
+            .await
+            .unwrap()
+    );
+}
+
 async fn seed_custom_log_capabilities(env: &TestEnv) {
     let caps = wist_contracts::capability_report::LogsCapabilities {
         file_inputs: vec!["absolute-path".to_string()],
@@ -21277,7 +21309,7 @@ async fn key_services_join_the_agents_per_target_collection_results() {
     };
     use wist_contracts::local_work::{
         AgentLocalCollection, AgentLocalCollectionTarget, AgentLocalStandingWork, AgentLocalWork,
-        collection_prerequisites, collection_result, collection_status,
+        collection_prerequisites, collection_result,
     };
 
     let env = TestEnv::new().await;
@@ -21299,8 +21331,6 @@ async fn key_services_join_the_agents_per_target_collection_results() {
                 result: collection_result::PARTIAL.to_string(),
                 reasons: Vec::new(),
                 observed_at: "2026-12-04T00:00:04Z".to_string(),
-                status: collection_status::DEGRADED.to_string(),
-                detail: "1/2 个采集目标失败".to_string(),
                 targets: vec![
                     AgentLocalCollectionTarget {
                         target_ref: "postgres:127.0.0.1:5432".to_string(),
@@ -21846,7 +21876,6 @@ async fn gateway_agents_report_the_data_manifest_end_to_end() {
             family: "HostMetrics".to_string(),
             spec: r#"{"units":[{"unit_id":"mac-metrics","capability":"collect_metrics","rule_ref":"mac/metrics","requires_privilege":"none","sources":[{"kind":"MetricInterval","target":"15s"}]}]}"#.to_string(),
             catalog_version: 1,
-            proposal_id: None,
             plan_version: 2,
             effective_from: "2026-01-01T00:00:00Z".to_string(),
             status: "active".to_string(),
@@ -21880,8 +21909,6 @@ async fn gateway_agents_report_the_data_manifest_end_to_end() {
                 result: wist_contracts::local_work::collection_result::PARTIAL.to_string(),
                 reasons: Vec::new(),
                 observed_at: "2026-01-01T00:00:03Z".to_string(),
-                status: "degraded".to_string(),
-                detail: "1/2 sources failed".to_string(),
                 targets: Vec::new(),
             }),
         }],
@@ -22014,8 +22041,6 @@ async fn gateway_agents_report_the_data_manifest_end_to_end() {
     assert_eq!(collection["status"], "active");
     assert_eq!(collection["plan_version"], 2);
     assert_eq!(collection["acknowledged_version"], 2);
-    assert_eq!(collection["collection_status"], "degraded");
-    assert_eq!(collection["collection_detail"], "1/2 sources failed");
     assert_eq!(collection["collection_prerequisites"], "ready");
     assert_eq!(collection["collection_result"], "partial");
     assert_eq!(collection["inputs"][0]["kind"], "MetricInterval");
@@ -23634,7 +23659,6 @@ async fn harvest_poll_returns_grant_for_enrolled_worker() {
                 rate: None,
             },
             catalog_version: 0,
-            proposal_id: None,
             plan_version: 1,
             effective_from: "2026-11-14T00:00:00Z".to_string(),
             status: "active".to_string(),
@@ -28202,7 +28226,6 @@ async fn knowledge_lock_reconcile_reports_undefinable_works_without_touching_the
         family: "HostMetrics".to_string(),
         spec: r#"{"units":[]}"#.to_string(),
         catalog_version: 0,
-        proposal_id: None,
         plan_version: 1,
         effective_from: "2026-01-01T00:00:00Z".to_string(),
         status: "active".to_string(),
@@ -28421,7 +28444,6 @@ async fn knowledge_lock_reconcile_reports_custom_log_family_without_sources() {
         family: "ApplicationLog".to_string(),
         spec: r#"{"units":[]}"#.to_string(),
         catalog_version: 0,
-        proposal_id: None,
         plan_version: 1,
         effective_from: "2026-01-01T00:00:00Z".to_string(),
         status: "active".to_string(),
@@ -28526,6 +28548,89 @@ async fn collection_settings_toggle_round_trips_through_the_store() {
 }
 
 /// D9：租户运行时敏感度下限（只收紧）的读写与闭集校验。
+#[tokio::test]
+async fn sensitivity_tenant_override_recomputes_affected_standing_work_specs() {
+    let env = TestEnv::new().await;
+    let _ = a_classified_macos_agent(&env).await;
+    seed_v3_capabilities(&env).await;
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "HostMetrics" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let work = env
+        .store
+        .list_standing_work("agent-node-a")
+        .await
+        .expect("list standing work")
+        .into_iter()
+        .find(|work| work.family == "HostMetrics")
+        .expect("HostMetrics work");
+    assert!(
+        work.spec.contains("\"schema_version\":\"v3\""),
+        "{}",
+        work.spec
+    );
+    let before: serde_json::Value = serde_json::from_str(&work.spec).expect("spec json");
+    assert_eq!(
+        before["units"][0]["sensitivity"]["policy_tier"],
+        "restricted"
+    );
+    let sequence_before = env
+        .store
+        .work_sequence("agent-node-a")
+        .await
+        .expect("work sequence");
+
+    // 租户把 Metrics 下限提到 strict：已有的 HostMetrics 工作应立即重算。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/collection/sensitivity-overrides/Metrics",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "min_tier": "strict" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_ne!(updated.spec, work.spec);
+    assert_eq!(updated.plan_version, work.plan_version + 1);
+    let after: serde_json::Value = serde_json::from_str(&updated.spec).expect("spec json");
+    assert_eq!(after["units"][0]["sensitivity"]["policy_tier"], "strict");
+    assert!(
+        env.store
+            .work_sequence("agent-node-a")
+            .await
+            .expect("work sequence")
+            > sequence_before
+    );
+
+    // 重复写入同一档：派生结果一致，不再 bump plan_version。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/collection/sensitivity-overrides/Metrics",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "min_tier": "strict" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let unchanged = env
+        .store
+        .get_standing_work(&work.work_id)
+        .await
+        .expect("read work")
+        .expect("work row");
+    assert_eq!(unchanged.plan_version, updated.plan_version);
+    assert_eq!(unchanged.spec, updated.spec);
+}
+
 #[tokio::test]
 async fn sensitivity_tenant_override_round_trips_and_validates_the_closed_sets() {
     let env = TestEnv::new().await;

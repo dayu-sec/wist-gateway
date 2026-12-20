@@ -3514,9 +3514,9 @@ dependencies = [
 
 [[package]]
 name = "wist-api"
-version = "0.22.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e975fa698c2d534de8cb29abea59ee13ae6ba322279f209122c1773d602233"
+checksum = "0e34cc6cc1a3cafb3e864dc93e5103e3302b3fc61eb7c4c9b2a07616d545431d"
 dependencies = [
  "serde",
  "wist-contracts",
@@ -3555,9 +3555,9 @@ dependencies = [
 
 [[package]]
 name = "wist-contracts"
-version = "0.22.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7db3b78e73dcc5e34a5fe24ace7aaf377a11da665d196ee91ffefdcf25caf539"
+checksum = "4542ad57bdf3221a05ef45b0cbaa69242df56cafd4ba882904391e82aa7126bc"
 dependencies = [
  "jumo-derive",
  "serde",
@@ -3567,9 +3567,9 @@ dependencies = [
 
 [[package]]
 name = "wist-control"
-version = "0.27.0"
+version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f491c4e831ed88aad605be34524cfe866034eb69c80434f37974a41c811c01c6"
+checksum = "32e5fb6bbd674306f2319f926fa14e6dcd7f9cbbccf6b0d85155031b74cd087a"
 dependencies = [
  "chrono",
  "jumo-derive",
@@ -3588,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "wist-gateway"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3647,9 +3647,9 @@ dependencies = [
 
 [[package]]
 name = "wist-metrics"
-version = "0.30.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "659e279758d58324c02725c21825d90c847037f8d1a9f5d62d80b16ecd1f6c81"
+checksum = "9d805741a0654851d7c0a5653ef5da66945fdff9543ae92a07ebdd136786eb93"
 dependencies = [
  "jumo-derive",
  "serde",
@@ -3683,9 +3683,9 @@ dependencies = [
 
 [[package]]
 name = "wist-validate"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa1153ba41102cbaba19b83675c6bce7878f3b9a0f714989301241d56856de1d"
+checksum = "3a9c9bd906181ecec226124e4a1d14196bb7576336433f767dca8a67aead6d78"
 dependencies = [
  "time",
  "wist-api",

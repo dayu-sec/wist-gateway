@@ -305,6 +305,8 @@ pub struct SourceContext<'a> {
     /// `None` = 没配（或配了个非法值）：那个单元今天不派（`unresolved`），
     /// 而不是退回目录里的字面值 —— 字面值在别的机器上可能就是错的卡。
     pub flow_interface: Option<&'a str>,
+    /// 有效敏感度解析器（D9/P6）：物化 `WorkSpec v3` 时给每单元算策略元数据。
+    pub sensitivity: crate::app::sensitivity::SensitivityResolver<'a>,
 }
 
 /// 一个单元的来源解析：字面值按实测裁掉不存在的，`from_dir` 按实例展开。

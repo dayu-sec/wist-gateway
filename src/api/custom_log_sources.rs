@@ -485,6 +485,17 @@ async fn upsert_custom_log_source(
         custom_log_work(state, agent_id).await,
         Ok(Some(ref work)) if work.status == "active"
     );
+    let sensitivity_snapshot = match state.sensitivity_snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            return ApiError::internal(
+                codes::COLLECTION_SENSITIVITY_OVERRIDE_UNAVAILABLE,
+                "failed to load sensitivity tenant overrides",
+                err,
+            )
+            .into_response();
+        }
+    };
     // 已授权：按 D8 合并 curated + host_config（Windows curated 单元不能被配置刷新丢掉）。
     // 未授权：只验证配置可物化（写入校验）。
     let spec = if granted {
@@ -503,7 +514,11 @@ async fn upsert_custom_log_source(
             }
         }
     } else {
-        match work_rules::materialize_custom_log_spec(&prospective, capabilities.as_ref()) {
+        match work_rules::materialize_custom_log_spec(
+            &prospective,
+            capabilities.as_ref(),
+            sensitivity_snapshot.resolver(),
+        ) {
             Ok(Some(spec)) => spec,
             Ok(None) => {
                 return ApiError::conflict(
@@ -600,6 +615,17 @@ pub async fn delete_custom_log_source(
     // 已授权时按 D8 合并 curated + host_config：删掉最后一条自定义目录时，Windows 的
     // curated 单元仍在，工作不该被撤销；合并后确实一个单元都没有才转 `revoked`。
     // 未授权时只校验剩余配置仍可物化。
+    let sensitivity_snapshot = match state.sensitivity_snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            return ApiError::internal(
+                codes::COLLECTION_SENSITIVITY_OVERRIDE_UNAVAILABLE,
+                "failed to load sensitivity tenant overrides",
+                err,
+            )
+            .into_response();
+        }
+    };
     let granted = matches!(
         custom_log_work(&state, &agent_id).await,
         Ok(Some(ref work)) if work.status == "active"
@@ -619,7 +645,11 @@ pub async fn delete_custom_log_source(
             Ok(capabilities) => capabilities,
             Err(response) => return response,
         };
-        match work_rules::materialize_custom_log_spec(&prospective, capabilities.as_ref()) {
+        match work_rules::materialize_custom_log_spec(
+            &prospective,
+            capabilities.as_ref(),
+            sensitivity_snapshot.resolver(),
+        ) {
             Ok(spec) => spec,
             Err(rejection) => {
                 return ApiError::conflict(
@@ -691,6 +721,10 @@ async fn derive_merged_application_log_spec(
             "collection content is not loaded: 配置 [content] 三件套后重启网关".to_string(),
         );
     };
+    let sensitivity_snapshot = state
+        .sensitivity_snapshot()
+        .await
+        .map_err(|err| format!("读取敏感度租户覆盖失败：{err}"))?;
     let (capabilities, agent_version) = match state
         .store
         .get_agent(agent_id)
@@ -711,8 +745,11 @@ async fn derive_merged_application_log_spec(
         Ok(None) => {
             // 没有事实摘要时只能按 host_config 物化（取不到 curated 单元），
             // 与配置页既有行为保持一致。
-            return match work_rules::materialize_custom_log_spec(prospective, capabilities.as_ref())
-            {
+            return match work_rules::materialize_custom_log_spec(
+                prospective,
+                capabilities.as_ref(),
+                sensitivity_snapshot.resolver_for(content),
+            ) {
                 Ok(spec) => Ok(spec),
                 Err(rejection) => Err(rejection.message().to_string()),
             };
@@ -748,6 +785,7 @@ async fn derive_merged_application_log_spec(
         roots: &state.config.allowed_source_roots,
         agent_version: Some(agent_version.as_str()).filter(|value| !value.is_empty()),
         flow_interface: flow_interface.as_deref(),
+        sensitivity: sensitivity_snapshot.resolver_for(content),
     };
     // 与授权入口**同一份**派生逻辑（curated + host_config 合并）：没有模板/没有 curated 面时，
     // 只要 host_config 有来源就退化为自定义目录派生；两类都没有时才是「没有可采集来源」。
@@ -917,7 +955,6 @@ async fn save_custom_log_work(
             .as_deref()
             .map(|content| content.catalog_version)
             .unwrap_or(0),
-        proposal_id: None,
         plan_version,
         effective_from: now.clone(),
         status: "active".to_string(),

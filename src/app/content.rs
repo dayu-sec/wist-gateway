@@ -1291,6 +1291,7 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
                     drop_if_contains: source.drop_if_contains.clone(),
                 })
                 .collect(),
+            sensitivity: None,
         }],
     };
     if let Err(err) = contract_spec.to_v2() {
@@ -2547,6 +2548,7 @@ status = "active"
             roots,
             agent_version,
             flow_interface: None,
+            sensitivity: Default::default(),
         }
     }
 

@@ -3,6 +3,30 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.89.0-alpha] - 2026-12-20
+
+**采集敏感度 v3 物化与采集结果/授权模型收尾（D5/D6/D9/D10）。**
+
+### 新增
+
+- 物化 `WorkSpec` v3：按面/单元默认敏感度 + 租户覆盖下限计算每单元 `sensitivity`，
+  旧 agentd 按能力继续收 v2/v1。
+- 租户敏感度覆盖变更后重算受影响内容形态的已有工作（只 bump 变化的 `plan_version` 与授权序号）。
+
+### 变更
+
+- 采集结果去旧字段：网关不再投影/派生 `collection_status` / `collection_detail`，以
+  `collection_prerequisites` / `collection_result` / `collection_reasons` / `collection_targets` 为准。
+- 删除 `WorkProposal` / `proposal_id` 相关字段与存储列（migration `0057_drop_proposal_id.sql`）。
+- 敏感度元数据变化不被误判为采集范围 `expanded`。
+- v1 `WorkSpec` 编码保留并标注下线窗口（计划 contracts 0.24 / gateway 0.90 / agentd 0.73）。
+- 依赖升级：`wist-contracts 0.23`、`wist-api 0.23`、`wist-control 0.28`、`wist-validate 0.22`、`wist-metrics 0.31`。
+
+### 兼容性
+
+- **破坏性**：工作视图/数据清单不再输出旧 `proposal_id` / `collection_status` / `collection_detail`；
+  需升级 agentd / gwlinkd / 前端到对应新版本。
+
 ## [0.88.0-alpha] - 2026-12-19
 
 **采集正交化 D0–D12 网关侧落地：面级元数据与视图、两维敏感度策略、授权来源与选中依据、采集结果收口。**

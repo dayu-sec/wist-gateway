@@ -65,7 +65,7 @@
 **非目标（本期不做）**
 
 - 不改 agentd 的 work 契约与四张表；不动 `/api/v1/agent/*`。
-- 不做采集目录 / 提案审批（D3）：`spec` 由 admin 直填，`proposal_id` 字段留空占位。
+- 不做采集目录 / 提案审批（D3）：`spec` 由 admin 直填（恒空的 `proposal_id` 字段已随 migration 0057 删除）。
 - 不做 harvest 多实例高可用 / 跨机抢占：一个 source 一个实例，进程内已有 flock 租约。
 - 不做按客户多维聚合：一个网关仍只服务一个客户，租户身份由发送通道打标（不变）。
 
@@ -239,7 +239,6 @@ secret_key = { file = "/secrets/sec-value.yml", field = "toc_secretkey__prod" }
       "rate": { "qps": 5.0 }
     },
     "catalog_version": 0,
-    "proposal_id": null,
     "plan_version": 3,
     "effective_from": "2026-11-14T00:00:00Z",
     "status": "active",
@@ -405,7 +404,6 @@ CREATE TABLE IF NOT EXISTS harvest_standing_work (
   family          TEXT NOT NULL,           -- inventory
   spec            TEXT NOT NULL,           -- JSON（结构化 spec）
   catalog_version INTEGER NOT NULL DEFAULT 0,
-  proposal_id     TEXT,                    -- D3：本期恒为 NULL
   plan_version    INTEGER NOT NULL,
   effective_from  TEXT NOT NULL,
   status          TEXT NOT NULL,           -- active | paused | revoked（P1 单行；历史行 P2）

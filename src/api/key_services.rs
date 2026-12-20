@@ -1179,8 +1179,6 @@ mod tests {
                     result: "failure".to_string(),
                     reasons: Vec::new(),
                     observed_at: "2026-12-06T03:22:17Z".to_string(),
-                    status: "failed".to_string(),
-                    detail: String::new(),
                     targets,
                 }),
             }],

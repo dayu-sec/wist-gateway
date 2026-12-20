@@ -226,7 +226,6 @@ async fn build_grant(
             family: stored.family,
             spec: stored.spec,
             catalog_version: stored.catalog_version,
-            proposal_id: stored.proposal_id,
             plan_version: stored.plan_version,
             effective_from: stored.effective_from,
             status: stored.status,
@@ -831,7 +830,6 @@ pub async fn put_standing(
         family: FAMILY_INVENTORY.to_string(),
         spec: input.spec,
         catalog_version: 0,
-        proposal_id: None,
         // 占位：真实版本由 `save_harvest_standing_bump` 在 SQL 里 +1 并返回。
         plan_version: 0,
         effective_from: now.clone(),

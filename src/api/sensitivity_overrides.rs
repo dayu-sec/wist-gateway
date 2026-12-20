@@ -120,5 +120,8 @@ pub async fn update_sensitivity_override(
         )
         .into_response();
     }
+    // 策略档收紧后立刻重算受影响工作：否则已有 StandingWork 的 `WorkSpec v3` 还会
+    // 携带旧策略，直到下一次授权/重算才生效。
+    crate::api::agent_ops::reconcile_sensitivity_works(&state, &row.content_kind).await;
     Json(SensitivityOverrideView::from(row)).into_response()
 }

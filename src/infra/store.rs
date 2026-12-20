@@ -338,7 +338,6 @@ pub struct StoredHarvestStanding {
     /// 结构化 spec（落库是 JSON，读出后是强类型）。
     pub spec: wist_api::harvest_work::HarvestSpec,
     pub catalog_version: i64,
-    pub proposal_id: Option<String>,
     /// 期望版本：每次改动 +1。
     pub plan_version: i64,
     pub effective_from: String,
