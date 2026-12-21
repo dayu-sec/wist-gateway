@@ -237,4 +237,21 @@ mod tests {
         assert!(meets_minimum(Some("0.9"), "0.9.0"));
         assert!(!meets_minimum(Some("0.9"), "0.10"));
     }
+
+    #[test]
+    fn maximum_version_is_inclusive_and_fails_closed_without_a_version() {
+        assert!(meets_maximum(Some("0.10.0"), "0.10.0"));
+        assert!(meets_maximum(Some("0.9.13"), "0.10.0"));
+        assert!(meets_maximum(Some("0.10.0-alpha"), "0.10.0"));
+        assert!(!meets_maximum(Some("0.11.0"), "0.10.0"));
+        assert!(!meets_maximum(None, "0.10.0"));
+        assert!(!meets_maximum(Some(""), "0.10.0"));
+        assert!(!meets_maximum(Some("not-a-version"), "0.10.0"));
+    }
+
+    #[test]
+    fn an_unparsable_maximum_never_blocks() {
+        // 与 meets_minimum 对称：装载期已经拒载非法版本，这里是纵深防御。
+        assert!(meets_maximum(Some("99.0.0"), "not-a-version"));
+    }
 }

@@ -3332,6 +3332,12 @@ status = "active"
                 .all(|unit| unit.unit_id != "windows-evtlog-security"),
             "new agent must not get the legacy full Security unit"
         );
+        assert!(
+            spec.units
+                .iter()
+                .all(|unit| unit.unit_id != "windows-evtlog-rdp"),
+            "P1 RDP unit must not be selected by the default LoginSession baseline"
+        );
     }
 
     #[test]
@@ -3364,6 +3370,101 @@ status = "active"
                 .iter()
                 .all(|unit| unit.unit_id != "windows-evtlog-logon"),
             "legacy agent must not get the new min-version unit"
+        );
+    }
+
+    #[test]
+    fn p1_windows_units_require_an_explicit_manual_spec() {
+        let content = real_content();
+        if !content
+            .units()
+            .any(|unit| unit.unit_id == "windows-evtlog-rdp")
+        {
+            eprintln!("skip: checked-in knowledge has no P1 Windows units yet");
+            return;
+        }
+        let facts = facts_with_paths("windows", &[], &[], &[]);
+        let source_context = || crate::app::log_source::SourceContext {
+            agent_version: Some("0.76.0"),
+            ..Default::default()
+        };
+
+        // 自动展开（省略 spec）只能拿到基线，P1 不能默认泄漏。
+        let (encoded, _) = super::derive_spec_with_origins(
+            &content,
+            "WindowsServer",
+            "windows",
+            "PrivilegeExecution",
+            &facts,
+            None,
+            source_context(),
+            &[],
+        )
+        .expect("PrivilegeExecution baseline");
+        let baseline = WorkSpec::parse_any(&encoded).expect("baseline spec");
+        assert!(
+            baseline
+                .units
+                .iter()
+                .all(|unit| unit.unit_id != "windows-evtlog-process"),
+            "P1 4688 unit must not be selected by the default PrivilegeExecution baseline"
+        );
+        assert!(
+            baseline
+                .units
+                .iter()
+                .any(|unit| unit.unit_id == "windows-evtlog-identity-audit"),
+            "baseline should still include the P0 identity-audit unit"
+        );
+
+        // 手写 spec 可以显式开启；即使单元是 draft，清单也必须正确带出过滤参数。
+        let (encoded, _) = super::validate_spec(
+            &content,
+            "windows",
+            "LoginSession",
+            "windows-evtlog-rdp",
+            None,
+            source_context(),
+        )
+        .expect("manual RDP spec");
+        let manual = WorkSpec::parse_any(&encoded).expect("manual spec");
+        let rdp = manual
+            .units
+            .iter()
+            .find(|unit| unit.unit_id == "windows-evtlog-rdp")
+            .expect("explicit RDP unit");
+        let source = rdp.sources.first().expect("RDP source");
+        assert_eq!(
+            source
+                .event_filter
+                .as_ref()
+                .expect("filter")
+                .include_event_ids,
+            vec![21, 22, 24, 25]
+        );
+
+        let (encoded, _) = super::validate_spec(
+            &content,
+            "windows",
+            "PrivilegeExecution",
+            "windows-evtlog-process",
+            None,
+            source_context(),
+        )
+        .expect("manual 4688 spec");
+        let manual = WorkSpec::parse_any(&encoded).expect("manual 4688 spec");
+        let process = manual
+            .units
+            .iter()
+            .find(|unit| unit.unit_id == "windows-evtlog-process")
+            .expect("explicit 4688 unit");
+        assert_eq!(
+            process.sources[0]
+                .event_filter
+                .as_ref()
+                .expect("4688 filter")
+                .include_event_ids,
+            vec![4688]
         );
     }
 

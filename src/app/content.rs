@@ -208,13 +208,17 @@ fn invalid(detail: impl Into<String>) -> ConfigError {
 /// 归一一个「最低 agentd 版本」：能解析就规范化，解析不了就**拒载**。
 ///
 /// 知识库是签名产物，一个拼错的版本号不该变成“永远拦不住 / 永远拦着”的谜题。
-fn normalize_min_agentd(label: &str, raw: Option<&str>) -> ConfigResult<Option<String>> {
+fn normalize_agent_version(
+    label: &str,
+    field: &str,
+    raw: Option<&str>,
+) -> ConfigResult<Option<String>> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
     let parsed = crate::app::agent_version::AgentVersion::parse(raw).ok_or_else(|| {
         invalid(format!(
-            "{label}: min_agentd_version {raw:?} 不是合法版本（形如 0.9.13 / 0.10.0-beta）"
+            "{label}: {field} {raw:?} 不是合法版本（形如 0.9.13 / 0.10.0-beta）"
         ))
     })?;
     Ok(Some(parsed.normalized()))
@@ -655,8 +659,11 @@ fn build_content(
     let families = build_vocabulary(&catalog.families)?;
     let catalog_version = validate_catalog(&catalog, &families)?;
     // 包级下限：所有单元共用（与单元级取高者）。在消费 `catalog.units` 之前先归一。
-    let package_min_agentd =
-        normalize_min_agentd("catalog", catalog.min_agentd_version.as_deref())?;
+    let package_min_agentd = normalize_agent_version(
+        "catalog",
+        "min_agentd_version",
+        catalog.min_agentd_version.as_deref(),
+    )?;
     let units = catalog
         .units
         .into_iter()
@@ -666,12 +673,14 @@ fn build_content(
             let search_roots =
                 crate::app::log_source::normalize_search_roots(&row.unit_id, &row.search_roots)
                     .map_err(invalid)?;
-            let unit_min_agentd = normalize_min_agentd(
+            let unit_min_agentd = normalize_agent_version(
                 &format!("unit {}", row.unit_id),
+                "min_agentd_version",
                 row.min_agentd_version.as_deref(),
             )?;
-            let unit_max_agentd = normalize_min_agentd(
+            let unit_max_agentd = normalize_agent_version(
                 &format!("unit {}", row.unit_id),
+                "max_agentd_version",
                 row.max_agentd_version.as_deref(),
             )?;
             let unit = Unit {
@@ -2753,6 +2762,17 @@ status = "active"
         );
         let err = parse_content(&catalog, PACKS, TEMPLATES).expect_err("must refuse");
         assert!(format!("{err:?}").contains("min_agentd_version"), "{err:?}");
+    }
+
+    #[test]
+    fn an_unparsable_max_agentd_version_is_refused() {
+        let catalog = CATALOG.replace(
+            "match = \"installed:postgresql\"",
+            "match = \"installed:postgresql\"\nmax_agentd_version = \"latest\"",
+        );
+        let err = parse_content(&catalog, PACKS, TEMPLATES).expect_err("must refuse");
+        let rendered = format!("{err:?}");
+        assert!(rendered.contains("max_agentd_version"), "{rendered}");
     }
 
     fn facts(os: &str, packages: &[&str]) -> StoredAgentFactSummary {
