@@ -3175,6 +3175,61 @@ status = "active"
     }
 
     #[test]
+    fn a_hand_written_spec_cannot_bypass_the_max_agentd_gate() {
+        let catalog = OVERRIDE_CATALOG.replace(
+            "match = \"port:5432\"",
+            "match = \"port:5432\"\nmax_agentd_version = \"0.10.0\"",
+        );
+        let content =
+            crate::app::content::parse_content(&catalog, OVERRIDE_PACKS, OVERRIDE_TEMPLATES)
+                .expect("fixture parses");
+        let roots = vec!["/data".to_string()];
+        let overrides = vec![override_source("port:5432", "/data/pg1/log")];
+        let with_version = |version: Option<&'static str>| crate::app::log_source::SourceContext {
+            log_sources: &overrides,
+            roots: &roots,
+            agent_version: version,
+            flow_interface: None,
+            sensitivity: Default::default(),
+        };
+
+        let err = super::validate_spec(
+            &content,
+            "linux",
+            "DatabaseService",
+            "linux-db",
+            None,
+            with_version(Some("0.11.0")),
+        )
+        .expect_err("new agentd must reject legacy unit");
+        assert!(err.message().contains("agent_too_new"), "{err:?}");
+        assert!(err.message().contains("0.10.0"), "{err:?}");
+
+        let err = super::validate_spec(
+            &content,
+            "linux",
+            "DatabaseService",
+            "linux-db",
+            None,
+            with_version(None),
+        )
+        .expect_err("unknown version must reject legacy unit");
+        assert!(err.message().contains("agent_too_new"), "{err:?}");
+
+        assert!(
+            super::validate_spec(
+                &content,
+                "linux",
+                "DatabaseService",
+                "linux-db",
+                None,
+                with_version(Some("0.10.0")),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn a_standard_directory_still_wins_when_it_really_exists() {
         // 反向兼容：标准目录在、没有覆盖 → 照旧采标准目录（不要一刀切掉 path_exists 的世界）。
         let content = override_content();

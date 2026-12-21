@@ -1740,6 +1740,35 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_view_pins_the_max_agentd_version_wire_name() {
+        let mut unit = view_unit("linux-db", "agent_too_new", Vec::new());
+        unit.max_agentd_version = Some("0.10.0".to_string());
+        let json = serde_json::to_value(&unit).expect("serialize");
+        assert_eq!(json["max_agentd_version"], "0.10.0");
+
+        let json = serde_json::to_value(view_unit("u", "selected", Vec::new())).expect("serialize");
+        assert!(json.get("max_agentd_version").is_none(), "{json}");
+    }
+
+    #[test]
+    fn an_agent_too_new_reason_names_both_versions() {
+        let mut unit = view_unit("linux-db", "agent_too_new", Vec::new());
+        unit.max_agentd_version = Some("0.10.0".to_string());
+        let reason = family_reason(
+            "agent_too_new",
+            &[unit],
+            &[],
+            &empty_expansion(),
+            None,
+            0,
+            Some("0.11.0"),
+        )
+        .expect("reason");
+        assert!(reason.contains("≤ 0.10.0"), "{reason}");
+        assert!(reason.contains("当前 0.11.0"), "{reason}");
+    }
+
+    #[test]
     fn an_unreadable_reason_names_the_familys_own_path() {
         let units = vec![view_unit(
             "linux-docker-container-stdout",
