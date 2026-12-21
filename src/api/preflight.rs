@@ -183,13 +183,13 @@ pub struct ProbeView {
 pub struct FamilyView {
     pub family: String,
     /// `grantable` | `absent` | `unprobed` | `unreadable` | `not_ready` | `source_unresolved`
-    /// | `agent_too_old`
+    /// | `agent_too_old` | `agent_too_new`
     ///
     /// 这些值就是「能不能授、不能的话为什么」，与授权时的排除原因一一对应。
     pub state: String,
     /// 与 `state` 同源的 canonical 原因码（D10，`collection_reason_kind` 闭集）：
     /// `match_unsatisfied` | `fact_not_collected` | `unreadable` | `collect_not_ready` |
-    /// `agent_too_old` | `source_not_resolved`；`grantable` 时省略。
+    /// `agent_too_old` | `agent_too_new` | `source_not_resolved`；`grantable` 时省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     /// 支撑该状态的一句话（`grantable` 且全部实例都定位到时为 `None`）。
@@ -221,13 +221,16 @@ pub struct InstanceCount {
 pub struct UnitView {
     pub unit_id: String,
     /// `selected` | `match_unsatisfied` | `fact_not_collected` | `unreadable` | `collect_not_ready`
-    /// | `source_not_resolved` | `agent_too_old`
+    /// | `source_not_resolved` | `agent_too_old` | `agent_too_new`
     pub result: String,
     /// 原始条件表达式（排障用的真相，别翻译）。
     pub match_expr: String,
     /// `agent_too_old` 时：本单元要求的最低 agentd 版本。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_agentd_version: Option<String>,
+    /// `agent_too_new` 时：本单元声明的最高 agentd 版本。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_agentd_version: Option<String>,
     /// `path_exists` / `not_path_exists` 条件的实测值。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<PathFactView>,
@@ -652,6 +655,7 @@ fn build_view(
                     .and_then(|excluded| excluded.condition.as_deref())
                     .and_then(|condition| condition.strip_prefix("agentd_min_version:"))
                     .map(str::to_string),
+                max_agentd_version: unit.max_agentd_version.clone(),
                 origin: Some(wist_contracts::work::unit_origin::CURATED.to_string()),
             });
         }
@@ -674,6 +678,7 @@ fn build_view(
                     result: result.to_string(),
                     match_expr: String::new(),
                     min_agentd_version: None,
+                    max_agentd_version: None,
                     paths: Vec::new(),
                     unresolved_sources: Vec::new(),
                     origin: Some(wist_contracts::work::unit_origin::HOST_CONFIG.to_string()),
@@ -689,6 +694,8 @@ fn build_view(
             // 比“没探到 / 找不到日志”更前置：旧 agentd 根本承接不了这些来源，
             // 再让运维去查路径只会把人带到错方向。
             "agent_too_old"
+        } else if units.iter().any(|unit| unit.result == "agent_too_new") {
+            "agent_too_new"
         } else if units.iter().any(|unit| unit.result == "unreadable") {
             "unreadable"
         } else if units
@@ -772,6 +779,7 @@ fn family_reason_code(state: &str) -> Option<&'static str> {
         "unreadable" => kind::UNREADABLE,
         "not_ready" => kind::COLLECT_NOT_READY,
         "agent_too_old" => kind::AGENT_TOO_OLD,
+        "agent_too_new" => kind::AGENT_TOO_NEW,
         "source_unresolved" => kind::SOURCE_NOT_RESOLVED,
         _ => return None,
     })
@@ -889,6 +897,29 @@ fn family_reason(
             } else {
                 Some(format!(
                     "这台机器的 agentd 需要 ≥ {required}（{current}），升级后自动恢复"
+                ))
+            }
+        }
+        "agent_too_new" => {
+            let maximum = units
+                .iter()
+                .filter(|unit| unit.result == "agent_too_new")
+                .find_map(|unit| unit.max_agentd_version.as_deref())
+                .unwrap_or("");
+            let current = match agent_version
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(current) => format!("当前 {current}"),
+                None => "当前版本还没上报".to_string(),
+            };
+            if maximum.is_empty() {
+                Some(format!(
+                    "这台机器的 agentd 版本太新（{current}），旧采集单元已停用"
+                ))
+            } else {
+                Some(format!(
+                    "这台机器的 agentd 版本超过旧单元的适用上限 ≤ {maximum}（{current}），旧采集单元已停用"
                 ))
             }
         }
@@ -1613,6 +1644,7 @@ mod tests {
             paths,
             unresolved_sources: Vec::new(),
             min_agentd_version: None,
+            max_agentd_version: None,
             origin: None,
         }
     }

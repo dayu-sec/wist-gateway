@@ -208,6 +208,8 @@ pub struct ResolvedSource {
     pub suffixes: Vec<String>,
     pub filters: ContainerFilters,
     pub drop_if_contains: Vec<String>,
+    /// Windows 事件日志 Event ID 过滤（其余来源为 None）。
+    pub event_filter: Option<wist_contracts::work::ExporterEventFilter>,
     /// `catalog`：目录里的字面值；`resolved`：由 `from_dir` 解析出来的。
     pub origin: &'static str,
     /// 实例引用（`port:5432`）；目录字面值没有。
@@ -224,6 +226,7 @@ impl ResolvedSource {
             suffixes: source.suffixes.clone(),
             filters: source.filters.clone(),
             drop_if_contains: source.drop_if_contains.clone(),
+            event_filter: source.event_filter.clone(),
             origin: "catalog",
             instance: String::new(),
         }
@@ -238,6 +241,7 @@ impl ResolvedSource {
             suffixes: source.suffixes.clone(),
             filters: source.filters.clone(),
             drop_if_contains: source.drop_if_contains.clone(),
+            event_filter: source.event_filter.clone(),
             origin: "resolved",
             instance: instance.to_string(),
         }

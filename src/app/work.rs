@@ -906,6 +906,18 @@ fn materialize_spec(
                 log_sources.agent_version.unwrap_or("未上报")
             )));
         }
+        if let Some(maximum) = unit.max_agentd_version.as_deref()
+            && !crate::app::agent_version::meets_maximum(log_sources.agent_version, maximum)
+        {
+            log::warn!(
+                "event=GrantAgentdTooNew unit={unit_id} maximum={maximum} current={}",
+                log_sources.agent_version.unwrap_or("unknown")
+            );
+            return Err(WorkRejection::Conflict(format!(
+                "unit {unit_id}: agent_too_new (旧单元只支持 agentd ≤ {maximum}，当前 {})",
+                log_sources.agent_version.unwrap_or("未上报")
+            )));
+        }
         // 与预检**同一份**判据（`expand` 里也是它）：字面值按实测裁掉不存在的，
         // `from_dir` 按实例展开。两处各写一套，就会「预检说可以、授权却拒绝」。
         let resolved = crate::app::log_source::resolve_unit_sources(unit, facts, log_sources);
@@ -916,6 +928,7 @@ fn materialize_spec(
             // 先拼成 wire 形态：能力判据看的就是**将要发出去的那条来源**
             // （字段一字不差，避免“按目录字段判、发出去却多带一个字段”）。
             let mut candidate = WorkSpecSource {
+                event_filter: source.event_filter.clone(),
                 kind: source.kind.clone(),
                 target: source.target.clone(),
                 // 「怎么读这条来源」跟工作内容一起发出去：agentd 不该自己去猜文件格式，
@@ -2170,7 +2183,10 @@ status = "active"
             "ApplicationLog",
             &facts,
             None,
-            Default::default(),
+            crate::app::log_source::SourceContext {
+                agent_version: Some("0.75.0"),
+                ..Default::default()
+            },
             &sources,
         )
         .expect("merged ApplicationLog spec");
@@ -2769,6 +2785,7 @@ status = "active"
         // glob 另有**父目录**判据，见下一个用例 —— 两件事分开测，免得改一个就以为动了另一个。
         let facts = facts_with_paths("linux", &[], &["/var/log/misc/*", "dmesg:panic"], &[]);
         let glob = crate::app::content::UnitSource {
+            event_filter: None,
             filters: Default::default(),
             kind: "FileGlob".to_string(),
             target: "/var/log/misc/*".to_string(),
@@ -2780,6 +2797,7 @@ status = "active"
             drop_if_contains: Vec::new(),
         };
         let exporter = crate::app::content::UnitSource {
+            event_filter: None,
             filters: Default::default(),
             kind: "Exporter".to_string(),
             target: "dmesg:panic".to_string(),
@@ -2811,6 +2829,7 @@ status = "active"
             &["/var/log/postgresql"],
         );
         let source = |target: &str| crate::app::content::UnitSource {
+            event_filter: None,
             filters: Default::default(),
             kind: "FileGlob".to_string(),
             target: target.to_string(),
@@ -2960,9 +2979,11 @@ status = "active"
             rule_ref: "agent_uplink".to_string(),
             search_roots: Vec::new(),
             min_agentd_version: None,
+            max_agentd_version: None,
             requires_privilege: "root".to_string(),
             status: "active".to_string(),
             sources: vec![UnitSource {
+                event_filter: None,
                 kind: "InterfaceFlow".to_string(),
                 target: "platform".to_string(),
                 from_dir: None,
@@ -3225,7 +3246,10 @@ status = "active"
             "ApplicationLog",
             &facts,
             None,
-            Default::default(),
+            crate::app::log_source::SourceContext {
+                agent_version: Some("0.75.0"),
+                ..Default::default()
+            },
             &sources,
         )
         .expect("merged ApplicationLog spec");
@@ -3255,6 +3279,82 @@ status = "active"
         let spec = WorkSpec::parse_any(&encoded).expect("spec");
         assert_eq!(spec.units.len(), 1);
         assert_eq!(spec.units[0].unit_id, custom_id);
+    }
+
+    #[test]
+    fn windows_security_units_carry_typed_event_filters() {
+        let content = real_content();
+        let facts = facts_with_paths("windows", &[], &[], &[]);
+        let (encoded, _) = super::derive_spec_with_origins(
+            &content,
+            "WindowsServer",
+            "windows",
+            "LoginSession",
+            &facts,
+            None,
+            crate::app::log_source::SourceContext {
+                agent_version: Some("0.76.0"),
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect("LoginSession spec");
+        let spec = WorkSpec::parse_any(&encoded).expect("spec");
+        let logon = spec
+            .units
+            .iter()
+            .find(|unit| unit.unit_id == "windows-evtlog-logon")
+            .expect("windows-evtlog-logon selected");
+        let source = logon
+            .sources
+            .iter()
+            .find(|source| source.target.starts_with("win-evtx-channel:Security"))
+            .expect("Security source");
+        let filter = source
+            .event_filter
+            .as_ref()
+            .expect("event filter preserved through gateway materialization");
+        assert!(filter.include_event_ids.contains(&4624));
+        assert!(filter.include_event_ids.contains(&4625));
+        assert!(
+            spec.units
+                .iter()
+                .all(|unit| unit.unit_id != "windows-evtlog-security"),
+            "new agent must not get the legacy full Security unit"
+        );
+    }
+
+    #[test]
+    fn legacy_agent_keeps_the_full_windows_event_units() {
+        let content = real_content();
+        let facts = facts_with_paths("windows", &[], &[], &[]);
+        let (encoded, _) = super::derive_spec_with_origins(
+            &content,
+            "WindowsServer",
+            "windows",
+            "LoginSession",
+            &facts,
+            None,
+            crate::app::log_source::SourceContext {
+                agent_version: Some("0.75.0"),
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect("LoginSession spec");
+        let spec = WorkSpec::parse_any(&encoded).expect("spec");
+        assert!(
+            spec.units
+                .iter()
+                .any(|unit| unit.unit_id == "windows-evtlog-security"),
+            "legacy agent should still get the full Security unit"
+        );
+        assert!(
+            spec.units
+                .iter()
+                .all(|unit| unit.unit_id != "windows-evtlog-logon"),
+            "legacy agent must not get the new min-version unit"
+        );
     }
 
     #[test]
@@ -3326,6 +3426,7 @@ status = "active"
 
     fn scope_source(target: &str) -> WorkSpecSource {
         WorkSpecSource {
+            event_filter: None,
             kind: "FileGlob".to_string(),
             target: target.to_string(),
             multiline: "none".to_string(),

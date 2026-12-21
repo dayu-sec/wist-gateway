@@ -3,6 +3,24 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.95.0-alpha] - 2026-12-21
+
+**Windows 安全审计事件的来源过滤与单元版本门控。**
+
+### 新增
+
+- 知识库单元来源支持 `event_filter`（`include_event_ids` / `exclude_event_ids`），
+  物化 `WorkSpec` 时原样传给 agentd；
+- 单元支持 `max_agentd_version`：旧全量单元可只服务旧 agent，新基线单元用
+  `min_agentd_version` 只服务新 agent；
+- 新增预检原因 `agent_too_new`（旧单元与新 agent 不匹配）。
+
+### 配套
+
+- 要求知识库 `>=0.26.0` / `wist-contracts >=0.24.1`；
+- 新 agent 的 Windows 基线不再默认全量采 Security / System / Application，
+  改由按面拆分、带 Event ID 来源参数的单元采集。
+
 ## [0.94.0-alpha] - 2026-12-21
 
 **Windows 主机指标：网关读出 `system_cpu_usage_ratio`（`cpu_usage_percent`）；安装名/目录统一为 `Wist Agent` / `WistAgent`。**

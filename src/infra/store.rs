@@ -1006,6 +1006,7 @@ impl StoredCustomLogSource {
             suffixes: self.suffixes.clone(),
             filters: Default::default(),
             drop_if_contains: self.drop_if_contains.clone(),
+            event_filter: None,
         }
     }
 }

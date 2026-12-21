@@ -23,9 +23,9 @@ use orion_error::prelude::*;
 use serde::Deserialize;
 use wist_contracts::fact_summary::EPHEMERAL_PORT_START;
 use wist_contracts::work::{
-    CONTAINER_LOG_ROOT, CollectionSourceKind, ContainerFilters, EXECUTABLE_SOURCE_KINDS, WorkSpec,
-    WorkSpecSource, WorkSpecUnit, is_container_log_target, is_dispatchable_source,
-    is_explicit_path,
+    CONTAINER_LOG_ROOT, CollectionSourceKind, ContainerFilters, EXECUTABLE_SOURCE_KINDS,
+    ExporterEventFilter, WorkSpec, WorkSpecSource, WorkSpecUnit, is_container_log_target,
+    is_dispatchable_source, is_explicit_path,
 };
 use wist_error::{ConfigError, ConfigReason, ConfigResult};
 
@@ -313,6 +313,9 @@ struct UnitRow {
     /// 报 `unsupported` 或静默拿不到候选 —— 不如在**授权前**就告诉人“升级 agentd”。
     #[serde(default)]
     min_agentd_version: Option<String>,
+    /// 这个单元只服务不超过该版本的 agentd（旧单元保留给旧 agent）。
+    #[serde(default)]
+    max_agentd_version: Option<String>,
     requires_privilege: String,
     status: String,
     // 单元来源（D8）：curated | host_config；旧目录缺省按 curated。
@@ -353,6 +356,9 @@ struct SourceRow {
     /// 噪音行丢弃的**精确子串**（默认空，只对 `FileGlob` 有意义）。
     #[serde(default)]
     drop_if_contains: Vec<String>,
+    /// Windows 事件日志 Event ID 过滤（只对 `win-evtx-*` 导出器有意义）。
+    #[serde(default)]
+    event_filter: Option<ExporterEventFilter>,
 }
 
 fn default_multiline() -> String {
@@ -441,6 +447,8 @@ pub struct Unit {
     ///
     /// `None` = 没有要求（旧目录、或完全不依赖新能力的单元）。
     pub min_agentd_version: Option<String>,
+    /// 这个单元只服务不超过该版本的 agentd（旧单元保留给旧 agent）。
+    pub max_agentd_version: Option<String>,
     pub requires_privilege: String,
     /// **采集就绪度**：`active` = 采集要素齐（有来源，且至少一条来源 agentd 真能执行）
     /// → 可以派下去采原文。派活闸门看的就是它。
@@ -470,6 +478,8 @@ pub struct UnitSource {
     pub filters: ContainerFilters,
     /// 含这些子串的记录整条丢弃；空 = 不丢。
     pub drop_if_contains: Vec<String>,
+    /// Windows 事件日志 Event ID 过滤；`None` = 不过滤。
+    pub event_filter: Option<ExporterEventFilter>,
 }
 
 impl UnitSource {
@@ -660,6 +670,10 @@ fn build_content(
                 &format!("unit {}", row.unit_id),
                 row.min_agentd_version.as_deref(),
             )?;
+            let unit_max_agentd = normalize_min_agentd(
+                &format!("unit {}", row.unit_id),
+                row.max_agentd_version.as_deref(),
+            )?;
             let unit = Unit {
                 unit_id: row.unit_id,
                 family: row.family,
@@ -679,6 +693,7 @@ fn build_content(
                     package_min_agentd.as_deref(),
                     unit_min_agentd.as_deref(),
                 ),
+                max_agentd_version: unit_max_agentd,
                 requires_privilege: row.requires_privilege,
                 status: row.status,
                 sources: row
@@ -694,6 +709,7 @@ fn build_content(
                         suffixes: source.suffixes,
                         filters: source.filters,
                         drop_if_contains: source.drop_if_contains,
+                        event_filter: source.event_filter,
                     })
                     .collect(),
             };
@@ -1277,6 +1293,7 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
                     suffixes: source.suffixes.clone(),
                     filters: source.filters.clone(),
                     drop_if_contains: source.drop_if_contains.clone(),
+                    event_filter: source.event_filter.clone(),
                 })
                 .collect(),
             sensitivity: None,
@@ -1879,6 +1896,17 @@ impl ContentSet {
                         unit_id: unit.unit_id.clone(),
                         reason_code: "agent_too_old".to_string(),
                         condition: Some(format!("agentd_min_version:{required}")),
+                    });
+                    continue;
+                }
+                // 反向版本门控：旧单元只服务旧 agent（新基线用新单元替换）。
+                if let Some(maximum) = unit.max_agentd_version.as_deref()
+                    && !crate::app::agent_version::meets_maximum(sources.agent_version, maximum)
+                {
+                    excluded.push(ExcludedUnit {
+                        unit_id: unit.unit_id.clone(),
+                        reason_code: "agent_too_new".to_string(),
+                        condition: Some(format!("agentd_max_version:{maximum}")),
                     });
                     continue;
                 }
@@ -2596,6 +2624,43 @@ status = "active"
         assert_eq!(excluded_by(Some("0.10.0")), None);
     }
 
+    #[test]
+    fn a_unit_can_keep_old_agents_only_with_a_maximum_version() {
+        let catalog = CATALOG.replace(
+            "match = \"installed:postgresql\"",
+            "match = \"installed:postgresql\"\nmax_agentd_version = \"0.10.0\"",
+        );
+        let content = parse_content(&catalog, PACKS, TEMPLATES).expect("parses");
+        let facts = facts("linux", &["postgresql"]);
+        let roots: Vec<String> = Vec::new();
+
+        let excluded_by = |version: Option<&str>| {
+            let expansion = content
+                .expand("linux-data", &facts, context(&roots, version))
+                .expect("expand");
+            expansion
+                .excluded_units
+                .iter()
+                .find(|unit| unit.unit_id == "linux-db")
+                .map(|unit| (unit.reason_code.clone(), unit.condition.clone()))
+        };
+
+        assert_eq!(excluded_by(Some("0.10.0")), None, "旧 agent 仍由旧单元服务");
+        assert_eq!(
+            excluded_by(Some("0.11.0")),
+            Some((
+                "agent_too_new".to_string(),
+                Some("agentd_max_version:0.10.0".to_string())
+            )),
+            "超过上限的新 agent 不再拿旧单元"
+        );
+        assert_eq!(
+            excluded_by(None).map(|(code, _)| code),
+            Some("agent_too_new".to_string()),
+            "没上报版本时保守不派旧单元"
+        );
+    }
+
     /// 指标单元的 `min_agentd_version`：旧 agent **前置排除**（理由能直接指出升级），
     /// 够版本时**真的派下去** —— 这条同时钉住一个容易漏的边界：
     /// `KeyProcessMetrics` 单元没有 `FileGlob` 来源，不能被「日志源解析」判成
@@ -3018,10 +3083,12 @@ target = "/var/log/x.log"
             rule_ref: String::new(),
             search_roots: Vec::new(),
             min_agentd_version: None,
+            max_agentd_version: None,
             requires_privilege: "none".to_string(),
             status: "draft".to_string(),
             origin: "curated".to_string(),
             sources: vec![SourceRow {
+                event_filter: None,
                 filters: Default::default(),
                 kind: "FileGlob".to_string(),
                 target: "/var/log/x.log".to_string(),
@@ -3076,6 +3143,7 @@ target = "/var/log/x.log"
                         rule_ref: String::new(),
                         search_roots: Vec::new(),
                         min_agentd_version: None,
+                        max_agentd_version: None,
                         requires_privilege: "none".to_string(),
                         status: "active".to_string(),
                         sources: Vec::new(),

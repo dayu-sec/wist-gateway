@@ -195,11 +195,13 @@ mod tests {
             rule_ref: String::new(),
             search_roots: search_roots.iter().map(|root| root.to_string()).collect(),
             min_agentd_version: None,
+            max_agentd_version: None,
             requires_privilege: "root".to_string(),
             status: "active".to_string(),
             sources: services
                 .iter()
                 .map(|service| UnitSource {
+                    event_filter: None,
                     kind: "FileGlob".to_string(),
                     target: String::new(),
                     from_dir: Some(format!("log_source:{service}")),
@@ -289,6 +291,7 @@ mod tests {
     fn a_source_without_from_dir_is_not_a_service() {
         let mut db = unit("linux-db-service", &[], &["/data"]);
         db.sources.push(UnitSource {
+            event_filter: None,
             kind: "FileGlob".to_string(),
             target: "/var/log/x.log".to_string(),
             from_dir: None,

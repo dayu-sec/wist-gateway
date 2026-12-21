@@ -172,6 +172,23 @@ pub fn meets_minimum(current: Option<&str>, required: &str) -> bool {
     }
 }
 
+/// 这台机器是否不超过 `maximum`（旧单元只服务旧 agent）。
+///
+/// 语义与 [`meets_minimum`] 对称：要求的版本不可解析 → 放行（装载期已拦）；
+/// agent 版本没报 / 不可解析 → 不满足（拿不准就不把旧语法发给新 agent）。
+pub fn meets_maximum(current: Option<&str>, maximum: &str) -> bool {
+    let Some(maximum) = AgentVersion::parse(maximum) else {
+        return true;
+    };
+    let Some(current) = current.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    match AgentVersion::parse(current) {
+        Some(current) => current <= maximum,
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,7 +2,7 @@
 
 [package]
 name = "wist-gateway"
-version = "0.94.0" #@gxl:set(version)
+version = "0.95.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -23,7 +23,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 rustls-pki-types = "1"
 rustls-webpki = "0.103"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-wist-contracts = { version = "0.24" }
+wist-contracts = { version = "0.24.1" }
 # 本地联调：指向 ../wist-contracts 时解开下一行（与上面二选一）
 #wist-contracts = { version = "0.12", path = "../wist-contracts" }
 # 控制面 wire 类型（enrollment / agent_status / gateway / work / agent_uplink 都在这一层）。
@@ -137,4 +137,3 @@ tower = { version = "0.5", features = ["util"] }
 # wist-api = { path = "../wist-api" }
 # wist-metrics = { path = "../wist-metrics" }
 # wist-validate = { path = "../wist-validate" }
-
