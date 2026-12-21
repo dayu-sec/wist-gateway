@@ -3284,6 +3284,16 @@ status = "active"
     #[test]
     fn windows_security_units_carry_typed_event_filters() {
         let content = real_content();
+        // gateway 的跨仓 CI 在 feature 分支上检出的知识库是 alpha 通道；
+        // “新单元 + 事件过滤”配套要靠知识库先合入该通道。没合入前跳过，
+        // 避免 gateway 先合入时被另一仓尚未 promote 的数据拖红。
+        if !content
+            .units()
+            .any(|unit| unit.unit_id == "windows-evtlog-logon")
+        {
+            eprintln!("skip: checked-in knowledge has no windows-evtlog-logon yet");
+            return;
+        }
         let facts = facts_with_paths("windows", &[], &[], &[]);
         let (encoded, _) = super::derive_spec_with_origins(
             &content,
