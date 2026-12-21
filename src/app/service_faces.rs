@@ -163,7 +163,7 @@ mod tests {
     fn the_checked_in_projection_maps_databases_and_kafka() {
         let path = crate::test_support::knowledge_file("service-faces.toml");
         let table = load_optional(&path).expect("load").expect("present");
-        assert_eq!(table.catalog_version, Some(43));
+        assert_eq!(table.catalog_version, Some(44));
         assert_eq!(
             table.metric_faces_for("postgres"),
             vec!["DatabaseMetrics".to_string()]

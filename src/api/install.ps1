@@ -114,7 +114,7 @@ if (-not $isAdmin) {
 
 # 与 MSI 同一个安装布局：二进制在 Program Files，配置在 ProgramData（服务参数里的 config-dir）。
 if ([string]::IsNullOrEmpty($BinDir)) {
-    $BinDir = 'C:\Program Files\Wist\WARP Agent'
+    $BinDir = 'C:\Program Files\Wist\WistAgent'
 }
 if ([string]::IsNullOrEmpty($ConfigDir)) {
     $ConfigDir = 'C:\ProgramData\wist-agentd\conf'

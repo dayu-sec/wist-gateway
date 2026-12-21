@@ -3,6 +3,33 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.94.0-alpha] - 2026-12-21
+
+**Windows 主机指标：网关读出 `system_cpu_usage_ratio`（`cpu_usage_percent`）；安装名/目录统一为 `Wist Agent` / `WistAgent`。**
+
+### 新增
+
+- `GET /api/v1/admin/agents/{agent_id}/host-metrics` 与 `/api/v1/admin/agents/host-metrics` 追加
+  `cpu_usage_percent`（0–100，由 `system_cpu_usage_ratio` × 100）；详情补 `history.cpu_usage_percent` 序列。
+  Windows 不产出负载均值（`system_load_average_*`），页面改用它展示 CPU。
+- 列表摘要白名单加入 `system_cpu_usage_ratio`。
+
+### 变更
+
+- Windows 安装脚本默认目录 `C:\Program Files\Wist\WistAgent`（原 `WARP Agent`），
+  `docs/design/windows-agent-install.md` 同步。
+
+### 修正
+
+- 知识库 `catalog_version` 43 → 44：`sensitivity-policy.toml` / `service-faces.toml` 的已装载版本断言同步到 44。
+- `query_all_host_metrics` 的逐序列合并抽成纯函数 `merge_summary_series`，补单测（百分比换算、身份 join、
+  未注册 agent 过滤）。
+
+### 测试
+
+- `cargo test --lib`：`build_metrics_reads_cpu_usage_ratio_as_percent`、
+  `summary_merge_reads_cpu_usage_ratio_as_percent`、白名单断言 `system_cpu_usage_ratio`。
+
 ## [0.93.0-alpha] - 2026-12-20
 
 **Windows 机器的远程安装路径：`install.ps1` + `windows_install_code` + zip 安装包解析。**

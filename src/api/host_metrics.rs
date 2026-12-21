@@ -43,6 +43,12 @@ pub struct AgentHostMetrics {
     pub load_average_5m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub load_average_15m: Option<f64>,
+    /// 整机 CPU 使用率（0–100，来自 `system_cpu_usage_ratio` × 100）。
+    ///
+    /// 负载均值是 unix 语义：Windows 不产出 `system_load_average_*`。CPU 使用率三平台都有
+    /// （Windows 由逐核累计时间派生），所以页面在缺负载均值时回落到它。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_percent: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uptime_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +94,8 @@ pub struct AgentHostMetricsHistory {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_average_15m: Vec<(i64, f64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_usage_percent: Vec<(i64, f64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_total_kb: Vec<(i64, f64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_available_kb: Vec<(i64, f64)>,
@@ -106,6 +114,9 @@ pub struct AgentHostMetricsSummary {
     pub ip_addresses: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub load_average_1m: Option<f64>,
+    /// 整机 CPU 使用率（0–100）；口径见 [`AgentHostMetrics::cpu_usage_percent`]。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_percent: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_total_kb: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,6 +227,7 @@ pub async fn get_all_agents_host_metrics(
 /// 列表页只需要的指标名（白名单）。新增旧名会让列表页退回到旧口径，由测试钉住。
 const SUMMARY_METRIC_NAMES: &[&str] = &[
     "system_load_average_1m",
+    "system_cpu_usage_ratio",
     "system_memory_total_bytes",
     "system_memory_available_bytes",
     "system_disk_usage_ratio",
@@ -247,55 +259,69 @@ async fn query_all_host_metrics(
         .cloned()
         .unwrap_or_default()
     {
-        let agent = item["metric"]["agent"].as_str().unwrap_or("").to_string();
-        // 只保留注册表里认识的 agent：`/hosts` 的语义是「有指标上报的已注册机器」。
-        // 注意：未升级的旧 agent 只写旧名（已不再解析），会暂时从这个列表消失，升级后自动回来。
-        let Some(identity) = identities.get(&agent) else {
-            continue;
-        };
-        let name = item["metric"]["__name__"].as_str().unwrap_or("");
-        let value = scalar_value(&item);
-        let entry = map
-            .entry(agent.clone())
-            .or_insert_with(|| AgentHostMetricsSummary {
-                agent_id: agent.clone(),
-                node_id: identity.node_id.clone(),
-                hostname: identity.hostname.clone(),
-                ip_addresses: identity.ip_addresses.clone(),
-                load_average_1m: None,
-                memory_total_kb: None,
-                memory_available_kb: None,
-                disk_usage_percent: None,
-                max_filesystem_usage_percent: None,
-                max_filesystem_usage_mount: None,
-            });
-        match name {
-            "system_load_average_1m" => entry.load_average_1m = parse_f64(value),
-            "system_memory_total_bytes" => {
-                entry.memory_total_kb = parse_i64(value).map(|bytes| bytes / 1024)
-            }
-            "system_memory_available_bytes" => {
-                entry.memory_available_kb = parse_i64(value).map(|bytes| bytes / 1024)
-            }
-            "system_disk_usage_ratio" if is_system_disk(&item) => {
-                entry.disk_usage_percent = parse_f64(value).map(|ratio| ratio * 100.0)
-            }
-            "system_filesystem_usage_ratio" => {
-                if let Some(mountpoint) = item["metric"]["mountpoint"].as_str()
-                    && let Some(usage) = parse_f64(value).map(|ratio| ratio * 100.0)
-                {
-                    record_filesystem_usage(entry, mountpoint, usage);
-                }
-            }
-            // 只补注册表缺的字段：注册表有值时它是权威（全量网卡列表 > 单值主 IP）。
-            "system_host_info" => apply_host_info(entry, &item),
-            _ => {}
-        }
+        merge_summary_series(&mut map, identities, &item);
     }
 
     let mut summaries: Vec<AgentHostMetricsSummary> = map.into_values().collect();
     summaries.sort_by(|left, right| left.agent_id.cmp(&right.agent_id));
     Ok(summaries)
+}
+
+/// 把一条 VM 序列并入列表摘要（纯函数，便于单测）。
+///
+/// 只保留注册表里认识的 agent：`/hosts` 的语义是「有指标上报的已注册机器」。
+/// 注意：未升级的旧 agent 只写旧名（已不再解析），会暂时从这个列表消失，升级后自动回来。
+fn merge_summary_series(
+    summaries: &mut HashMap<String, AgentHostMetricsSummary>,
+    identities: &HashMap<String, StoredAgentIdentity>,
+    item: &serde_json::Value,
+) {
+    let agent = item["metric"]["agent"].as_str().unwrap_or("").to_string();
+    let Some(identity) = identities.get(&agent) else {
+        return;
+    };
+    let name = item["metric"]["__name__"].as_str().unwrap_or("");
+    let value = scalar_value(item);
+    let entry = summaries
+        .entry(agent.clone())
+        .or_insert_with(|| AgentHostMetricsSummary {
+            agent_id: agent.clone(),
+            node_id: identity.node_id.clone(),
+            hostname: identity.hostname.clone(),
+            ip_addresses: identity.ip_addresses.clone(),
+            load_average_1m: None,
+            memory_total_kb: None,
+            memory_available_kb: None,
+            disk_usage_percent: None,
+            cpu_usage_percent: None,
+            max_filesystem_usage_percent: None,
+            max_filesystem_usage_mount: None,
+        });
+    match name {
+        "system_load_average_1m" => entry.load_average_1m = parse_f64(value),
+        "system_cpu_usage_ratio" => {
+            entry.cpu_usage_percent = parse_f64(value).map(|ratio| ratio * 100.0)
+        }
+        "system_memory_total_bytes" => {
+            entry.memory_total_kb = parse_i64(value).map(|bytes| bytes / 1024)
+        }
+        "system_memory_available_bytes" => {
+            entry.memory_available_kb = parse_i64(value).map(|bytes| bytes / 1024)
+        }
+        "system_disk_usage_ratio" if is_system_disk(item) => {
+            entry.disk_usage_percent = parse_f64(value).map(|ratio| ratio * 100.0)
+        }
+        "system_filesystem_usage_ratio" => {
+            if let Some(mountpoint) = item["metric"]["mountpoint"].as_str()
+                && let Some(usage) = parse_f64(value).map(|ratio| ratio * 100.0)
+            {
+                record_filesystem_usage(entry, mountpoint, usage);
+            }
+        }
+        // 只补注册表缺的字段：注册表有值时它是权威（全量网卡列表 > 单值主 IP）。
+        "system_host_info" => apply_host_info(entry, item),
+        _ => {}
+    }
 }
 
 async fn query_host_metrics(vm_url: &str, agent_id: &str) -> Result<AgentHostMetrics, String> {
@@ -338,6 +364,7 @@ fn build_metrics(
         load_average_1m: None,
         load_average_5m: None,
         load_average_15m: None,
+        cpu_usage_percent: None,
         uptime_seconds: None,
         memory_total_kb: None,
         memory_available_kb: None,
@@ -393,6 +420,9 @@ fn build_metrics(
         }
         match name {
             "system_load_average_1m" => metrics.load_average_1m = parse_f64(value),
+            "system_cpu_usage_ratio" => {
+                metrics.cpu_usage_percent = parse_f64(value).map(|ratio| ratio * 100.0)
+            }
             "system_load_average_5m" => metrics.load_average_5m = parse_f64(value),
             "system_load_average_15m" => metrics.load_average_15m = parse_f64(value),
             "system_uptime_seconds" => metrics.uptime_seconds = parse_f64(value),
@@ -439,6 +469,7 @@ fn build_metrics(
         let points = series_points(&item);
         match name {
             "system_load_average_1m" => history.load_average_1m = points,
+            "system_cpu_usage_ratio" => history.cpu_usage_percent = scale_points(points, 100.0),
             "system_load_average_5m" => history.load_average_5m = points,
             "system_load_average_15m" => history.load_average_15m = points,
             "system_memory_total_bytes" => {
@@ -561,9 +592,11 @@ fn parse_i64(value: Option<&str>) -> Option<i64> {
 mod tests {
     use super::{
         AgentHostMetricsSummary, SUMMARY_METRIC_NAMES, apply_host_info, build_metrics,
-        merge_registry_identity, record_filesystem_usage,
+        merge_registry_identity, merge_summary_series, record_filesystem_usage,
     };
+    use crate::infra::StoredAgentIdentity;
     use serde_json::json;
+    use std::collections::HashMap;
 
     fn summary() -> AgentHostMetricsSummary {
         AgentHostMetricsSummary {
@@ -572,6 +605,7 @@ mod tests {
             hostname: String::new(),
             ip_addresses: Vec::new(),
             load_average_1m: None,
+            cpu_usage_percent: None,
             memory_total_kb: None,
             memory_available_kb: None,
             disk_usage_percent: None,
@@ -647,6 +681,74 @@ mod tests {
     }
 
     #[test]
+    fn build_metrics_reads_cpu_usage_ratio_as_percent() {
+        // Windows 没有 load average：页面的 CPU 卡片靠 `system_cpu_usage_ratio`（0–1 → 百分比）。
+        let instant = json!({
+            "data": {
+                "result": [
+                    {"metric": {"__name__": "system_cpu_usage_ratio"}, "value": [1, "0.42"]}
+                ]
+            }
+        });
+        let range = json!({
+            "data": {
+                "result": [
+                    {"metric": {"__name__": "system_cpu_usage_ratio"}, "values": [[100, "0.40"], [130, "0.42"]]}
+                ]
+            }
+        });
+
+        let metrics = build_metrics("agent-001", &instant, &range);
+
+        assert_eq!(metrics.cpu_usage_percent, Some(42.0));
+        assert_eq!(metrics.load_average_1m, None);
+        let history = metrics.history.expect("history");
+        assert_eq!(
+            history.cpu_usage_percent,
+            vec![(100_000, 40.0), (130_000, 42.0)]
+        );
+    }
+
+    #[test]
+    fn summary_merge_reads_cpu_usage_ratio_as_percent() {
+        // 列表页同口径：Windows 无负载均值时用 `cpu_usage_percent` 排序/分级。
+        let mut identities = HashMap::new();
+        identities.insert(
+            "agent-1".to_string(),
+            StoredAgentIdentity {
+                agent_id: "agent-1".to_string(),
+                node_id: "node-1".to_string(),
+                hostname: "win-01".to_string(),
+                ip_addresses: vec!["Ethernet 10.0.0.8/24".to_string()],
+            },
+        );
+        let mut summaries = HashMap::new();
+        merge_summary_series(
+            &mut summaries,
+            &identities,
+            &json!({"metric": {"__name__": "system_cpu_usage_ratio", "agent": "agent-1"}, "value": [1, "0.37"]}),
+        );
+        merge_summary_series(
+            &mut summaries,
+            &identities,
+            &json!({"metric": {"__name__": "system_memory_total_bytes", "agent": "agent-1"}, "value": [1, "1073741824"]}),
+        );
+        // 未注册的 agent 不进列表。
+        merge_summary_series(
+            &mut summaries,
+            &identities,
+            &json!({"metric": {"__name__": "system_cpu_usage_ratio", "agent": "unknown"}, "value": [1, "0.5"]}),
+        );
+
+        let row = summaries.get("agent-1").expect("agent-1 row");
+        assert_eq!(row.cpu_usage_percent, Some(37.0));
+        assert_eq!(row.load_average_1m, None);
+        assert_eq!(row.memory_total_kb, Some(1_048_576));
+        assert_eq!(row.hostname, "win-01");
+        assert!(!summaries.contains_key("unknown"));
+    }
+
+    #[test]
     fn host_info_only_fills_missing_registry_fields() {
         // 注册表有值时它是权威：多网卡列表不能被单值主 IP 覆盖。
         let mut with_registry = summary();
@@ -681,6 +783,11 @@ mod tests {
             assert!(!name.contains('.'), "legacy name in whitelist: {name}");
             assert!(name.starts_with("system_"), "unexpected namespace: {name}");
         }
+        // Windows 没有负载均值：列表页 CPU 列的回退指标必须在白名单里。
+        assert!(
+            SUMMARY_METRIC_NAMES.contains(&"system_cpu_usage_ratio"),
+            "cpu usage ratio missing from summary whitelist"
+        );
     }
 
     #[test]

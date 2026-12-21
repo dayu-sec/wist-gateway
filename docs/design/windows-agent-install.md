@@ -74,7 +74,7 @@ HTTP 层据此追加 `windows_install_code`；命令从 `bootstrap_bundle.platfo
    （本机用自签 CA 的模拟网关实测踩到过）。引导命令里的脚本下载同样带该参数。
 5. **停旧服务**：Windows 上运行中的 exe 不能被覆盖 / 改名，所以先
    `wist-agentd.exe service uninstall`（旧版本不认时回落 `sc.exe stop/delete`），等进程退出。
-6. **装二进制**：复制三件 exe + `compat.json` 到 `C:\Program Files\Wist\WARP Agent`
+6. **装二进制**：复制三件 exe + `compat.json` 到 `C:\Program Files\Wist\WistAgent`
    （与 MSI 同一布局，可用 `WIST_AGENTD_BIN_DIR` 覆盖）；`wist-agentd.exe version` 自检。
 7. **写初始配置**：`curl.exe --cacert` 下载到 `C:\ProgramData\wist-agentd\conf\agentd.toml`
    （与 agentd 系统级配置目录一致）；用 `icacls` 把配置目录 / 文件收紧为
