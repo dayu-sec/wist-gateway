@@ -68,8 +68,10 @@ impl std::fmt::Debug for MaintenanceGrants {
 impl MaintenanceGrants {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
         let path = path.into();
-        let mut params = StoreParams::default();
-        params.known_roles = vec![MAINTENANCE_ROLE.to_string()];
+        let mut params = StoreParams {
+            known_roles: vec![MAINTENANCE_ROLE.to_string()],
+            ..Default::default()
+        };
         params
             .max_ttl_by_role
             .insert(MAINTENANCE_ROLE.to_string(), MAX_TTL_SECONDS);
@@ -92,8 +94,10 @@ impl MaintenanceGrants {
     }
 
     pub fn in_memory() -> Self {
-        let mut params = StoreParams::default();
-        params.known_roles = vec![MAINTENANCE_ROLE.to_string()];
+        let mut params = StoreParams {
+            known_roles: vec![MAINTENANCE_ROLE.to_string()],
+            ..Default::default()
+        };
         params
             .max_ttl_by_role
             .insert(MAINTENANCE_ROLE.to_string(), MAX_TTL_SECONDS);
@@ -174,7 +178,7 @@ impl MaintenanceGrants {
                 revoked_at: entry.revoked_at,
             })
             .collect();
-        items.sort_by(|left, right| right.expires_at.cmp(&left.expires_at));
+        items.sort_by_key(|item| std::cmp::Reverse(item.expires_at));
         items
     }
 
