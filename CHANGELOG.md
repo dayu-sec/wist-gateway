@@ -3,6 +3,14 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.96.1-alpha] - 2026-12-23
+
+**对齐 `wist-knowledge@alpha` 的 catalog 45（修复发布门禁）。**
+
+### 修正
+
+- 已装载 `sensitivity-policy.toml` / `service-faces.toml` 的 `catalog_version` 断言同步到 45。
+
 ## [0.96.0-alpha] - 2026-12-23
 
 **维护授权码（`wmg_…`）与两种角色（管理员 / 维护员）。**
