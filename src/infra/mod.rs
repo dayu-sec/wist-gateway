@@ -20,6 +20,9 @@ pub use plan_signing::*;
 // NOTE(hand-added): 环回面「本机对端」判据（容器里「宿主」= 网络网关）。见本模块文件头注释。
 pub mod local_peer;
 pub use local_peer::*;
+// NOTE(hand-added): 维护授权码（客户签发给中心，作为访问 gateway-api 的临时凭据）。
+pub mod maintenance;
+pub use maintenance::*;
 pub mod secret;
 pub use secret::*;
 pub mod single_instance;

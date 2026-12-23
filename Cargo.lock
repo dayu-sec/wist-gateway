@@ -3554,11 +3554,14 @@ dependencies = [
 
 [[package]]
 name = "wist-auth"
-version = "0.1.1"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2115b61b4c87f042e6af7780362e9e8ebc9900214d4ebf0b775c0c06f4fc754c"
+checksum = "c58384c91ddbb080e1d153000a88a974101a749489f203cdb1ed9daaa5954e93"
 dependencies = [
  "http",
+ "ring",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
 ]
 

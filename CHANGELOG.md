@@ -3,6 +3,37 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+**维护授权码（`wmg_…`）与两种角色（管理员 / 维护员）。**
+
+### 新增
+
+- `POST/GET /api/v1/admin/maintenance-grants` 与
+  `POST /api/v1/admin/maintenance-grants/{grant_id}/revoke`：网关本地签发有时效（60s–90d）、
+  可撤销的维护授权码（`wmg_…`，只落 sha256，受众 `wist-gateway`）。
+- 管理面鉴权区分 **admin**（`admin_api_token`）与 **maintenance**（维护码）：维护员可访问控制台维护面，
+  访问管理员专属路径/方法返回 `403 admin_role_required`（凭据管理、接入券、approver 密钥、
+  key-services grants、DELETE、环回面等一律拒绝；安装策略 / 上联 / 发现等配置只读）。
+- 维护码签发 / 撤销写审计日志，首次使用记 `event=MaintenanceGrantFirstUsed` 并落盘已用 id；
+  请求级 actor（`admin:<指纹>` / `maintenance:<id>:<subject>`）写入审计字段。
+- 维护码与管理员 token 分桶限流；经中心代理（本机 host peer）携带 `x-wist-proxy-client` 时按身份分桶。
+
+### 变更
+
+- 维护授权接口响应（含鉴权失败 / 未找到）与角色拒绝响应统一 `Cache-Control: no-store`。
+- 依赖 `wist-auth` 升级到 0.4（credential 特性）。
+
+### 修正
+
+- 维护员路径校验改为逐段 percent-decode 后匹配，封堵 `%2e%2e` / `%2f` / 编码管理员路径绕过。
+
+### 测试
+
+- 角色边界集成测试 `maintenance_role_is_scoped_and_admin_role_is_full`、`maintenance_grant_responses_are_no_store`；
+- 维护码持久化（重开仍校验 / 已用 id 落盘）、错误受众、空 subject、列表与撤销、TTL 下限；
+- 维护员编码穿越与路径矩阵单测；限流分桶测试。
+
 ## [0.95.0-alpha] - 2026-12-21
 
 **Windows 安全审计事件的来源过滤与单元版本门控。**

@@ -7730,6 +7730,118 @@ async fn admin_rate_limit_ignores_missing_bearer_requests() {
     assert_eq!(accepted.status(), StatusCode::OK);
 }
 
+/// 维护码桶被封不能连带封掉管理员 token（经中心代理时两者都来自 gwlinkd 本机 IP）。
+#[tokio::test]
+async fn maintenance_failures_do_not_block_admin_token_bucket() {
+    let env = TestEnv::new().await;
+    let app = router(env.config.clone(), env.store_handle.clone());
+
+    for _ in 0..5 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/agent/install-code")
+                    .header("authorization", "Bearer wmg_wrong-maintenance-code")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("route response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/agent/install-code")
+                .header("authorization", "Bearer wmg_wrong-maintenance-code")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let admin = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/agent/install-code")
+                .header("authorization", format!("Bearer {TEST_ADMIN_API_TOKEN}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(admin.status(), StatusCode::OK);
+}
+
+/// 可信代理身份（本机 peer + x-wist-proxy-client）按人隔离维护码限流桶；
+/// 外部直连伪造同名头无效。
+#[tokio::test]
+async fn proxy_client_identity_isolates_maintenance_buckets() {
+    use std::net::SocketAddr;
+
+    use axum::extract::connect_info::MockConnectInfo;
+
+    let env = TestEnv::new().await;
+    let app = router(env.config.clone(), env.store_handle.clone());
+    let request_from = |ip: [u8; 4], port: u16, proxy_client: &str| {
+        let mut request = Request::builder()
+            .method("GET")
+            .uri("/api/v1/agent/install-code")
+            .header("x-wist-proxy-client", proxy_client)
+            .header("authorization", "Bearer wmg_wrong-maintenance-code")
+            .body(Body::empty())
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(MockConnectInfo(SocketAddr::from((ip, port))));
+        request
+    };
+
+    for _ in 0..5 {
+        let response = app
+            .clone()
+            .oneshot(request_from([127, 0, 0, 1], 40100, "admin:aaa"))
+            .await
+            .expect("route response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let blocked = app
+        .clone()
+        .oneshot(request_from([127, 0, 0, 1], 40100, "admin:aaa"))
+        .await
+        .expect("route response");
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 同一本机来源、不同代理身份 → 有自己的桶，不被封。
+    let other = app
+        .clone()
+        .oneshot(request_from([127, 0, 0, 1], 40101, "admin:bbb"))
+        .await
+        .expect("route response");
+    assert_eq!(other.status(), StatusCode::UNAUTHORIZED);
+
+    // 外部源伪造代理身份无效：同 IP 即使换身份也共享自己的桶（5 次后封）。
+    for _ in 0..5 {
+        let response = app
+            .clone()
+            .oneshot(request_from([192, 0, 2, 9], 40102, "admin:spoof-1"))
+            .await
+            .expect("route response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let spoof_blocked = app
+        .oneshot(request_from([192, 0, 2, 9], 40103, "admin:spoof-2"))
+        .await
+        .expect("route response");
+    assert_eq!(spoof_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[tokio::test]
 async fn admin_rate_limit_ignores_spoofed_forwarded_headers() {
     let env = TestEnv::new().await;
@@ -13259,6 +13371,7 @@ async fn test_state() -> ApiState {
         key_services: Arc::new(std::sync::RwLock::new(
             crate::app::key_service::KeyServiceSnapshot::default(),
         )),
+        maintenance: Arc::new(crate::infra::MaintenanceGrants::in_memory()),
     }
 }
 
@@ -29245,4 +29358,207 @@ async fn sensitivity_tenant_override_round_trips_and_validates_the_closed_sets()
     )
     .await;
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// 两种角色：管理员（admin token）全量；维护员（`wmg_` 维护码）只能走控制台维护面，
+/// 凭据/身份/安全配置返回 403 `admin_role_required`，且不能访问环回面路径。
+#[tokio::test]
+async fn maintenance_role_is_scoped_and_admin_role_is_full() {
+    let state = test_state().await;
+    let issued = state
+        .maintenance
+        .issue("center-ops", Some(600))
+        .expect("issue maintenance grant");
+
+    // 维护员可以读普通管理面。
+    let response = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/admin/agents")
+                .header("authorization", format!("Bearer {}", issued.code))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 维护员不能管理维护授权码（primary-only）：403 而不是 401，避免前端清掉维护码。
+    let response = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/admin/maintenance-grants")
+                .header("authorization", format!("Bearer {}", issued.code))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_no_store(&response);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "admin_role_required", "{body}");
+
+    // 维护员不能写安全/接入配置（即使 handler 只做 require_admin_bearer，中间件也拦住）。
+    let response = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/agent/install-policy")
+                .header("authorization", format!("Bearer {}", issued.code))
+                .header("content-type", "application/json")
+                .body(Body::from("{\"ttl_seconds\":60,\"max_uses\":1}"))
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // 维护员不能借道去摸环回面（`/api/v1/gateway/**` 不在维护面内）。
+    let response = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/gateway/link-request")
+                .header("authorization", format!("Bearer {}", issued.code))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // 管理员仍可管理维护授权码。
+    let response = super::router_with_state(state)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/admin/maintenance-grants")
+                .header("authorization", format!("Bearer {TEST_ADMIN_API_TOKEN}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// 签发维护码的响应含一次性明文 code，必须 `Cache-Control: no-store`（列表 / 撤销同样）。
+#[tokio::test]
+async fn maintenance_grant_responses_are_no_store() {
+    let state = test_state().await;
+    let response = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/maintenance-grants")
+                .header("authorization", format!("Bearer {TEST_ADMIN_API_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    "{\"ttl_seconds\":300,\"subject\":\"no-store-test\"}",
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "签发响应必须 no-store"
+    );
+    let body: serde_json::Value = decode_json_response(response).await;
+    let grant_id = body["id"].as_str().expect("grant id").to_string();
+
+    let list = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/admin/maintenance-grants")
+                .header("authorization", format!("Bearer {TEST_ADMIN_API_TOKEN}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(list.status(), StatusCode::OK);
+    assert_eq!(
+        list.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "列表响应必须 no-store"
+    );
+
+    let revoke = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/maintenance-grants/{grant_id}/revoke"
+                ))
+                .header("authorization", format!("Bearer {TEST_ADMIN_API_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(revoke.status(), StatusCode::OK);
+    assert_eq!(
+        revoke
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "撤销响应必须 no-store"
+    );
+
+    // 鉴权失败 / 未找到等错误响应也不能被缓存（不泄露状态、不缓存一次性凭据相关响应）。
+    let unauthorized = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/maintenance-grants")
+                .header("content-type", "application/json")
+                .body(Body::from("{\"ttl_seconds\":300}"))
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_no_store(&unauthorized);
+
+    let invalid = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/admin/maintenance-grants")
+                .header("authorization", "Bearer not-a-valid-token")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+    assert_no_store(&invalid);
+
+    let missing = super::router_with_state(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/maintenance-grants/mg_missing/revoke")
+                .header("authorization", format!("Bearer {TEST_ADMIN_API_TOKEN}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_no_store(&missing);
 }

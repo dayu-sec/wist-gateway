@@ -156,6 +156,8 @@ pub use key_collection::KeyCollectionExecutor;
 // Control.GatewayApp.LinkRequestInterface（环回），故路由手加。见 api/link_request.rs 与设计
 // `wist-design/doc/design/edge/gateway-onboard-request.md`。重新生成控制面代码时需回补本模块与下方路由。
 pub mod link_request;
+// NOTE(hand-added): 维护授权码（客户签发给中心，临时访问 gateway-api）。见 api/maintenance_grants.rs。
+mod maintenance_grants;
 // NOTE(hand-added): gwlinkd 状态心跳（环回；CR-003）。gwlinkd 纯出站、页面拉不到它，故它每拍
 // 把自身状态推到网关。见 api/linkd_status.rs 与设计 `wist-design/doc/design/edge/gateway-linkd-status.md`。
 mod linkd_status;
@@ -309,6 +311,8 @@ pub struct ApiState {
     /// 写侧只有订阅端；管理面改实例级例外走 `grants.json`，由订阅端重载 ——
     /// 两把锁不交叉，避免“页面改了一半、状态机跑了一半”。
     pub key_services: Arc<std::sync::RwLock<crate::app::key_service::KeyServiceSnapshot>>,
+    /// 维护授权码（网关本地签发/校验，复用 wist-auth 的 token 模型）。
+    pub maintenance: Arc<crate::infra::MaintenanceGrants>,
 }
 
 /// 物化 `WorkSpec v3` 用的敏感度快照（知识库策略表 + 租户覆盖）。
@@ -449,6 +453,7 @@ pub fn build_state_with_knowledge_and_plane(
 ) -> ApiState {
     let agent_ca = load_agent_ca(&config);
     let local_peers = LocalPeers::resolve(&config);
+    let maintenance = Arc::new(crate::infra::MaintenanceGrants::for_config(&config));
     ApiState {
         config,
         store,
@@ -464,6 +469,7 @@ pub fn build_state_with_knowledge_and_plane(
         key_services: Arc::new(std::sync::RwLock::new(
             crate::app::key_service::KeyServiceSnapshot::default(),
         )),
+        maintenance,
     }
 }
 
@@ -1055,6 +1061,16 @@ pub fn router_with_state(state: ApiState) -> Router {
             get(link_request::admin_view_gateway_link_request)
                 .post(link_request::admin_set_gateway_link_request),
         )
+        // NOTE(hand-added): 维护授权码（客户签发给中心，临时访问 gateway-api）。
+        .route(
+            "/api/v1/admin/maintenance-grants",
+            get(maintenance_grants::list_maintenance_grants)
+                .post(maintenance_grants::issue_maintenance_grant),
+        )
+        .route(
+            "/api/v1/admin/maintenance-grants/{grant_id}/revoke",
+            post(maintenance_grants::revoke_maintenance_grant),
+        )
         // NOTE(hand-added): gwlinkd 状态读侧（页面）。见 api/linkd_status.rs。
         .route(
             "/api/v1/admin/gateway/linkd-status",
@@ -1128,7 +1144,14 @@ pub fn router_with_state(state: ApiState) -> Router {
             "/api/v1/admin/rollout-plans/{plan_id}",
             get(view_rollout_plan),
         );
-    agent_api::mount(router).with_state(state)
+    let gate_state = state.clone();
+    agent_api::mount(router)
+        .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            gate_state,
+            admin_auth::maintenance_role_gate,
+        ))
+        .layer(axum::middleware::from_fn(admin_auth::actor_scope))
 }
 
 #[cfg(test)]
