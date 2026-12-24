@@ -3,6 +3,19 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.96.2-alpha] - 2026-12-24
+
+**修复代理维护（维护员）场景下的授权操作与维护码错误提示。**
+
+### 修正
+
+- 代理维护时开放授权页的日常运维能力：调查授权（`PUT/DELETE …/investigations/grant`）与
+  处置授权单（`GET/PUT/DELETE …/response-grant`，含撤销）对维护员放行，不再返回
+  `403 admin_role_required`；授权端点以外的 `DELETE` 仍为管理员专属。
+- 维护授权码过期或被撤销时返回明确的 `401 admin_credential_expired` /
+  `admin_credential_revoked`（`Cache-Control: no-store`），且在校验凭据后先于限流判定，
+  不再累计失败或被 429 覆盖。
+
 ## [0.96.1-alpha] - 2026-12-23
 
 **对齐 `wist-knowledge@alpha` 的 catalog 45（修复发布门禁）。**
