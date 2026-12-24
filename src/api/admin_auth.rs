@@ -13,6 +13,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use wist_auth::credential::CredentialError;
 
 use super::{ApiState, error::ApiError, rate_limit};
 
@@ -93,14 +94,15 @@ const MAINTENANCE_ADMIN_ONLY_WRITE_PREFIXES: &[&str] = &[
     "/api/v1/admin/collection/sensitivity-overrides",
 ];
 
-/// 维护员不能访问的路径后缀（凭据吊销 / 授权 / 隔离配置等）。
-const MAINTENANCE_ADMIN_ONLY_SUFFIXES: &[&str] = &[
-    "/credentials:revoke",
-    "/revocation",
-    "/discovery/snapshot",
-    "/investigations/grant",
-    "/response-grant",
-];
+/// 维护员不能访问的路径后缀（凭据吊销 / 隔离配置等）。
+const MAINTENANCE_ADMIN_ONLY_SUFFIXES: &[&str] =
+    &["/credentials:revoke", "/revocation", "/discovery/snapshot"];
+
+/// 维护员**可以**操作的授权端点（含撤销）：控制台授权页的日常运维能力 ——
+/// 调查面按机器授权（`PUT/DELETE …/investigations/grant`）与处置授权单
+/// （`GET/PUT/DELETE …/response-grant`）。它们只调整单台机器的授权，不碰
+/// 凭据 / 身份 / 安全配置，所以代理维护（维护员）模式开放。
+const MAINTENANCE_GRANT_SUFFIXES: &[&str] = &["/investigations/grant", "/response-grant"];
 
 /// 管理面“发起人”标识，写进审计字段（`agent_commands.requested_by`）。
 ///
@@ -212,10 +214,10 @@ fn authorize_admin(
     } else {
         ADMIN_MAINTENANCE_SCOPE
     };
-    let effective_client_key = rate_limit_client_key(state, headers, client_key);
-    if let Some(response) = rate_limit::check_rate_limit(state, &effective_client_key, scope) {
-        return Err(response);
-    }
+
+    // 先验维护码再查限流：**真实签发过、但已过期/已撤销**的维护码不是暴力尝试，
+    // 必须直接返回具体原因（也不能被之前的 429 封禁盖住），页面据此提示
+    // 管理员到中心「资源管理」更新该网关的维护码。
     let mut maintenance_credential = None;
     let role = if is_admin_token {
         Some(AdminRole::Admin)
@@ -226,9 +228,30 @@ fn authorize_admin(
                 Some(AdminRole::Maintenance)
             }
             Ok(_) => None,
+            Err(CredentialError::Expired) => {
+                return Err(ApiError::unauthorized(
+                    codes::ADMIN_CREDENTIAL_EXPIRED,
+                    "maintenance grant expired",
+                )
+                .with_no_store()
+                .into_response());
+            }
+            Err(CredentialError::Revoked) => {
+                return Err(ApiError::unauthorized(
+                    codes::ADMIN_CREDENTIAL_REVOKED,
+                    "maintenance grant revoked",
+                )
+                .with_no_store()
+                .into_response());
+            }
             Err(_) => None,
         }
     };
+
+    let effective_client_key = rate_limit_client_key(state, headers, client_key);
+    if let Some(response) = rate_limit::check_rate_limit(state, &effective_client_key, scope) {
+        return Err(response);
+    }
     let Some(role) = role else {
         // Invalid token: count it toward the brute-force window
         // (`record_auth_failure` logs `event=AuthFailure` / `event=AuthBlocked`).
@@ -337,9 +360,8 @@ fn decoded_request_path(raw_path: &str) -> Option<String> {
 /// 维护员只允许控制台会用的管理面路径：`/api/v1/admin/**`（减去管理员专属项）与只读的
 /// `/api/v1/version`；`/api/v1/gateway/**` 等环回面、安装码签发等默认拒绝。
 pub(super) fn maintenance_request_allowed(method: &str, raw_path: &str) -> bool {
-    // DELETE 一律管理员专属（删除 Agent / 日志源 / 计划等破坏性动作）。
     let read_only_method = matches!(method, "GET" | "HEAD" | "OPTIONS");
-    if !read_only_method && !matches!(method, "POST" | "PUT" | "PATCH") {
+    if !read_only_method && !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
         return false;
     }
     // 路径必须是规整的（解码后不允许 `..` / 反斜杠 / 空段 / 段内分隔符）。
@@ -348,6 +370,14 @@ pub(super) fn maintenance_request_allowed(method: &str, raw_path: &str) -> bool 
     };
     let path = path.as_str();
     if path != "/api/v1/version" && !path.starts_with("/api/v1/admin/") {
+        return false;
+    }
+    // DELETE 默认管理员专属（删除 Agent / 日志源 / 计划等破坏性动作）；
+    // 授权端点上的 DELETE 是撤销授权（调查授权删行 / 处置授权单软删），维护面开放。
+    let is_grant_path = MAINTENANCE_GRANT_SUFFIXES
+        .iter()
+        .any(|suffix| path.ends_with(suffix));
+    if method == "DELETE" && !is_grant_path {
         return false;
     }
     if path == "/api/v1/version" {
@@ -442,6 +472,27 @@ mod tests {
             "/api/v1/admin/agents/agent-1/work/w-1/revoke"
         ));
         assert!(maintenance_request_allowed("GET", "/api/v1/version"));
+        // 授权页的日常动作：调查授权与处置授权单（含撤销）对维护员开放。
+        assert!(maintenance_request_allowed(
+            "PUT",
+            "/api/v1/admin/agents/agent-1/investigations/grant"
+        ));
+        assert!(maintenance_request_allowed(
+            "DELETE",
+            "/api/v1/admin/agents/agent-1/investigations/grant"
+        ));
+        assert!(maintenance_request_allowed(
+            "GET",
+            "/api/v1/admin/agents/agent-1/response-grant"
+        ));
+        assert!(maintenance_request_allowed(
+            "PUT",
+            "/api/v1/admin/agents/agent-1/response-grant"
+        ));
+        assert!(maintenance_request_allowed(
+            "DELETE",
+            "/api/v1/admin/agents/agent-1/response-grant"
+        ));
     }
 
     #[test]
@@ -474,6 +525,15 @@ mod tests {
         assert!(!maintenance_request_allowed(
             "DELETE",
             "/api/v1/admin/agents/agent-1"
+        ));
+        // 授权端点之外的 DELETE 仍默认管理员专属。
+        assert!(!maintenance_request_allowed(
+            "DELETE",
+            "/api/v1/admin/agents/agent-1/investigations"
+        ));
+        assert!(!maintenance_request_allowed(
+            "DELETE",
+            "/api/v1/admin/agents/agent-1/response-grant-x"
         ));
         // 安装码签发不在控制台维护面内（默认拒绝）
         assert!(!maintenance_request_allowed(

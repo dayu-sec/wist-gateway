@@ -7730,6 +7730,41 @@ async fn admin_rate_limit_ignores_missing_bearer_requests() {
     assert_eq!(accepted.status(), StatusCode::OK);
 }
 
+/// 已撤销/过期的维护码是真实签发过的凭据：返回明确原因，且不累计失败、不放大成 429。
+#[tokio::test]
+async fn revoked_maintenance_grant_reports_revoked_without_rate_limit_lockout() {
+    let state = test_state().await;
+    let issued = state
+        .maintenance
+        .issue("center-ops", Some(600))
+        .expect("issue maintenance grant");
+    assert!(state.maintenance.revoke(&issued.id).expect("revoke"));
+    let app = super::router_with_state(state);
+
+    // 页面每 5s 轮询；若按失败计数，5 次后就变成 429 把真实原因盖掉。
+    for _ in 0..7 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/agent/install-code")
+                    .header("authorization", format!("Bearer {}", issued.code))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("route response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(
+            body["error"]["code"],
+            super::codes::ADMIN_CREDENTIAL_REVOKED,
+            "revoked grant must keep its concrete code instead of becoming 429"
+        );
+    }
+}
+
 /// 维护码桶被封不能连带封掉管理员 token（经中心代理时两者都来自 gwlinkd 本机 IP）。
 #[tokio::test]
 async fn maintenance_failures_do_not_block_admin_token_bucket() {
@@ -29443,6 +29478,77 @@ async fn maintenance_role_is_scoped_and_admin_role_is_full() {
         .await
         .expect("route response");
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// 代理维护时的授权能力：调查授权与处置授权单的签发 / 撤销对维护员开放，
+/// 不再被角色闸拦成 403 `admin_role_required`（角色闸放行后由 handler 报未知 Agent）。
+#[tokio::test]
+async fn maintenance_role_can_adjust_investigation_and_response_grants() {
+    let state = test_state().await;
+    let issued = state
+        .maintenance
+        .issue("center-ops", Some(600))
+        .expect("issue maintenance grant");
+
+    let cases = [
+        (
+            "PUT",
+            "/api/v1/admin/agents/agent-missing/investigations/grant",
+            Some("{\"topics\":[\"disk\"]}"),
+        ),
+        (
+            "DELETE",
+            "/api/v1/admin/agents/agent-missing/investigations/grant",
+            None,
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/agents/agent-missing/response-grant",
+            Some("{\"max_risk\":\"R2\"}"),
+        ),
+        (
+            "DELETE",
+            "/api/v1/admin/agents/agent-missing/response-grant",
+            None,
+        ),
+    ];
+    for (method, path, body) in cases {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", issued.code));
+        let body = match body {
+            Some(body) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(body)
+            }
+            None => Body::empty(),
+        };
+        let response = super::router_with_state(state.clone())
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("route response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        let payload: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(
+            payload["error"]["code"], "agent_not_found",
+            "{method} {path}: {payload}"
+        );
+    }
+
+    // 授权端点之外，DELETE 仍受管理员角色限制。
+    let response = super::router_with_state(state)
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/admin/agents/agent-missing")
+                .header("authorization", format!("Bearer {}", issued.code))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 /// 签发维护码的响应含一次性明文 code，必须 `Cache-Control: no-store`（列表 / 撤销同样）。

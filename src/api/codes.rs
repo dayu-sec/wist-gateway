@@ -28,6 +28,8 @@ codes! {
     ACTION_PLAN_INVALID => "action_plan_invalid",
     ACTION_PLAN_TARGET_MISMATCH => "action_plan_target_mismatch",
     ACTION_PLAN_TARGET_UNKNOWN => "action_plan_target_unknown",
+    ADMIN_CREDENTIAL_EXPIRED => "admin_credential_expired",
+    ADMIN_CREDENTIAL_REVOKED => "admin_credential_revoked",
     ADMIN_ROLE_REQUIRED => "admin_role_required",
     APPROVAL_ALREADY_ISSUED => "approval_already_issued",
     APPROVAL_CLOSED => "approval_closed",
