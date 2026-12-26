@@ -11975,6 +11975,95 @@ async fn admin_investigation_dispatch_and_report_directory_round_trip() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// 暴露面调查：网关把 `[exposure] network_level` 注入命令参数，其他题不带；调用方不能自报。
+#[tokio::test]
+async fn admin_exposure_investigation_injects_gateway_network_level() {
+    let mut env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    assert_eq!(agent_id, "agent-node-a");
+    report_investigation_capabilities(&env, &agent_id, &["exposure", "disk"], true).await;
+    let response = put_grant(&env, serde_json::json!({ "topics": ["exposure", "disk"] })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    env.config.exposure.network_level = Some(1);
+
+    // 1) exposure：命令参数带网关声明的等级。
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/agent-node-a/investigations",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "topic": "exposure" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let pending = env
+        .store
+        .list_pending_agent_commands("agent-node-a", 8)
+        .await
+        .expect("pending commands");
+    assert_eq!(pending.len(), 1);
+    let params: serde_json::Value = serde_json::from_str(&pending[0].params).expect("params json");
+    assert_eq!(params["topic"], "exposure");
+    assert_eq!(params["network_exposure_level"], 1);
+
+    // 2) 未配置等级：不注入（报告里 agentd 写 unknown）。
+    env.config.exposure.network_level = None;
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/agent-node-a/investigations",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "topic": "exposure" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let pending = env
+        .store
+        .list_pending_agent_commands("agent-node-a", 8)
+        .await
+        .expect("pending commands");
+    let params: serde_json::Value = serde_json::from_str(&pending[0].params).expect("params json");
+    assert!(
+        params.get("network_exposure_level").is_none(),
+        "未配置时不得注入: {params}"
+    );
+
+    // 3) 其他题：即使配了等级也不带（等级只描述暴露面网络可达性）。
+    env.config.exposure.network_level = Some(1);
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/agent-node-a/investigations",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "topic": "disk" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let pending = env
+        .store
+        .list_pending_agent_commands("agent-node-a", 8)
+        .await
+        .expect("pending commands");
+    assert_eq!(pending.len(), 1);
+    let params: serde_json::Value = serde_json::from_str(&pending[0].params).expect("params json");
+    assert_eq!(params["topic"], "disk");
+    assert!(
+        params.get("network_exposure_level").is_none(),
+        "disk 不得带网络暴露等级: {params}"
+    );
+
+    // 4) 调用方不能自报：`network_exposure_level` 是未知字段 → 422。
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/agent-node-a/investigations",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "topic": "exposure", "network_exposure_level": 0 }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 /// 中心下发通道（gateway-plane）：环回限定 + 中心铸号 + 幂等 + 在飞闸。
 ///
 /// 这四条都是与 admin 端点的**差别**所在：admin 自己铸号、可被连点取代；

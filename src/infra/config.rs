@@ -3499,6 +3499,22 @@ environment_id = "env-default"
         assert!(text.contains("exposure.network_level"), "{text}");
     }
 
+    /// 负数 / 非整数类型 / u8 溢出 / 布尔 —— 加载阶段就拒，不能静默当成未配置。
+    #[test]
+    fn exposure_network_level_rejects_invalid_values() {
+        for raw in ["-1", "\"1\"", "1.5", "256", "true"] {
+            let path = write_temp_config(&format!(
+                "[server]\nlisten_addr = \"127.0.0.1:3000\"\npublic_base_url = \"https://127.0.0.1:3000\"\nadmin_api_token = \"test-admin-token\"\n\n[agent]\ntrust_bundle = \"internal-ca-stub\"\ntenant_id = \"tenant-default\"\nenvironment_id = \"env-default\"\n\n[exposure]\nnetwork_level = {raw}\n"
+            ));
+            let err = AdminConfig::load_from_path(&path).expect_err(&format!("must reject {raw}"));
+            let text = err.to_string();
+            assert!(
+                text.contains("exposure") || text.contains("network_level"),
+                "{raw}: {text}"
+            );
+        }
+    }
+
     fn write_temp_config(content: &str) -> PathBuf {
         let path = env::temp_dir().join(format!("wist-gateway-{}.toml", unique_suffix()));
         let tls_cert_path = path.with_extension("tls.crt.pem");

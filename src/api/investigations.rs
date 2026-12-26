@@ -2261,6 +2261,18 @@ mod tests {
         // 非 JSON 对象参数：原样返回，不制造坏参数。
         assert_eq!(inject_network_exposure_level("not json", 1), "not json");
         assert_eq!(inject_network_exposure_level("[1,2]", 1), "[1,2]");
+
+        // 防御性：即使上游参数里已有同名字段，也只能写成网关配置值（后写覆盖）。
+        let overwritten =
+            inject_network_exposure_level(r#"{"topic":"exposure","network_exposure_level":0}"#, 2);
+        let value: Value = serde_json::from_str(&overwritten).expect("json");
+        assert_eq!(value["network_exposure_level"], 2);
+
+        // 题目名大小写不匹配 `exposure` 时不注入（`build_params` 本来就会先拒掉）。
+        assert_eq!(
+            apply_network_exposure_level("Exposure", params.clone(), Some(1)),
+            params
+        );
     }
 
     /// 多灯塔取件列表（中心下发 `lighthouses[]` + 共用 `probe_token`）：逐项规范化后原样透传。
