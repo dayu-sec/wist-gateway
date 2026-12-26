@@ -26,7 +26,7 @@ use crate::api::codes;
 use crate::api::error::ApiError;
 use crate::api::rate_limit;
 use crate::app::weak_password_dictionary::{
-    WeakPasswordDictionaryMeta, load_active, parse_package_bytes, store_active,
+    WeakPasswordDictionaryMeta, load_active, normalize_version, parse_package_bytes, store_active,
 };
 use crate::infra::VerifiedAgentIdentity;
 
@@ -70,6 +70,9 @@ pub struct WeakPasswordDictionaryReturned {
     pub entries: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<usize>,
+    /// 字典制品版本（`wist-weak-passwords-<版本>` 或包内 manifest）；旧数据缺失时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// `known_sha256` 与当前摘要一致：`content` 不带，agentd 继续用本地缓存。
     pub unchanged: bool,
     /// 字典原文（`#` 注释保留；sha256 按它算）。
@@ -102,7 +105,7 @@ pub async fn poll_weak_password_dictionary(
     }
 
     let dir = state.config.weak_password_dictionary_dir();
-    let Some(dictionary) = load_active(&dir) else {
+    let Some((dictionary, meta)) = load_active(&dir) else {
         // 还没收到过字典：合法答案，不是错误（与 source-search-policy 同）。
         return Json(WeakPasswordDictionaryReturned {
             schema: SCHEMA_V1.to_string(),
@@ -112,6 +115,7 @@ pub async fn poll_weak_password_dictionary(
             sha256: None,
             entries: None,
             size: None,
+            version: None,
             unchanged: false,
             content: None,
             returned_at: chrono::Utc::now().to_rfc3339(),
@@ -132,6 +136,7 @@ pub async fn poll_weak_password_dictionary(
         sha256: Some(dictionary.sha256.clone()),
         entries: Some(dictionary.entries.len()),
         size: Some(dictionary.size),
+        version: meta.version,
         unchanged,
         content: if unchanged {
             None
@@ -247,12 +252,7 @@ pub(crate) fn record_weak_password_dictionary_from_source(
         sha256: dictionary.sha256.clone(),
         entries: dictionary.entries.len(),
         size: dictionary.size,
-        version: manifest_version.or_else(|| {
-            version
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
-        }),
+        version: manifest_version.or_else(|| normalize_version(version)),
         origin: origin
             .map(str::trim)
             .filter(|v| !v.is_empty())
@@ -296,6 +296,7 @@ mod tests {
             sha256: Some(crate::infra::bytes_sha256_hex(b"123456\npassword\n")),
             entries: Some(2),
             size: Some(16),
+            version: Some("0.1.0".to_string()),
             unchanged: false,
             content: Some("123456\npassword\n".to_string()),
             returned_at: "2026-12-26T00:00:00Z".to_string(),
@@ -314,6 +315,7 @@ mod tests {
             sha256: Some("abc".to_string()),
             entries: Some(2),
             size: Some(16),
+            version: None,
             unchanged: true,
             content: None,
             returned_at: "t".to_string(),

@@ -3,6 +3,15 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 变更
+
+- `POST /api/v1/agent/weak-password-dictionary:poll` 响应新增可选 `version`（取自当前生效字典的
+  `current.json`，旧数据缺失时省略）；`unchanged=true` 时也返回 `version`，让 agentd 把独立字典库
+  制品版本透传到报告 `weak-passwords.dictionary` 行。版本号统一去空白（空白视为缺失），
+  旧版无 `version` 的 `current.json` 仍可下发（响应省略 `version`）；golden 夹具与集成测试同步。
+
 ## [0.97.0-alpha] - 2026-12-26
 
 ### 新增

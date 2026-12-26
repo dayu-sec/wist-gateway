@@ -26376,7 +26376,7 @@ async fn agents_poll_the_weak_password_dictionary() {
             &env.config,
             source.to_str().expect("path"),
             &sha,
-            Some("0.1.0"),
+            Some(" 0.1.0 "),
             Some("https://center.example/wist-weak-passwords-0.1.0.tar.gz"),
             Some("wist-gwlinkd"),
         )
@@ -26405,6 +26405,7 @@ async fn agents_poll_the_weak_password_dictionary() {
     assert_eq!(body["available"], true);
     assert_eq!(body["sha256"], sha);
     assert_eq!(body["entries"], 2);
+    assert_eq!(body["version"], "0.1.0");
     assert_eq!(body["unchanged"], false);
     assert_eq!(body["content"], "123456\npassword\n");
 
@@ -26426,9 +26427,57 @@ async fn agents_poll_the_weak_password_dictionary() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = decode_json_response(response).await;
     assert_eq!(body["unchanged"], true);
+    assert_eq!(body["version"], "0.1.0");
     assert!(
         body.get("content").is_none(),
         "摘要一致时不应重发正文: {body}"
+    );
+}
+
+/// 旧版 `current.json` 没有 `version` 字段：仍能下发，响应里不带 `version`。
+#[tokio::test]
+async fn weak_password_dictionary_poll_omits_version_for_legacy_meta() {
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    let dir = env.config.weak_password_dictionary_dir();
+    std::fs::create_dir_all(&dir).expect("dictionary dir");
+    let raw = b"123456\npassword\n";
+    let dict = crate::app::weak_password_dictionary::WeakPasswordDictionary::parse(raw)
+        .expect("parse dictionary");
+    std::fs::write(dir.join(format!("{}.txt", dict.sha256)), raw).expect("write dictionary");
+    let legacy_meta = serde_json::json!({
+        "sha256": dict.sha256,
+        "entries": dict.entries.len(),
+        "size": dict.size,
+        "received_at": "2026-12-26T00:00:00Z",
+    });
+    std::fs::write(
+        dir.join("current.json"),
+        serde_json::to_vec(&legacy_meta).expect("json"),
+    )
+    .expect("write legacy meta");
+
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/weak-password-dictionary:poll",
+        Some(&agent_id),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "weak_password_dictionary",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["available"], true);
+    assert_eq!(body["sha256"], dict.sha256);
+    assert_eq!(body["content"], "123456\npassword\n");
+    assert!(
+        body.get("version").is_none(),
+        "旧 current.json 不应凭空带 version: {body}"
     );
 }
 
@@ -26454,6 +26503,7 @@ async fn weak_password_dictionary_poll_reports_unavailable_without_dictionary() 
     let body: serde_json::Value = decode_json_response(response).await;
     assert_eq!(body["available"], false);
     assert!(body.get("content").is_none());
+    assert!(body.get("version").is_none());
 }
 
 /// 字典下发同其它 `:poll`：没有 agent 身份就拿不到。

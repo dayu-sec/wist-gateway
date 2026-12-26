@@ -33,6 +33,14 @@ pub const MAX_ENTRIES: usize = 100_000;
 /// 单条候选口令的长度上限（防抄错/垃圾输入）。
 pub const MAX_ENTRY_BYTES: usize = 256;
 
+/// 规范化制品版本：去首尾空白，空串当缺失（否则报告会显示一个空版本号）。
+pub fn normalize_version(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 /// 一份已装载的弱口令字典。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WeakPasswordDictionary {
@@ -195,10 +203,7 @@ pub fn parse_package_bytes(
                         dictionary.sha256
                     ));
                 }
-                manifest
-                    .get("version")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
+                normalize_version(manifest.get("version").and_then(serde_json::Value::as_str))
             }
             None => None,
         };
@@ -209,16 +214,19 @@ pub fn parse_package_bytes(
 }
 
 /// 读当前生效字典：`<dir>/current.json` + `<dir>/<sha256>.txt`（摘要不符 / 损坏都返回 `None`）。
-pub fn load_active(dir: &Path) -> Option<WeakPasswordDictionary> {
+///
+/// 返回（字典正文，元数据）；元数据里的 `version` 会随 `:poll` 响应透传给 agentd。
+pub fn load_active(dir: &Path) -> Option<(WeakPasswordDictionary, WeakPasswordDictionaryMeta)> {
     let meta_text = std::fs::read_to_string(dir.join(META_FILE)).ok()?;
-    let meta: WeakPasswordDictionaryMeta = match serde_json::from_str(&meta_text) {
+    let mut meta: WeakPasswordDictionaryMeta = match serde_json::from_str(&meta_text) {
         Ok(meta) => meta,
         Err(err) => {
             log::warn!("weak password dictionary: invalid meta: {err}");
             return None;
         }
     };
-    let sha = meta.sha256;
+    meta.version = normalize_version(meta.version.as_deref());
+    let sha = meta.sha256.clone();
     if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         log::warn!("weak password dictionary: invalid cached sha256 `{sha}`");
         return None;
@@ -235,7 +243,7 @@ pub fn load_active(dir: &Path) -> Option<WeakPasswordDictionary> {
         }
     };
     match WeakPasswordDictionary::parse(&bytes) {
-        Ok(dict) if dict.sha256 == sha => Some(dict),
+        Ok(dict) if dict.sha256 == sha => Some((dict, meta)),
         Ok(dict) => {
             log::warn!(
                 "weak password dictionary: stored dictionary digest mismatch (expected {sha}, got {})",
@@ -387,6 +395,89 @@ mod tests {
     }
 
     #[test]
+    fn version_is_trimmed_and_blank_means_missing() {
+        assert_eq!(normalize_version(Some(" 0.1.0 ")), Some("0.1.0".into()));
+        assert_eq!(normalize_version(Some("   ")), None);
+        assert_eq!(normalize_version(Some("")), None);
+        assert_eq!(normalize_version(None), None);
+
+        let data = b"123456\npassword\n";
+        let sha = crate::infra::bytes_sha256_hex(data);
+        let trimmed_manifest = serde_json::json!({
+            "name": "wist-weak-passwords",
+            "version": " 0.2.0 ",
+            "files": { "weak-passwords.txt": sha },
+        });
+        let archive = tar_gz(&[
+            ("pkg/weak-passwords.txt", data.as_slice()),
+            (
+                "pkg/manifest.json",
+                serde_json::to_string(&trimmed_manifest)
+                    .expect("json")
+                    .as_bytes(),
+            ),
+        ]);
+        let (_, version) = parse_package_bytes(&archive).expect("parse");
+        assert_eq!(version.as_deref(), Some("0.2.0"));
+
+        let blank_manifest = serde_json::json!({
+            "name": "wist-weak-passwords",
+            "version": "   ",
+            "files": { "weak-passwords.txt": sha },
+        });
+        let archive = tar_gz(&[
+            ("pkg/weak-passwords.txt", data.as_slice()),
+            (
+                "pkg/manifest.json",
+                serde_json::to_string(&blank_manifest)
+                    .expect("json")
+                    .as_bytes(),
+            ),
+        ]);
+        let (_, version) = parse_package_bytes(&archive).expect("parse");
+        assert!(version.is_none());
+    }
+
+    #[test]
+    fn load_active_normalizes_version_and_tolerates_legacy_meta() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-weak-dict-meta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let dict = WeakPasswordDictionary::parse(b"123456\n").expect("dict");
+        let meta = WeakPasswordDictionaryMeta {
+            sha256: dict.sha256.clone(),
+            entries: dict.entries.len(),
+            size: dict.size,
+            version: Some(" 0.3.0 ".to_string()),
+            ..WeakPasswordDictionaryMeta::default()
+        };
+        store_active(&dir, &dict, &meta).expect("store");
+        let (_, loaded) = load_active(&dir).expect("load");
+        assert_eq!(loaded.version.as_deref(), Some("0.3.0"));
+
+        // 旧版 current.json 没有 version 字段：仍能装载，version 为 None。
+        let legacy = serde_json::json!({
+            "sha256": dict.sha256,
+            "entries": dict.entries.len(),
+            "size": dict.size,
+            "received_at": "2026-12-26T00:00:00Z",
+        });
+        std::fs::write(
+            dir.join(META_FILE),
+            serde_json::to_vec(&legacy).expect("json"),
+        )
+        .expect("write legacy meta");
+        let (_, loaded) = load_active(&dir).expect("legacy meta should load");
+        assert!(loaded.version.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn raw_dictionary_text_is_accepted_too() {
         let (dict, version) = parse_package_bytes(b"123456\n").expect("raw");
         assert_eq!(dict.entries, vec!["123456"]);
@@ -412,8 +503,9 @@ mod tests {
             ..WeakPasswordDictionaryMeta::default()
         };
         store_active(&dir, &dict, &meta).expect("store");
-        let loaded = load_active(&dir).expect("load");
+        let (loaded, loaded_meta) = load_active(&dir).expect("load");
         assert_eq!(loaded, dict);
+        assert_eq!(loaded_meta.version.as_deref(), Some("0.1.0"));
         // 篡改落盘文件 → 摘要/解析失败，不能当字典用。
         std::fs::write(dir.join(format!("{}.txt", dict.sha256)), "tampered\n").expect("tamper");
         assert!(load_active(&dir).is_none());
