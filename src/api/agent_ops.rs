@@ -902,7 +902,10 @@ pub async fn renew_agent_credential(
         credential_id: credential_id.clone(),
         agent_id: agent.agent_id.clone(),
         instance_id: agent.instance_id.clone(),
-        certificate: issued.certificate_pem.clone(),
+        certificate: crate::infra::certificate_with_chain(
+            &issued.certificate_pem,
+            state.config.agent_ca_chain_file.as_deref(),
+        ),
         private_key_ref: None,
         ca_bundle: None,
         issued_at: issued.not_before.clone(),

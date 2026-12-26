@@ -156,7 +156,10 @@ pub async fn agent_enrollment_result(
         credential_id: credential_id.clone(),
         agent_id: agent_id.clone(),
         instance_id: instance_id.clone(),
-        certificate: issued_certificate.certificate_pem.clone(),
+        certificate: crate::infra::certificate_with_chain(
+            &issued_certificate.certificate_pem,
+            config.agent_ca_chain_file.as_deref(),
+        ),
         // 私钥永不上送（本地生成）；服务端信任锚已经走 trust_bundle，不重复放进凭据包。
         private_key_ref: None,
         ca_bundle: None,

@@ -150,6 +150,11 @@ pub struct AdminConfig {
     /// 都缺 = 关闭 mTLS 签发（双轨期，bearer 路径照常）。
     pub agent_ca_cert_file: Option<PathBuf>,
     pub agent_ca_key_file: Option<PathBuf>,
+    /// 中心 CA 签发的网关 agent CA 中间证书（PEM；由 gwlinkd 向中心签名后写入）。
+    ///
+    /// 可选：存在时签发 agent 证书会把 `leaf + 中间 CA` 一起放进证书字段，供共享灯塔
+    /// （只信中心 CA-G）验链；文件还没生成（未向中心签名 / 旧栈）时退回只发 leaf。
+    pub agent_ca_chain_file: Option<PathBuf>,
     /// 签发的 agent 客户端证书有效期（秒）。缺省 37 天 = 保底 30 天 + 提前 7 天续期（§4.2）。
     pub client_cert_ttl_seconds: i64,
     pub tenant_id: String,
@@ -749,6 +754,9 @@ struct RawAgentConfig {
     ca_cert_file: Option<String>,
     #[serde(default)]
     ca_key_file: Option<String>,
+    /// 中心 CA 签发的 agent CA 中间证书（可选；见 [`AdminConfig::agent_ca_chain_file`]）。
+    #[serde(default)]
+    ca_chain_file: Option<String>,
     #[serde(default = "default_client_cert_ttl_seconds")]
     client_cert_ttl_seconds: i64,
     tenant_id: String,
@@ -998,6 +1006,11 @@ impl AdminConfig {
             agent_ca_key_file: resolve_optional_agent_ca_path(
                 config_dir,
                 raw.agent.ca_key_file.as_deref(),
+                &env,
+            )?,
+            agent_ca_chain_file: resolve_optional_agent_ca_path(
+                config_dir,
+                raw.agent.ca_chain_file.as_deref(),
                 &env,
             )?,
             client_cert_ttl_seconds: raw.agent.client_cert_ttl_seconds,
@@ -1956,6 +1969,7 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
         trust_bundle: "internal-ca-stub".to_string(),
         agent_ca_cert_file: None,
         agent_ca_key_file: None,
+        agent_ca_chain_file: None,
         client_cert_ttl_seconds: super::agent_ca::DEFAULT_CLIENT_CERT_TTL_SECONDS,
         tenant_id: "tenant-default".to_string(),
         environment_id: "env-default".to_string(),

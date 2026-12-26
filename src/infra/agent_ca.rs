@@ -266,7 +266,22 @@ impl AgentCa {
     }
 }
 
-// ─────────────────────────── harvest worker 身份 ───────────────────────────
+/// 把网关签发的 leaf 与中心 Ca 签发的 agent CA 中间证书拼成一份 PEM（证书链）。
+///
+/// 链文件缺失 / 为空 / 不含 CERTIFICATE 时只返回 leaf（旧行为：尚未向中心签名 / 旧栈）。
+/// agentd 会把整段 PEM 存成本地客户端证书，rustls 出示时自动带上整条链。
+pub fn certificate_with_chain(leaf_pem: &str, chain_file: Option<&Path>) -> String {
+    let chain = chain_file
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty() && text.contains("BEGIN CERTIFICATE"));
+    match chain {
+        Some(chain) => format!("{}\n{}\n", leaf_pem.trim_end(), chain),
+        None => leaf_pem.to_string(),
+    }
+}
+
+// ────────────────────────── harvest worker 身份 ──────────────────────────
 
 /// 证书 URI SAN 里承载的 harvest worker 身份。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -695,5 +710,33 @@ mod tests {
         // 证书里的起止时刻与签发时一致（都截断到秒）。
         assert_eq!(verified.not_before, issued.not_before);
         assert_eq!(verified.not_after, issued.not_after);
+    }
+
+    #[test]
+    fn certificate_with_chain_appends_center_signed_intermediate_when_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-gw-chain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let leaf = "-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----\n";
+        let chain = "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n";
+        let chain_file = dir.join("agent-ca.center.pem");
+
+        // 文件缺失 → 只发 leaf（旧行为）。
+        assert_eq!(certificate_with_chain(leaf, Some(&chain_file)), leaf);
+        // 文件在 → 拼成 `leaf + 中间 CA`。
+        std::fs::write(&chain_file, chain).expect("write");
+        let combined = certificate_with_chain(leaf, Some(&chain_file));
+        assert!(combined.starts_with("-----BEGIN CERTIFICATE-----\nLEAF"));
+        assert!(combined.contains("\n-----BEGIN CERTIFICATE-----\nCA"));
+        // 空文件也不拼。
+        std::fs::write(&chain_file, "").expect("write");
+        assert_eq!(certificate_with_chain(leaf, Some(&chain_file)), leaf);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

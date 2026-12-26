@@ -13393,6 +13393,7 @@ impl TestEnv {
             trust_bundle: "internal-ca-stub".to_string(),
             agent_ca_cert_file: Some(shared_test_agent_ca_paths().0),
             agent_ca_key_file: Some(shared_test_agent_ca_paths().1),
+            agent_ca_chain_file: None,
             client_cert_ttl_seconds: crate::infra::agent_ca::DEFAULT_CLIENT_CERT_TTL_SECONDS,
             tenant_id: "tenant-default".to_string(),
             environment_id: "env-default".to_string(),
