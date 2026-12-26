@@ -209,6 +209,8 @@ codes! {
     LINK_REQUEST_MISSING_TRUST_ANCHOR => "link_request_missing_trust_anchor",
     LINK_REQUEST_NOT_FOUND => "link_request_not_found",
     LINK_RESULT_INVALID_STATUS => "link_result_invalid_status",
+    LIGHT_PROBE_RECORDS_UNAVAILABLE => "light_probe_records_unavailable",
+    LIGHT_PROBE_RECORDS_UPSTREAM_FAILED => "light_probe_records_upstream_failed",
     LINK_RESULT_LOOPBACK_ONLY => "link_result_loopback_only",
     LINKD_STATUS_APPEND_FAILED => "linkd_status_append_failed",
     LINKD_STATUS_HISTORY_READ_FAILED => "linkd_status_history_read_failed",

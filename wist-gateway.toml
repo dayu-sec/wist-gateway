@@ -119,3 +119,10 @@ listen_addr = "127.0.0.1:3001"
 # issued_by = "gateway:wist-gateway-1"  # 审计：这份证明是哪台控制面签的
 # ttl_seconds = 3600                    # 一份证明的有效期；且不晚于计划自身 expires_at
 # approval_ttl_seconds = 86400          # 一张审批单从创建到过期
+
+# ── 可选：办公灯塔（`wist-light-ctrl`）只读运维面 ──
+# 随 gateway-stack 集成的办公灯塔，明文内部监听只在 compose 内网；管理面
+# `GET /api/v1/admin/light/probe-records` 会代理到这里（鉴权复用 server.admin_api_token）。
+# 不配 = 未集成办公灯塔（该端点回 503）。
+# [light]
+# probe_records_url = "http://wist-light-ctrl:19501"

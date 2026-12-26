@@ -53,7 +53,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use wist_contracts::capability_report::InvestigationCapabilities;
 use wist_contracts::command_id::{command_id_error, valid_command_id};
 use wist_control::AgentInvestigationEntry;
@@ -154,6 +154,16 @@ launch_request_pair! {
         /// `logins`：只看命中的来源（IP 或 CIDR）。
         #[serde(default)]
         pub source: Option<String>,
+        /// 暴露面灯塔探测任务的取件号（由中心登记后随命令下发；仅 `exposure`）。
+        /// 不是题面参数：网关只校验它的存在/配对并原样搬给 agentd，**不解释范围**。
+        #[serde(default)]
+        pub probe_id: Option<String>,
+        #[serde(default)]
+        pub probe_token: Option<String>,
+        /// 暴露面灯塔地址 + 每台灯塔的取件号（仅 `exposure`；与 `probe_token` 成对）。
+        /// 逐项按契约规范化后原样搬给 agentd；**不解释范围**。
+        #[serde(default)]
+        pub lighthouses: Option<Vec<Value>>,
     },
     extra: {
         /// 在飞时怎么办：缺省 `reject`；`queue` = 排进 FIFO 等待队列（不取代在飞那条）。
@@ -297,7 +307,140 @@ fn build_params(request: &LaunchInvestigationRequest) -> Result<(String, String)
             })?;
         params.insert("source".to_string(), Value::String(source));
     }
+    normalize_probe_fields(&mut params, topic, request)?;
     Ok((Value::Object(params).to_string(), topic.to_string()))
+}
+
+/// 暴露面灯塔通道字段：仅 `exposure` 题面；`probe_token` 必填；
+/// `lighthouses[]` 逐项规范化 或 旧单灯塔 `probe_id`（至少一个）—— 原样搬进 params。
+fn normalize_probe_fields(
+    params: &mut serde_json::Map<String, Value>,
+    topic: &str,
+    request: &LaunchInvestigationRequest,
+) -> Result<(), Box<ApiError>> {
+    let has_any = request.probe_id.is_some()
+        || request.probe_token.is_some()
+        || request.lighthouses.is_some();
+    if !has_any {
+        return Ok(());
+    }
+    if topic != "exposure" {
+        return Err(bad_probe_params(
+            "probe_id/probe_token/lighthouses are only valid for topic \"exposure\"",
+        ));
+    }
+    let probe_token = request
+        .probe_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 512)
+        .ok_or_else(|| {
+            bad_probe_params("probe_token is required (non-empty string, <= 512 bytes)")
+        })?;
+    params.insert(
+        "probe_token".to_string(),
+        Value::String(probe_token.to_string()),
+    );
+    let mut has_lighthouses = false;
+    if let Some(raw_lighthouses) = request.lighthouses.as_deref() {
+        if raw_lighthouses.is_empty() {
+            return Err(bad_probe_params("lighthouses must not be empty"));
+        }
+        let mut normalized = Vec::with_capacity(raw_lighthouses.len());
+        for item in raw_lighthouses {
+            normalized.push(normalize_lighthouse_entry(item).map_err(bad_probe_params)?);
+        }
+        params.insert("lighthouses".to_string(), Value::Array(normalized));
+        has_lighthouses = true;
+    }
+    let mut has_probe_id = false;
+    if let Some(probe_id) = request.probe_id.as_deref() {
+        let probe_id = probe_id.trim();
+        if probe_id.is_empty() || probe_id.len() > 512 {
+            return Err(bad_probe_params(
+                "probe_id must be a non-empty string (<= 512 bytes)",
+            ));
+        }
+        params.insert("probe_id".to_string(), Value::String(probe_id.to_string()));
+        has_probe_id = true;
+    }
+    if !has_probe_id && !has_lighthouses {
+        return Err(bad_probe_params(
+            "probe_id or lighthouses must be provided with probe_token",
+        ));
+    }
+    Ok(())
+}
+
+fn bad_probe_params(message: impl Into<String>) -> Box<ApiError> {
+    Box::new(ApiError::bad_request(
+        codes::INVESTIGATION_BAD_PARAMS,
+        message,
+    ))
+}
+
+fn bounded_probe_string(
+    value: Option<&Value>,
+    label: &str,
+    max_len: usize,
+) -> Result<String, String> {
+    let Some(Value::String(raw)) = value else {
+        return Err(format!(
+            "{label} must be a non-empty string (<= {max_len} bytes)"
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return Err(format!(
+            "{label} must be a non-empty string (<= {max_len} bytes)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// `lighthouses[]` 逐项规范化（只保留契约内字段，与中心侧同口径）。
+fn normalize_lighthouse_entry(value: &Value) -> Result<Value, String> {
+    let Some(object) = value.as_object() else {
+        return Err("lighthouses[] must be an object".to_string());
+    };
+    let lighthouse_id = bounded_probe_string(
+        object.get("lighthouse_id"),
+        "lighthouses[].lighthouse_id",
+        128,
+    )?;
+    let vantage_id =
+        bounded_probe_string(object.get("vantage_id"), "lighthouses[].vantage_id", 128)?;
+    let probe_id = bounded_probe_string(object.get("probe_id"), "lighthouses[].probe_id", 512)?;
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if kind != "internet" && kind != "internal" {
+        return Err("lighthouses[].kind must be `internet` or `internal`".to_string());
+    }
+    let endpoint = bounded_probe_string(object.get("endpoint"), "lighthouses[].endpoint", 512)?;
+    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+        return Err("lighthouses[].endpoint must start with http:// or https://".to_string());
+    }
+    let mut normalized = json!({
+        "lighthouse_id": lighthouse_id,
+        "vantage_id": vantage_id,
+        "kind": kind,
+        "endpoint": endpoint,
+        "probe_id": probe_id,
+    });
+    match object.get("ca_pem") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(ca_pem)) => {
+            if ca_pem.len() > 32 * 1024 {
+                return Err("lighthouses[].ca_pem is too long".to_string());
+            }
+            normalized["ca_pem"] = Value::String(ca_pem.clone());
+        }
+        Some(_) => return Err("lighthouses[].ca_pem must be a string".to_string()),
+    }
+    Ok(normalized)
 }
 
 /// 本网关**允许**触发的工作面（配置 ∩ 词表）。
@@ -2022,6 +2165,93 @@ mod tests {
         assert_eq!(value["since"], 1_800_000_000);
         assert_eq!(value["limit"], 20);
         assert_eq!(value["source"], "10.0.0.0/24");
+    }
+
+    #[test]
+    fn exposure_probe_fields_are_forwarded_but_only_as_a_pair() {
+        let (params, topic) = build_params(&LaunchInvestigationRequest {
+            topic: Some("exposure".to_string()),
+            probe_id: Some(" prb_1 ".to_string()),
+            probe_token: Some(" plt_1 ".to_string()),
+            ..Default::default()
+        })
+        .expect("params");
+        assert_eq!(topic, "exposure");
+        let value: Value = serde_json::from_str(&params).expect("json");
+        assert_eq!(value["probe_id"], "prb_1");
+        assert_eq!(value["probe_token"], "plt_1");
+
+        let request: GatewayLaunchInvestigationRequest = serde_json::from_str(
+            r#"{"topic":"exposure","probe_id":"prb_1","probe_token":"plt_1"}"#,
+        )
+        .expect("gateway request");
+        let (launch, _, _) = request.into_parts();
+        let (params, _) = build_params(&launch).expect("gateway params");
+        let value: Value = serde_json::from_str(&params).expect("json");
+        assert_eq!(value["probe_id"], "prb_1");
+        assert_eq!(value["probe_token"], "plt_1");
+
+        let wrong_topic = build_params(&LaunchInvestigationRequest {
+            topic: Some("disk".to_string()),
+            probe_id: Some("prb_1".to_string()),
+            probe_token: Some("plt_1".to_string()),
+            ..Default::default()
+        })
+        .expect_err("probe fields are exposure-only");
+        assert_eq!(wrong_topic.code(), codes::INVESTIGATION_BAD_PARAMS);
+
+        let unpaired = build_params(&LaunchInvestigationRequest {
+            topic: Some("exposure".to_string()),
+            probe_id: Some("prb_1".to_string()),
+            ..Default::default()
+        })
+        .expect_err("probe id/token must be paired");
+        assert_eq!(unpaired.code(), codes::INVESTIGATION_BAD_PARAMS);
+    }
+
+    /// 多灯塔取件列表（中心下发 `lighthouses[]` + 共用 `probe_token`）：逐项规范化后原样透传。
+    #[test]
+    fn exposure_lighthouse_permit_list_is_normalized_and_forwarded() {
+        let request: GatewayLaunchInvestigationRequest = serde_json::from_str(
+            r#"{
+                "topic":"exposure",
+                "probe_token":" plt_1 ",
+                "lighthouses":[
+                    {"lighthouse_id":"internal-X4","vantage_id":"internal-X4","kind":"internal","endpoint":"https://internal.example:19600","probe_id":"prb_1","ca_pem":"-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n","extra":"drop"},
+                    {"lighthouse_id":"internet","vantage_id":"internet","kind":"internet","endpoint":"https://light.example","probe_id":"prb_2"}
+                ]
+            }"#,
+        )
+        .expect("gateway request");
+        let (launch, _, _) = request.into_parts();
+        let (params, topic) = build_params(&launch).expect("gateway params");
+        assert_eq!(topic, "exposure");
+        let value: Value = serde_json::from_str(&params).expect("json");
+        assert_eq!(value["probe_token"], "plt_1");
+        let lighthouses = value["lighthouses"].as_array().expect("lighthouses");
+        assert_eq!(lighthouses.len(), 2);
+        assert_eq!(lighthouses[0]["lighthouse_id"], "internal-X4");
+        assert_eq!(lighthouses[0]["probe_id"], "prb_1");
+        assert!(lighthouses[0].get("extra").is_none(), "非契约字段要丢掉");
+        assert_eq!(lighthouses[1]["kind"], "internet");
+
+        // 缺 `probe_token` / 空列表 / 非法 kind / 非法 endpoint / 跸题 → 都要拒。
+        for bad in [
+            json!({"topic":"exposure","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p"}]}),
+            json!({"topic":"exposure","probe_token":"t","lighthouses":[]}),
+            json!({"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"other","endpoint":"https://e","probe_id":"p"}]}),
+            json!({"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"ftp://e","probe_id":"p"}]}),
+            json!({"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"e","probe_id":"p"}]}),
+            json!({"topic":"exposure","probe_token":"   ","probe_id":"p"}),
+            json!({"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p","ca_pem":123}]}),
+            json!({"topic":"disk","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p"}]}),
+        ] {
+            let request: GatewayLaunchInvestigationRequest =
+                serde_json::from_value(bad.clone()).expect("request");
+            let (launch, _, _) = request.into_parts();
+            let err = build_params(&launch).expect_err(&format!("must reject {bad}"));
+            assert_eq!(err.code(), codes::INVESTIGATION_BAD_PARAMS, "{bad}");
+        }
     }
 
     /// D5：参数按题强类型 —— 跨题 / 未知参数一律拒绝，不能透传给 agentd。

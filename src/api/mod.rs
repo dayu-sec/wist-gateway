@@ -150,6 +150,9 @@ mod key_collection;
 // NOTE(hand-added): 关键服务的只读管理面（实例 / 候选 / 实例级授权）。
 // 读订阅端发布的快照；写实例级例外走 `grants.json`。见 api/key_services.rs。
 mod key_services;
+// NOTE(hand-added): 办公灯塔（`wist-light-ctrl`）只读探测记录的管理面代理。
+// 见 api/light_probes.rs。
+mod light_probes;
 
 pub use key_collection::KeyCollectionExecutor;
 // NOTE(hand-added): 网关侧「接入请求」通道（页面发起接入；CR-003）。对应 jumo 模型
@@ -1092,6 +1095,12 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/gateway/self-state/history",
             get(self_state_history::admin_view_gateway_self_state_history),
+        )
+        // NOTE(hand-added): 办公灯塔（`wist-light-ctrl`）只读探测记录的代理读口。
+        // 见 api/light_probes.rs。
+        .route(
+            "/api/v1/admin/light/probe-records",
+            get(light_probes::admin_list_light_probe_records),
         )
         // NOTE(hand-added): Agent 管理面列表与凭据吊销。已在 jumo 模型
         // WistGatewayManagementInterface（AdminListAgents / AdminRevokeAgentCredential）中声明，

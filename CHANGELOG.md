@@ -3,6 +3,25 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- 办公灯塔（`wist-light-ctrl`）只读探测记录代理：`GET /api/v1/admin/light/probe-records?limit=`
+  （admin bearer 鉴权；出站带网关自己的 admin token，不回传调用方；上游 19501 明文内部监听；
+  `Cache-Control: no-store`；未配置 `[light].probe_records_url` 回 503；limit 默认 50、夹紧
+  1..=200，上游错误细节仅记日志）。
+- `[light]` 配置段：`probe_records_url`（缺省 = 未集成办公灯塔）；出站令牌复用
+  `server.admin_api_token`（`RedactedToken`，Debug 脱敏）。
+- 调查下发透传暴露面灯塔通道字段：`probe_token` / `probe_id` / `lighthouses[]`（仅 `exposure`
+  题面；逐项规范化只保留契约内字段并校验长度 / `ca_pem` 上限；非 exposure 携带直接拒绝）到
+  `gateway.agent-investigate` 参数中并发给 agentd。
+
+### 测试
+
+- 新增探测记录代理（鉴权 / `no-store` / limit 夹紧 / 未配置 503）、灯塔通道字段透传与非法题目 /
+  字段拒绝 / 未知字段剥离测试。
+
 ## [0.96.2-alpha] - 2026-12-24
 
 **修复代理维护（维护员）场景下的授权操作与维护码错误提示。**

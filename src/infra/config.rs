@@ -264,6 +264,44 @@ pub struct AdminConfig {
     pub plan_signer: Option<std::sync::Arc<crate::infra::PlanSigner>>,
     /// `[open_data].api_token` 的 sha256（None = 第三方只读数据接口关闭）。
     pub open_data_api_token_hash: Option<String>,
+    /// `[light]` 段：随本栈集成的办公灯塔（`wist-light-ctrl`）内部只读面。
+    pub light: LightConfig,
+}
+
+/// 明文令牌包装：只用于进程内出站调用（如网关 → 办公灯塔只读面）。
+///
+/// `Debug` 永远输出 `<redacted>` —— `AdminConfig` 实现了 `Debug`，不能因为多存一份出站令牌
+/// 就让它在日志 / 错误输出里泄漏。
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedToken(String);
+
+impl RedactedToken {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// `[light]` 段：办公灯塔（`wist-light-ctrl`）只读运维面的出站配置。
+///
+/// 灯塔控制面在 gateway-stack 里是独立进程（明文内部监听 19501、不对外发布端口）；
+/// 浏览器只能经网关管理面 `/api/v1/admin/light/probe-records` 读取，这里给出出站目标与令牌。
+/// 缺省（`probe_records_url = None`）= 未集成办公灯塔：该端点回 503，不猜测别的地址。
+#[derive(Debug, Clone, Default)]
+pub struct LightConfig {
+    /// 灯塔内部只读面的基址（如 `http://wist-light-ctrl:19501`）；`None` = 未集成。
+    pub probe_records_url: Option<String>,
+    /// 出站调用用的 Bearer 令牌（与 `server.admin_api_token` 同值：两栈共用 `SEC_ADMIN_TOKEN`）。
+    pub probe_records_token: Option<RedactedToken>,
 }
 
 pub use wist_error::ConfigError;
@@ -358,6 +396,16 @@ struct RawAdminConfig {
     /// `[open_data]` 段：开放给第三方服务的只读数据接口（目前是 Atlas 快照）。
     #[serde(default)]
     open_data: RawOpenDataConfig,
+    /// `[light]` 段：随本栈集成的办公灯塔（`wist-light-ctrl`）内部只读面。
+    #[serde(default)]
+    light: RawLightConfig,
+}
+
+/// `[light]`：办公灯塔内部只读面的出站配置。缺省 = 未集成（管理面读口回 503）。
+#[derive(Debug, Default, Deserialize)]
+struct RawLightConfig {
+    #[serde(default)]
+    probe_records_url: Option<String>,
 }
 
 /// `[open_data]`：第三方只读数据面（Atlas 快照）。
@@ -878,6 +926,14 @@ impl AdminConfig {
             MIN_ADMIN_API_TOKEN_BYTES,
         )?;
         require_non_weak_admin_token(&admin_api_token)?;
+        let light_probe_records_url = normalize_optional(
+            raw.light
+                .probe_records_url
+                .as_deref()
+                .map(|value| expand(&env, value))
+                .transpose()?,
+        )
+        .map(|url| url.trim_end_matches('/').to_string());
         let trust_bundle = read_trust_bundle_file(config_dir, &raw.agent.trust_bundle_file, &env)?;
         // `[data_plane] work_dir` 既是管理面只读浏览的根，也是关键服务找 DSNAP 文件的基准，
         // 先算出来复用，不在结构体字面量里算两遍。
@@ -1082,6 +1138,12 @@ impl AdminConfig {
             plan_approval_ttl_seconds,
             plan_signer,
             open_data_api_token_hash: open_data_api_token.as_deref().map(sha256_hex),
+            light: LightConfig {
+                probe_records_token: light_probe_records_url
+                    .as_ref()
+                    .map(|_| RedactedToken::new(admin_api_token.clone())),
+                probe_records_url: light_probe_records_url,
+            },
         })
     }
 
@@ -1109,6 +1171,9 @@ impl AdminConfig {
         }
         require_non_empty("server.listen_addr", &self.listen_addr)?;
         require_https_url("server.public_base_url", &self.public_base_url)?;
+        if let Some(url) = self.light.probe_records_url.as_deref() {
+            require_http_url("light.probe_records_url", url)?;
+        }
         require_existing_file("server.tls_cert_file", &self.tls_cert_file)?;
         require_existing_file("server.tls_key_file", &self.tls_key_file)?;
         require_positive_seconds(
@@ -1684,6 +1749,22 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// 内部服务地址：允许 `http://`（compose 内网明文）与 `https://`；只做形态检查。
+fn require_http_url(field: &str, value: &str) -> Result<(), ConfigError> {
+    require_non_empty(field, value)?;
+    if !(value.starts_with("http://") || value.starts_with("https://")) {
+        return Err(config_validation(format!(
+            "{field} must start with http:// or https://"
+        )));
+    }
+    if contains_shell_metacharacters(value) {
+        return Err(config_validation(format!(
+            "{field} contains unsafe characters"
+        )));
+    }
+    Ok(())
+}
+
 fn require_https_url(field: &str, value: &str) -> Result<(), ConfigError> {
     require_non_empty(field, value)?;
     if !value.starts_with("https://") {
@@ -1910,6 +1991,7 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
         plan_approval_ttl_seconds: 86_400,
         plan_signer: None,
         open_data_api_token_hash: None,
+        light: LightConfig::default(),
     }
 }
 

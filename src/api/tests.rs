@@ -13346,6 +13346,7 @@ impl TestEnv {
             plan_approval_ttl_seconds: 86_400,
             plan_signer: None,
             open_data_api_token_hash: None,
+            light: crate::infra::LightConfig::default(),
         };
         // A temp-file DB (not `:memory:`) because the router may use several
         // pooled connections; `SqliteStore` is `Clone` and shares the same pool.
@@ -29667,4 +29668,79 @@ async fn maintenance_grant_responses_are_no_store() {
         .expect("route response");
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     assert_no_store(&missing);
+}
+
+/// 办公灯塔探测记录代理：浏览器不直连灯塔（19501 只在 compose 内网）；网关管理面鉴权后
+/// 带自己的 admin token 出站，响应 `no-store`，未配置时 503。
+#[tokio::test]
+async fn admin_reads_light_probe_records_through_gateway_proxy() {
+    use axum::http::HeaderMap;
+
+    let seen_auth = Arc::new(Mutex::new(String::new()));
+    let seen_auth_clone = Arc::clone(&seen_auth);
+    let app = axum::Router::new().route(
+        "/api/v1/admin/probe-records",
+        axum::routing::get(
+            move |headers: HeaderMap,
+                  axum::extract::Query(query): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| {
+                let seen = Arc::clone(&seen_auth_clone);
+                async move {
+                    *seen.lock().expect("seen auth") = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    Json(serde_json::json!({
+                        "vantage_id": "internal-X4",
+                        "vantage_kind": "internal",
+                        "records": [],
+                        "limit": query.get("limit"),
+                    }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind lighthouse stub");
+    let addr = listener.local_addr().expect("stub addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut env = TestEnv::new().await;
+    env.config.light = crate::infra::LightConfig {
+        probe_records_url: Some(format!("http://{addr}")),
+        probe_records_token: Some(crate::infra::RedactedToken::new(TEST_ADMIN_API_TOKEN)),
+    };
+    let response = get_admin(&env, "/api/v1/admin/light/probe-records?limit=999").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["vantage_id"], "internal-X4");
+    assert_eq!(body["limit"], "200", "limit 被夹到上限：{body}");
+    assert_eq!(
+        *seen_auth.lock().expect("seen auth"),
+        format!("Bearer {TEST_ADMIN_API_TOKEN}"),
+        "出站带网关自己的 admin token"
+    );
+
+    // admin 面要 bearer（先鉴权，不出站）。
+    let unauthorized = get_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/light/probe-records",
+        None,
+    )
+    .await;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    // 未集成办公灯塔：503 + 稳定 code。
+    env.config.light = crate::infra::LightConfig::default();
+    let unavailable = get_admin(&env, "/api/v1/admin/light/probe-records").await;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = decode_json_response(unavailable).await;
+    assert_eq!(body["error"]["code"], "light_probe_records_unavailable");
 }
