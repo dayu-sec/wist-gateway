@@ -201,6 +201,27 @@ fn same_params(left: &str, right: &str) -> bool {
     }
 }
 
+/// 把网关声明的网络暴露等级注入 `exposure` 调查参数（仅网关配置来源，调用方不可自报）。
+fn inject_network_exposure_level(params: &str, level: u8) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(params) else {
+        return params.to_string();
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("network_exposure_level".to_string(), Value::from(level));
+    }
+    value.to_string()
+}
+
+/// 只有 `exposure` 题目且网关照实配置了等级时才注入；其他题/未配置保持原参数。
+fn apply_network_exposure_level(topic: &str, params: String, level: Option<u8>) -> String {
+    if topic == "exposure"
+        && let Some(level) = level
+    {
+        return inject_network_exposure_level(&params, level);
+    }
+    params
+}
+
 /// 把请求收敛成**窄参数**（与 agentd 的夹紧规则同值：网关不放宽，也不替 agent 猜）。
 ///
 /// 返回 `(params JSON, topic)`：`topic` 还要拿去与这台 agent 自报的能力、以及本网关的
@@ -788,6 +809,9 @@ async fn launch_investigation(
     on_busy: OnBusy,
 ) -> Result<LaunchOutcome, Response> {
     let (params, topic) = build_params(request).map_err(|err| (*err).into_response())?;
+    // 网络暴露等级由网关配置声明（调用方不能自报）：仅 `exposure` 调查携带，
+    // 供 agentd 在报告的暴露面网络节里带上对应的威胁等级。
+    let params = apply_network_exposure_level(&topic, params, state.config.exposure.network_level);
     let now = chrono::Utc::now();
 
     // 幂等先行：gwlinkd 的租约 / 回执都会重试，同一个 id 二次到达时不能又入一行。
@@ -2207,6 +2231,36 @@ mod tests {
         })
         .expect_err("probe id/token must be paired");
         assert_eq!(unpaired.code(), codes::INVESTIGATION_BAD_PARAMS);
+    }
+
+    /// 网关声明的网络暴露等级只注入 `exposure` 参数（调用方不可自报），未配置时原样透传。
+    #[test]
+    fn network_exposure_level_is_injected_only_for_exposure() {
+        let params = r#"{"topic":"exposure","probe_id":"prb_1","probe_token":"plt_1"}"#.to_string();
+        let injected = apply_network_exposure_level("exposure", params.clone(), Some(1));
+        let value: Value = serde_json::from_str(&injected).expect("json");
+        assert_eq!(value["network_exposure_level"], 1);
+        assert_eq!(value["probe_id"], "prb_1");
+        assert_eq!(value["probe_token"], "plt_1");
+
+        // 未配置等级：不注入；旧 agentd 看到的参数形状不变。
+        assert_eq!(
+            apply_network_exposure_level("exposure", params.clone(), None),
+            params
+        );
+        // 其他题：即使配了等级也不带（等级只描述暴露面网络可达性）。
+        assert_eq!(
+            apply_network_exposure_level("disk", params.clone(), Some(1)),
+            params
+        );
+        assert_eq!(
+            apply_network_exposure_level("load", params.clone(), Some(0)),
+            params
+        );
+
+        // 非 JSON 对象参数：原样返回，不制造坏参数。
+        assert_eq!(inject_network_exposure_level("not json", 1), "not json");
+        assert_eq!(inject_network_exposure_level("[1,2]", 1), "[1,2]");
     }
 
     /// 多灯塔取件列表（中心下发 `lighthouses[]` + 共用 `probe_token`）：逐项规范化后原样透传。

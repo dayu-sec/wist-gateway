@@ -7,6 +7,7 @@
 
 ### 新增
 
+- `[exposure] network_level` 配置（`0` 互联网 / `1` 办公网 / `2` 受限内网 / `3` 隔离，越界拒启；未配 = unknown）：发起 `exposure` 调查时由网关向窄参数注入 `network_exposure_level`（调用方 `deny_unknown_fields` 不能自报；仅 `exposure` 携带）；agentd 据此在报告 `exposure.reachability` 上写 `network_exposure_level` 与声明映射的 `threat_level`。e2e 已验证 `network_level = 1` → `medium`、未配 → `unknown`。
 - 办公灯塔（`wist-light-ctrl`）只读探测记录代理：`GET /api/v1/admin/light/probe-records?limit=`
   （admin bearer 鉴权；出站带网关自己的 admin token，不回传调用方；上游 19501 明文内部监听；
   `Cache-Control: no-store`；未配置 `[light].probe_records_url` 回 503；limit 默认 50、夹紧
@@ -19,6 +20,8 @@
 
 ### 测试
 
+- 新增 `[exposure] network_level` 配置解析（0..=3 / 默认未配置）与越界拒启、`exposure` 注入与
+  非 exposure / 未配置不注入、非 JSON 参数原样返回单测。
 - 新增探测记录代理（鉴权 / `no-store` / limit 夹紧 / 未配置 503）、灯塔通道字段透传与非法题目 /
   字段拒绝 / 未知字段剥离测试。
 

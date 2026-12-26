@@ -126,3 +126,11 @@ listen_addr = "127.0.0.1:3001"
 # 不配 = 未集成办公灯塔（该端点回 503）。
 # [light]
 # probe_records_url = "http://wist-light-ctrl:19501"
+
+# ── 可选：网络暴露等级（暴露面调查报告里的威胁等级来源）──
+# 由部署方按本栈/被保护网络的实际入向暴露声明；网关在 `exposure` 调查参数里注入
+# `network_exposure_level`，agentd 在报告 `exposure.reachability` 节上写 `network_exposure_level`
+# 与映射后的 `threat_level`（0 high / 1 medium / 2 low / 3 none；不配=unknown）。
+# 0 互联网暴露 / 1 办公网暴露 / 2 受限内网（管理网/白名单）/ 3 隔离
+# [exposure]
+# network_level = 1

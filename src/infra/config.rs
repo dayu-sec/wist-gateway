@@ -266,6 +266,17 @@ pub struct AdminConfig {
     pub open_data_api_token_hash: Option<String>,
     /// `[light]` 段：随本栈集成的办公灯塔（`wist-light-ctrl`）内部只读面。
     pub light: LightConfig,
+    /// `[exposure]` 段：暴露面调查的网络暴露等级（报告里带上的威胁等级来源）。
+    pub exposure: ExposureConfig,
+}
+
+/// `[exposure]`：网络暴露等级设置（声明）。
+///
+/// 0 = 互联网暴露 / 1 = 办公网暴露 / 2 = 受限内网（管理网/白名单）/ 3 = 隔离（无入向）；
+/// `None` = 未配置（报告里威胁等级标 `unknown`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExposureConfig {
+    pub network_level: Option<u8>,
 }
 
 /// 明文令牌包装：只用于进程内出站调用（如网关 → 办公灯塔只读面）。
@@ -399,6 +410,16 @@ struct RawAdminConfig {
     /// `[light]` 段：随本栈集成的办公灯塔（`wist-light-ctrl`）内部只读面。
     #[serde(default)]
     light: RawLightConfig,
+    /// `[exposure]` 段：暴露面调查的网络暴露等级。
+    #[serde(default)]
+    exposure: RawExposureConfig,
+}
+
+/// `[exposure]`：网络暴露等级（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离）。
+#[derive(Debug, Default, Deserialize)]
+struct RawExposureConfig {
+    #[serde(default)]
+    network_level: Option<u8>,
 }
 
 /// `[light]`：办公灯塔内部只读面的出站配置。缺省 = 未集成（管理面读口回 503）。
@@ -1144,6 +1165,9 @@ impl AdminConfig {
                     .map(|_| RedactedToken::new(admin_api_token.clone())),
                 probe_records_url: light_probe_records_url,
             },
+            exposure: ExposureConfig {
+                network_level: raw.exposure.network_level,
+            },
         })
     }
 
@@ -1173,6 +1197,13 @@ impl AdminConfig {
         require_https_url("server.public_base_url", &self.public_base_url)?;
         if let Some(url) = self.light.probe_records_url.as_deref() {
             require_http_url("light.probe_records_url", url)?;
+        }
+        if let Some(level) = self.exposure.network_level {
+            if level > 3 {
+                return Err(config_validation(
+                    "exposure.network_level must be 0 (internet) / 1 (office) / 2 (restricted) / 3 (isolated)",
+                ));
+            }
         }
         require_existing_file("server.tls_cert_file", &self.tls_cert_file)?;
         require_existing_file("server.tls_key_file", &self.tls_key_file)?;
@@ -1992,6 +2023,7 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
         plan_signer: None,
         open_data_api_token_hash: None,
         light: LightConfig::default(),
+        exposure: ExposureConfig::default(),
     }
 }
 
@@ -3439,6 +3471,32 @@ environment_id = "env-default"
         let text = err.to_string();
         assert!(text.contains("server.self_face_allow"), "{text}");
         assert!(text.contains("/0"), "{text}");
+    }
+
+    /// `[exposure] network_level`：0..=3 接受，未配 = None（报告里标 unknown）。
+    #[test]
+    fn exposure_network_level_parses_and_defaults_to_unset() {
+        let base = "[server]\nlisten_addr = \"127.0.0.1:3000\"\npublic_base_url = \"https://127.0.0.1:3000\"\nadmin_api_token = \"test-admin-token\"\n\n[agent]\ntrust_bundle = \"internal-ca-stub\"\ntenant_id = \"tenant-default\"\nenvironment_id = \"env-default\"\n";
+        for level in 0..=3u8 {
+            let path = write_temp_config(&format!("{base}\n[exposure]\nnetwork_level = {level}\n"));
+            let config = AdminConfig::load_from_path(&path).expect("config loads");
+            assert_eq!(config.exposure.network_level, Some(level));
+        }
+
+        let path = write_temp_config(base);
+        let config = AdminConfig::load_from_path(&path).expect("config loads");
+        assert_eq!(config.exposure.network_level, None);
+    }
+
+    /// 越界等级（>3）→ **启动即拒**，不能静默带进报告误导威胁等级。
+    #[test]
+    fn exposure_network_level_rejects_unknown_levels() {
+        let path = write_temp_config(
+            "[server]\nlisten_addr = \"127.0.0.1:3000\"\npublic_base_url = \"https://127.0.0.1:3000\"\nadmin_api_token = \"test-admin-token\"\n\n[agent]\ntrust_bundle = \"internal-ca-stub\"\ntenant_id = \"tenant-default\"\nenvironment_id = \"env-default\"\n\n[exposure]\nnetwork_level = 4\n",
+        );
+        let err = AdminConfig::load_from_path(&path).expect_err("level 4 must be rejected");
+        let text = err.to_string();
+        assert!(text.contains("exposure.network_level"), "{text}");
     }
 
     fn write_temp_config(content: &str) -> PathBuf {

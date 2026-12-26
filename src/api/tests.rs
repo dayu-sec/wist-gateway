@@ -13347,6 +13347,7 @@ impl TestEnv {
             plan_signer: None,
             open_data_api_token_hash: None,
             light: crate::infra::LightConfig::default(),
+            exposure: crate::infra::ExposureConfig::default(),
         };
         // A temp-file DB (not `:memory:`) because the router may use several
         // pooled connections; `SqliteStore` is `Clone` and shares the same pool.
