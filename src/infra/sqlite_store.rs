@@ -4356,6 +4356,67 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn get_exposure_settings(&self) -> StoreResult<Option<StoredExposureSettings>> {
+        let row = sqlx::query(
+            "SELECT setting_id, network_level, updated_by, updated_at \
+             FROM exposure_settings WHERE setting_id = ?1",
+        )
+        .bind(DEFAULT_EXPOSURE_SETTINGS_ID)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select exposure settings"))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let level: i64 = row
+            .try_get("network_level")
+            .map_err(|err| sql_error(err, "read exposure settings network_level"))?;
+        let network_level = u8::try_from(level)
+            .ok()
+            .filter(|value| *value <= crate::infra::MAX_EXPOSURE_NETWORK_LEVEL)
+            .ok_or_else(|| sql_error(level, "exposure settings network_level out of range"))?;
+        Ok(Some(StoredExposureSettings {
+            setting_id: row
+                .try_get("setting_id")
+                .map_err(|err| sql_error(err, "read exposure settings setting_id"))?,
+            network_level,
+            updated_by: row
+                .try_get("updated_by")
+                .map_err(|err| sql_error(err, "read exposure settings updated_by"))?,
+            updated_at: row
+                .try_get("updated_at")
+                .map_err(|err| sql_error(err, "read exposure settings updated_at"))?,
+        }))
+    }
+
+    async fn save_exposure_settings(&self, settings: &StoredExposureSettings) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO exposure_settings \
+             (setting_id, network_level, updated_by, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (setting_id) DO UPDATE SET \
+             network_level = excluded.network_level, \
+             updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+        )
+        .bind(DEFAULT_EXPOSURE_SETTINGS_ID)
+        .bind(i64::from(settings.network_level))
+        .bind(&settings.updated_by)
+        .bind(&settings.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert exposure settings"))?;
+        Ok(())
+    }
+
+    async fn clear_exposure_settings(&self) -> StoreResult<()> {
+        sqlx::query("DELETE FROM exposure_settings WHERE setting_id = ?1")
+            .bind(DEFAULT_EXPOSURE_SETTINGS_ID)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| sql_error(err, "delete exposure settings"))?;
+        Ok(())
+    }
+
     async fn list_sensitivity_tenant_overrides(
         &self,
     ) -> StoreResult<Vec<StoredSensitivityTenantOverride>> {

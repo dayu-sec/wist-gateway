@@ -11975,18 +11975,28 @@ async fn admin_investigation_dispatch_and_report_directory_round_trip() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
-/// 暴露面调查：网关把 `[exposure] network_level` 注入命令参数，其他题不带；调用方不能自报。
+/// 暴露面调查：管理面设置的暴露等级注入命令参数，其他题不带；未设置不注入；调用方不能自报。
 #[tokio::test]
-async fn admin_exposure_investigation_injects_gateway_network_level() {
-    let mut env = TestEnv::new().await;
+async fn admin_exposure_investigation_injects_configured_network_level() {
+    let env = TestEnv::new().await;
     let agent_id = enroll_agent_credential(&env).await;
     assert_eq!(agent_id, "agent-node-a");
     report_investigation_capabilities(&env, &agent_id, &["exposure", "disk"], true).await;
     let response = put_grant(&env, serde_json::json!({ "topics": ["exposure", "disk"] })).await;
     assert_eq!(response.status(), StatusCode::OK);
-    env.config.exposure.network_level = Some(1);
 
-    // 1) exposure：命令参数带网关声明的等级。
+    // 先在管理面设置等级 1。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/exposure/settings",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "network_level": 1 }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 1) exposure：命令参数带管理面设置的等级。
     let response = post_json_to_router(
         &env.config,
         &env.store_handle,
@@ -12006,30 +12016,7 @@ async fn admin_exposure_investigation_injects_gateway_network_level() {
     assert_eq!(params["topic"], "exposure");
     assert_eq!(params["network_exposure_level"], 1);
 
-    // 2) 未配置等级：不注入（报告里 agentd 写 unknown）。
-    env.config.exposure.network_level = None;
-    let response = post_json_to_router(
-        &env.config,
-        &env.store_handle,
-        "/api/v1/admin/agents/agent-node-a/investigations",
-        Some(TEST_ADMIN_API_TOKEN),
-        &serde_json::json!({ "topic": "exposure" }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let pending = env
-        .store
-        .list_pending_agent_commands("agent-node-a", 8)
-        .await
-        .expect("pending commands");
-    let params: serde_json::Value = serde_json::from_str(&pending[0].params).expect("params json");
-    assert!(
-        params.get("network_exposure_level").is_none(),
-        "未配置时不得注入: {params}"
-    );
-
-    // 3) 其他题：即使配了等级也不带（等级只描述暴露面网络可达性）。
-    env.config.exposure.network_level = Some(1);
+    // 2) 其他题：即使设了等级也不带（等级只描述暴露面网络可达性）。
     let response = post_json_to_router(
         &env.config,
         &env.store_handle,
@@ -12050,6 +12037,35 @@ async fn admin_exposure_investigation_injects_gateway_network_level() {
     assert!(
         params.get("network_exposure_level").is_none(),
         "disk 不得带网络暴露等级: {params}"
+    );
+
+    // 3) 清除设置：之后不注入（报告里 agentd 写 unknown）。
+    let response = delete_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/exposure/settings",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/agent-node-a/investigations",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "topic": "exposure" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let pending = env
+        .store
+        .list_pending_agent_commands("agent-node-a", 8)
+        .await
+        .expect("pending commands");
+    let params: serde_json::Value = serde_json::from_str(&pending[0].params).expect("params json");
+    assert!(
+        params.get("network_exposure_level").is_none(),
+        "未设置时不得注入: {params}"
     );
 
     // 4) 调用方不能自报：`network_exposure_level` 是未知字段 → 422。
@@ -13436,7 +13452,6 @@ impl TestEnv {
             plan_signer: None,
             open_data_api_token_hash: None,
             light: crate::infra::LightConfig::default(),
-            exposure: crate::infra::ExposureConfig::default(),
         };
         // A temp-file DB (not `:memory:`) because the router may use several
         // pooled connections; `SqliteStore` is `Clone` and shares the same pool.
@@ -26344,6 +26359,124 @@ async fn agents_poll_the_active_approver_keys() {
     );
 }
 
+/// 弱口令字典（独立字典库）：交付后经 `:poll` 下发；`known_sha256` 命中时不带正文。
+#[tokio::test]
+async fn agents_poll_the_weak_password_dictionary() {
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+
+    // 模拟 gwlinkd 环回交付：本地文件 → 校验摘要 → 存到网关状态目录。
+    let source = env.config.weak_password_dictionary_dir().join("source.txt");
+    std::fs::create_dir_all(source.parent().expect("parent")).expect("state dir");
+    let raw = "123456\npassword\n".as_bytes();
+    std::fs::write(&source, raw).expect("write source");
+    let sha = crate::infra::bytes_sha256_hex(raw);
+    let received =
+        crate::api::weak_password_dictionary::record_weak_password_dictionary_from_source(
+            &env.config,
+            source.to_str().expect("path"),
+            &sha,
+            Some("0.1.0"),
+            Some("https://center.example/wist-weak-passwords-0.1.0.tar.gz"),
+            Some("wist-gwlinkd"),
+        )
+        .expect("deliver dictionary");
+    assert_eq!(received.sha256, sha);
+    assert_eq!(received.entries, 2);
+    assert_eq!(received.version.as_deref(), Some("0.1.0"));
+
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/weak-password-dictionary:poll",
+        Some(&agent_id),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "weak_password_dictionary",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+            "requested_at": "2026-12-26T00:00:00Z",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["schema"], "wist.weak_password_dictionary/v1");
+    assert_eq!(body["available"], true);
+    assert_eq!(body["sha256"], sha);
+    assert_eq!(body["entries"], 2);
+    assert_eq!(body["unchanged"], false);
+    assert_eq!(body["content"], "123456\npassword\n");
+
+    // 带已知摘要且一致：不下发正文。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/weak-password-dictionary:poll",
+        Some(&agent_id),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "weak_password_dictionary",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+            "known_sha256": sha,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["unchanged"], true);
+    assert!(
+        body.get("content").is_none(),
+        "摘要一致时不应重发正文: {body}"
+    );
+}
+
+/// 网关还没收到字典时是 `available=false`，不是 503。
+#[tokio::test]
+async fn weak_password_dictionary_poll_reports_unavailable_without_dictionary() {
+    let env = TestEnv::new_without_content().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/weak-password-dictionary:poll",
+        Some(&agent_id),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "weak_password_dictionary",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["available"], false);
+    assert!(body.get("content").is_none());
+}
+
+/// 字典下发同其它 `:poll`：没有 agent 身份就拿不到。
+#[tokio::test]
+async fn weak_password_dictionary_poll_requires_the_agent_identity() {
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/weak-password-dictionary:poll",
+        Some("some-other-agent"),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "weak_password_dictionary",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
 /// 锚的下发同样只给已入网的 agent：拿不到身份就不给。
 #[tokio::test]
 async fn attestation_keys_poll_requires_the_agent_identity() {
@@ -29330,6 +29463,116 @@ async fn collection_settings_toggle_round_trips_through_the_store() {
         &serde_json::json!({ "auto_baseline_enabled": true }),
     )
     .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// 暴露面网络暴露等级：管理面设置 / 读取 / 校验 / 清除。
+#[tokio::test]
+async fn exposure_settings_set_clear_and_validation() {
+    let env = TestEnv::new().await;
+    let uri = "/api/v1/admin/exposure/settings";
+
+    // 新环境：未设置 → network_level = null，无 updated_*。
+    let response = get_admin(&env, uri).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert!(body["network_level"].is_null(), "{body}");
+    assert!(body.get("updated_by").is_none(), "{body}");
+    assert!(body.get("updated_at").is_none(), "{body}");
+
+    // 保存等级 2。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "network_level": 2 }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["network_level"], 2, "{body}");
+    assert!(
+        body["updated_by"]
+            .as_str()
+            .expect("updated_by")
+            .starts_with("admin:"),
+        "{body}"
+    );
+    assert!(body["updated_at"].as_str().is_some(), "{body}");
+
+    // 读取回显同一值。
+    let response = get_admin(&env, uri).await;
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["network_level"], 2, "{body}");
+    assert!(body["updated_by"].as_str().is_some(), "{body}");
+
+    // 越界拒绝且不落库（仍是 2）。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "network_level": 4 }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(
+        error["error"]["code"], "exposure_settings_invalid",
+        "{error}"
+    );
+    let response = get_admin(&env, uri).await;
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["network_level"], 2, "{body}");
+
+    // 非法类型 / 缺字段 → 422。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "network_level": "2" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 清除设置 → 回到未配置。
+    let response = delete_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert!(body["network_level"].is_null(), "{body}");
+    assert!(body.get("updated_by").is_none(), "{body}");
+    let response = get_admin(&env, uri).await;
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert!(body["network_level"].is_null(), "{body}");
+
+    // 写接口必须带 admin bearer。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        None,
+        &serde_json::json!({ "network_level": 0 }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = delete_to_router(&env.config, &env.store_handle, uri, None).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 

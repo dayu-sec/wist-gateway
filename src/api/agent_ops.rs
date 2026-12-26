@@ -1656,6 +1656,12 @@ async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) 
             return;
         }
     };
+    // 自定义文件指标来源是管理面直写的本机来源，不在知识库采集目录里，
+    // 不参与“开箱/人是否插过手”的判定，也不得阻挡其它面的基线自动授权。
+    let works: Vec<_> = works
+        .into_iter()
+        .filter(|work| work.family != super::file_metric_sources::FILE_METRICS_FAMILY)
+        .collect();
     let untouched = works
         .iter()
         .all(|work| is_auto_baseline_work(work) && work.status != "revoked");

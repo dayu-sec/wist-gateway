@@ -578,6 +578,24 @@ pub struct StoredCollectionSettings {
     pub updated_at: String,
 }
 
+/// 暴露面网络暴露等级设置（单例行；管理面录入，不落部署配置）。
+///
+/// 没有行 = 未配置（报告 `threat_level = unknown`）。
+pub const DEFAULT_EXPOSURE_SETTINGS_ID: &str = "default";
+
+/// 网络暴露等级的最大合法值（对应 `isolated`）。
+pub const MAX_EXPOSURE_NETWORK_LEVEL: u8 = 3;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredExposureSettings {
+    pub setting_id: String,
+    /// 0 互联网暴露 / 1 办公网暴露 / 2 受限内网 / 3 隔离。
+    pub network_level: u8,
+    pub updated_by: String,
+    pub updated_at: String,
+}
+
 /// 租户运行时敏感度策略下限（D9 单表，按内容形态；只收紧）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -999,6 +1017,7 @@ impl StoredCustomLogSource {
     /// 物化成 wire 形态的一条来源（能力判定与派活看的是**同一份**，字段一字不差）。
     pub fn work_spec_source(&self) -> wist_contracts::work::WorkSpecSource {
         wist_contracts::work::WorkSpecSource {
+            file_metrics: None,
             kind: "FileGlob".to_string(),
             target: self.dir.clone(),
             multiline: self.multiline.clone(),
@@ -2234,6 +2253,15 @@ pub trait Store: Send + Sync + fmt::Debug {
         &self,
         settings: &StoredCollectionSettings,
     ) -> StoreResult<()>;
+
+    /// 读取暴露面网络暴露等级设置；`None` = 未配置（报告 `threat_level = unknown`）。
+    async fn get_exposure_settings(&self) -> StoreResult<Option<StoredExposureSettings>>;
+
+    /// 写入/覆盖暴露面网络暴露等级设置（单例行）。
+    async fn save_exposure_settings(&self, settings: &StoredExposureSettings) -> StoreResult<()>;
+
+    /// 清除暴露面网络暴露等级设置（回到未配置）。
+    async fn clear_exposure_settings(&self) -> StoreResult<()>;
 
     /// 读取全部租户敏感度策略下限（D9，按内容形态）。
     async fn list_sensitivity_tenant_overrides(

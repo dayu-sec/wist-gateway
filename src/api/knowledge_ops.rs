@@ -735,6 +735,11 @@ pub async fn reconcile_knowledge_locks(
         if family_filter.is_some_and(|family| work.family != family) {
             continue;
         }
+        // 自定义文件指标来源是管理面直写的本机来源，不在知识库采集目录里：
+        // 目录重算不得把它当作“采集面已下线”自动撤回。
+        if work.family == super::file_metric_sources::FILE_METRICS_FAMILY {
+            continue;
+        }
         targets_by_agent
             .entry(work.agent_id.clone())
             .or_default()

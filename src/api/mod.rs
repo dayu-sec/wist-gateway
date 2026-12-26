@@ -76,6 +76,8 @@ mod faces;
 // NOTE(hand-added): 采集运行时设置（D6）：auto_baseline_enabled 的管理面覆盖。
 // 不在 jumo 静态模型 binding.mju 里，重新生成控制面代码时需回补本模块与下方路由。
 mod collection_settings;
+// NOTE(hand-added): 暴露面网络暴露等级的管理面覆盖（GET/PUT/DELETE /api/v1/admin/exposure/settings）。
+mod exposure_settings;
 // NOTE(hand-added): 租户运行时敏感度策略下限（D9，只收紧）。同样需在重新生成控制面代码时回补。
 mod sensitivity_overrides;
 // NOTE(hand-added): 数据面（wparse）配置与规则的只读浏览（页面「配置与规则」tab）。
@@ -109,6 +111,9 @@ mod agent_log_sources;
 // （`unit_id = application-log-<source_id>`），来源带 `dir` + 可选 `suffixes`。
 // 见 api/custom_log_sources.rs。
 mod custom_log_sources;
+// NOTE(hand-added): 通用文件指标来源的最小下发入口（M0，admin-only）。
+// 配置物化成 `StandingWork`（family = CustomMetrics，kind = FileMetrics），复用现有 poll 链路。
+mod file_metric_sources;
 // NOTE(hand-added): 选择类 label（`env` / `cluster` / `app` / `role` …）的下发与管理面。
 // 独立端点而不是给已有报文加字段：`AgentStatusReport` / `WorkGrant` 等两侧都是
 // `deny_unknown_fields`，加字段会让旧 agentd 整份拒收。见 api/metrics_labels.rs 与
@@ -132,6 +137,9 @@ mod exporter_policy;
 // `POST /api/v1/agent/attestation-keys:poll`；只下发未吊销的公开锚，agentd 落本地目录，
 // 验签仍只读本地文件。旧网关 404 → agentd 继续用本地已有锚。见 api/attestation_keys.rs。
 mod attestation_keys;
+// `POST /api/v1/agent/weak-password-dictionary:poll`：弱口令字典（独立字典库 `wist-weak-passwords`）
+// 按摘要判新旧下发；旧网关 404 → agentd 用本地缓存。见 api/weak_password_dictionary.rs。
+mod weak_password_dictionary;
 // NOTE(hand-added): 网关自述面（环回；CR-003）。对应 jumo 模型 Control.GatewayApp.SelfInterface
 // 的 QuerySelfState（模型 bind 未定、环回鉴权未决），故路由手加。供 host 侧 wist-gwlinkd 消费。
 mod self_state;
@@ -207,9 +215,15 @@ use custom_log_sources::{
 use data_plane::{
     list_data_plane_files, list_data_plane_outputs, read_data_plane_file, tail_data_plane_output,
 };
+use exposure_settings::{
+    clear_exposure_settings, update_exposure_settings, view_exposure_settings,
+};
 use faces::{view_faces_overview, view_host_faces};
 use facts::{
     gateway_launch_agent_fact_extraction, get_agent_fact_extraction, launch_agent_fact_extraction,
+};
+use file_metric_sources::{
+    delete_file_metric_source, list_file_metric_sources, put_file_metric_source,
 };
 use flow_interface::{
     delete_agent_flow_interface, put_agent_flow_interface, view_agent_flow_interface,
@@ -390,7 +404,7 @@ impl ApiState {
     /// 环回面准入：对端是不是**本机**。
     ///
     /// 这几个面（`self-state` / `link-request` / `linkd-status` / `agent-package` /
-    /// `knowledge-package` / `approver-package`）**无鉴权**，
+    /// `knowledge-package` / `approver-package` / `weak-password-dictionary`）**无鉴权**，
     /// 只面向宿主侧常驻 gwlinkd，靠**网络来源**把关。判据不是单纯的 `is_loopback()` —— 容器里宿主的
     /// 连接看起来来自 docker 网络网关，详见 [`crate::infra::LocalPeers`]。取不到 peer（fail-closed）
     /// 也拒。
@@ -579,6 +593,12 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/gateway/knowledge-package",
             post(knowledge_package::receive_knowledge_package),
+        )
+        // NOTE(hand-added): 中心下发弱口令字典（独立字典库 `wist-weak-passwords`，环回写入）。
+        // 见 api/weak_password_dictionary.rs 说明。
+        .route(
+            "/api/v1/gateway/weak-password-dictionary",
+            post(weak_password_dictionary::receive_weak_password_dictionary),
         )
         // NOTE(hand-added): 中心下发审批终端包（环回写入）。见 api/approver_package.rs 说明。
         .route(
@@ -901,6 +921,15 @@ pub fn router_with_state(state: ApiState) -> Router {
             "/api/v1/admin/agents/{agent_id}/custom-log-sources/{source_id}",
             put(put_custom_log_source).delete(delete_custom_log_source),
         )
+        // NOTE(hand-added): 通用文件指标来源（M0 最小下发入口，见 api/file_metric_sources.rs）。
+        .route(
+            "/api/v1/admin/agents/{agent_id}/file-metric-sources",
+            get(list_file_metric_sources),
+        )
+        .route(
+            "/api/v1/admin/agents/{agent_id}/file-metric-sources/{source_id}",
+            put(put_file_metric_source).delete(delete_file_metric_source),
+        )
         .route(
             "/api/v1/admin/agents/{agent_id}/host-metrics",
             get(get_agent_host_metrics),
@@ -968,6 +997,13 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/collection/settings",
             get(view_collection_settings).put(update_collection_settings),
+        )
+        // NOTE(hand-added): 暴露面网络暴露等级（管理面单例设置）。见 api/exposure_settings.rs。
+        .route(
+            "/api/v1/admin/exposure/settings",
+            get(view_exposure_settings)
+                .put(update_exposure_settings)
+                .delete(clear_exposure_settings),
         )
         // NOTE(hand-added): 租户运行时敏感度策略下限（D9，只收紧）。
         .route(

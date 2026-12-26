@@ -34,6 +34,9 @@ pub mod knowledge;
 /// 不同点是它允许“可选”（旧包没有这个文件时回落到 agentd 内置表）。
 pub mod exporter_policy;
 
+/// 弱口令字典（独立字典库 `wist-weak-passwords`）：`weak-passwords` 调查经 `:poll` 下发。
+pub mod weak_password_dictionary;
+
 /// 采集敏感度策略表（知识库 `sensitivity-policy.toml`，D9）：两维 → 策略档/参数基线。
 /// 与 `exporter_policy` 同一姿态：可选、只读、随知识库包按 `catalog_version` 生效。
 pub mod sensitivity;

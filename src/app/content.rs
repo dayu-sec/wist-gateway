@@ -1295,6 +1295,7 @@ fn validate_unit(unit: &UnitRow, families: &BTreeMap<String, FamilyMeta>) -> Con
                 .sources
                 .iter()
                 .map(|source| WorkSpecSource {
+                    file_metrics: None,
                     kind: source.kind.clone(),
                     target: source.target.clone(),
                     multiline: source.multiline.clone(),

@@ -928,6 +928,7 @@ fn materialize_spec(
             // 先拼成 wire 形态：能力判据看的就是**将要发出去的那条来源**
             // （字段一字不差，避免“按目录字段判、发出去却多带一个字段”）。
             let mut candidate = WorkSpecSource {
+                file_metrics: None,
                 event_filter: source.event_filter.clone(),
                 kind: source.kind.clone(),
                 target: source.target.clone(),
@@ -3592,6 +3593,7 @@ status = "active"
 
     fn scope_source(target: &str) -> WorkSpecSource {
         WorkSpecSource {
+            file_metrics: None,
             event_filter: None,
             kind: "FileGlob".to_string(),
             target: target.to_string(),

@@ -132,7 +132,9 @@ tower = { version = "0.5", features = ["util"] }
 # `patch location ... does not contain packages`）。
 # 2026-12-17（#68 / WatchFlow）：`InternalFlow` 改名 `WatchFlow` 在 contracts **0.19.0**，
 # api 0.19 / metrics 0.26 / validate 0.17 已发布，patch 保持注释。
-# wist-contracts = { path = "../wist-contracts" }
+# 2026-12-26：暴露面扩展事实与弱口令字典端点所需 contracts 追加已在 **0.24.3** 发布，
+# patch 保持注释。
+#wist-contracts = { path = "../wist-contracts" }
 # wist-control = { path = "../wist-control" }
 # wist-api = { path = "../wist-api" }
 # wist-metrics = { path = "../wist-metrics" }

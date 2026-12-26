@@ -17,6 +17,7 @@ use super::super::exporter_policy::poll_exporter_policy;
 use super::super::metrics_labels::poll_agent_metrics_labels;
 use super::super::preflight::agent_preflight;
 use super::super::source_search_policy::poll_source_search_policy;
+use super::super::weak_password_dictionary::poll_weak_password_dictionary;
 use super::ApiState;
 
 pub fn routes() -> Vec<(&'static str, MethodRouter<ApiState>)> {
@@ -63,6 +64,12 @@ pub fn routes() -> Vec<(&'static str, MethodRouter<ApiState>)> {
         // 目录并按文件名加载（验签仍只读本地文件）。旧网关于 404 → agentd 继续用本地已有锚；
         // 旧 agentd 从不调它。见 api/attestation_keys.rs。
         ("/attestation-keys:poll", post(poll_attestation_keys)),
+        // 弱口令字典（知识包 `weak-passwords.txt`）：按 sha256 判新旧，`known_sha256` 命中
+        // 则不下发正文。旧网关 404 → agentd 用本地缓存。见 api/weak_password_dictionary.rs。
+        (
+            "/weak-password-dictionary:poll",
+            post(poll_weak_password_dictionary),
+        ),
         // 确认收到某份工作（常驻工作带生效版本）。
         ("/work:ack", post(ack_work)),
         // 一次性工作的执行结果（进度/终态）。与 ack 分开：确认回答「我收到了」，结果回答

@@ -809,9 +809,11 @@ async fn launch_investigation(
     on_busy: OnBusy,
 ) -> Result<LaunchOutcome, Response> {
     let (params, topic) = build_params(request).map_err(|err| (*err).into_response())?;
-    // 网络暴露等级由网关配置声明（调用方不能自报）：仅 `exposure` 调查携带，
-    // 供 agentd 在报告的暴露面网络节里带上对应的威胁等级。
-    let params = apply_network_exposure_level(&topic, params, state.config.exposure.network_level);
+    // 网络暴露等级由管理面设置（`/api/v1/admin/exposure/settings`；调用方不能自报）：
+    // 仅 `exposure` 调查携带，供 agentd 在报告的暴露面网络节里带上威胁等级。
+    let network_level =
+        crate::api::exposure_settings::effective_network_exposure_level(state).await;
+    let params = apply_network_exposure_level(&topic, params, network_level);
     let now = chrono::Utc::now();
 
     // 幂等先行：gwlinkd 的租约 / 回执都会重试，同一个 id 二次到达时不能又入一行。
@@ -2454,6 +2456,7 @@ mod tests {
             "exposure",
             "logins",
             "telemetry-health",
+            "weak-passwords",
         ];
         for topic in expected {
             assert!(TOPICS.contains(&topic), "缺 {topic}: {TOPICS:?}");

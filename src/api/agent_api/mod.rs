@@ -65,6 +65,7 @@ mod tests {
             "/uplink:poll",
             "/work:ack",
             "/work:result",
+            "/weak-password-dictionary:poll",
         ] {
             assert!(
                 suffixes.contains(&expected),

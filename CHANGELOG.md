@@ -7,7 +7,20 @@
 
 ### 新增
 
-- `[exposure] network_level` 配置（`0` 互联网 / `1` 办公网 / `2` 受限内网 / `3` 隔离，越界拒启；未配 = unknown）：发起 `exposure` 调查时由网关向窄参数注入 `network_exposure_level`（调用方 `deny_unknown_fields` 不能自报；仅 `exposure` 携带）；agentd 据此在报告 `exposure.reachability` 上写 `network_exposure_level` 与声明映射的 `threat_level`。e2e 已验证 `network_level = 1` → `medium`、未配 → `unknown`。
+- 弱口令字典（独立字典库 `wist-weak-passwords`）两个端点：
+  `POST /api/v1/gateway/weak-password-dictionary`（环回，gwlinkd 交付）：校验制品摘要、从 tar.gz
+  取 `weak-passwords.txt`、解析后落 `<state>/weak-password-dictionary/<sha256>.txt` + `current.json`
+  成为当前生效字典；`POST /api/v1/agent/weak-password-dictionary:poll`（agent mTLS 认证）：把当前
+  生效字典按 sha256 判新旧下发给 agentd（带 `known_sha256` 且一致时不带正文；没有字典时
+  `available=false`）。响应带 `schema=wist.weak_password_dictionary/v1`。
+- 暴露面网络暴露等级管理面设置：`GET/PUT/DELETE /api/v1/admin/exposure/settings`
+  （`PUT {network_level: 0..3}` 落单例表 `exposure_settings`，越界 `400 exposure_settings_invalid`；
+  `DELETE` 清除设置回到未设置；不落部署配置、保存后无需重启；维护员只读、写入需管理员令牌）。
+  发起 `exposure` 调查时读取当前设置并向窄参数注入 `network_exposure_level`（仅 `exposure`、
+  调用方 `deny_unknown_fields` 不能自报；读设置失败告警并按未设置处理）；agentd 据此在报告
+  `exposure.reachability` 上写 `network_exposure_level` 与声明映射的 `threat_level`
+  （0 high / 1 medium / 2 low / 3 none / 未设置 unknown）。e2e 已验证设 1 → `medium`、
+  清除后 → `unknown`。
 - 办公灯塔（`wist-light-ctrl`）只读探测记录代理：`GET /api/v1/admin/light/probe-records?limit=`
   （admin bearer 鉴权；出站带网关自己的 admin token，不回传调用方；上游 19501 明文内部监听；
   `Cache-Control: no-store`；未配置 `[light].probe_records_url` 回 503；limit 默认 50、夹紧
@@ -20,8 +33,10 @@
 
 ### 测试
 
-- 新增 `[exposure] network_level` 配置解析（0..=3 / 默认未配置）与越界拒启、`exposure` 注入与
-  非 exposure / 未配置不注入、非 JSON 参数原样返回单测。
+- 新增暴露面等级设置 API 测试：未设置 / 保存 / 越界 400 / 非法类型 422 / DELETE 清除 /
+  未认证 401 / 设置与清除实际影响 `exposure` 调查下发参数（其他题不带、调用方自报 422）；dev 实测
+  设置 1 → `threat_level = medium`、清除后 → `unknown`（不重启网关）。
+- 新增 `exposure` 注入与非 exposure / 未设置不注入、非 JSON 参数原样返回单测。
 - 新增探测记录代理（鉴权 / `no-store` / limit 夹紧 / 未配置 503）、灯塔通道字段透传与非法题目 /
   字段拒绝 / 未知字段剥离测试。
 
