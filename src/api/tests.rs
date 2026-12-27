@@ -26528,6 +26528,127 @@ async fn weak_password_dictionary_poll_requires_the_agent_identity() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// 弱口令字典 `:poll` 的请求形状/契约版本也在网关侧把住。
+#[tokio::test]
+async fn weak_password_dictionary_poll_rejects_wrong_kind_or_api_version() {
+    let env = TestEnv::new_without_content().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    for (api_version, kind) in [("v2", "weak_password_dictionary"), ("v1", "other")] {
+        let response = post_agent_json_to_router(
+            &env.config,
+            &env.store_handle,
+            "/api/v1/agent/weak-password-dictionary:poll",
+            Some(&agent_id),
+            &serde_json::json!({
+                "api_version": api_version,
+                "kind": kind,
+                "agent_id": agent_id,
+                "instance_id": "node-a",
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(
+            body["error"]["code"],
+            "invalid_weak_password_dictionary_poll"
+        );
+    }
+}
+
+/// 弱口令字典环回交付：非环回/无连接信息一律 403，摘要不符/缺来源 400，环回合法请求落生效字典。
+#[tokio::test]
+async fn weak_password_dictionary_receive_is_loopback_only_and_validates_input() {
+    use std::net::SocketAddr;
+
+    let env = TestEnv::new_without_content().await;
+    let dir = env.config.weak_password_dictionary_dir();
+    std::fs::create_dir_all(&dir).expect("dictionary dir");
+    let raw = b"123456\npassword\n";
+    let source = dir.join("incoming.txt");
+    std::fs::write(&source, raw).expect("write source");
+    let source_path = source.to_string_lossy().to_string();
+    let digest = bytes_sha256_hex(raw);
+    let body = serde_json::json!({
+        "source": source_path,
+        "sha256": digest,
+        "version": "0.1.0",
+        "origin": "file:///tmp/incoming.txt",
+        "requested_by": "wist-gwlinkd",
+    });
+    let uri = "/api/v1/gateway/weak-password-dictionary";
+
+    // 非环回 / 取不到连接信息（fail-closed）：403，且不落 current.json。
+    for peer in [None, Some(SocketAddr::from(([192, 0, 2, 1], 40_001)))] {
+        let response =
+            post_loopback_to_router(&env.config, &env.store_handle, uri, peer, &body).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "peer={peer:?}");
+        let value: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(
+            value["error"]["code"],
+            "weak_password_dictionary_loopback_only"
+        );
+    }
+    assert!(!dir.join("current.json").exists());
+
+    // 摘要不符：400，仍不落生效字典。
+    let bad_digest = serde_json::json!({
+        "source": source_path,
+        "sha256": "0".repeat(64),
+        "version": "0.1.0",
+    });
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        Some(SocketAddr::from(([127, 0, 0, 1], 40_000))),
+        &bad_digest,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let value: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(value["error"]["code"], "weak_password_dictionary_invalid");
+    assert!(!dir.join("current.json").exists());
+
+    // 环回合法请求：200，返回字典内容摘要与 version，并成为生效字典。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        Some(SocketAddr::from(([127, 0, 0, 1], 40_000))),
+        &body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(value["sha256"], digest);
+    assert_eq!(value["entries"], 2);
+    assert_eq!(value["version"], "0.1.0");
+    let (stored, meta) = crate::app::weak_password_dictionary::load_active(&dir)
+        .expect("stored dictionary should load");
+    assert_eq!(stored.sha256, digest);
+    assert_eq!(stored.entries, vec!["123456", "password"]);
+    assert_eq!(meta.version.as_deref(), Some("0.1.0"));
+
+    // 来源不存在：400。
+    let missing_source = serde_json::json!({
+        "source": "/definitely/missing/weak-passwords.txt",
+        "sha256": digest,
+        "version": "0.1.0",
+    });
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        Some(SocketAddr::from(([127, 0, 0, 1], 40_000))),
+        &missing_source,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let value: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(value["error"]["code"], "weak_password_dictionary_invalid");
+}
+
 /// 锚的下发同样只给已入网的 agent：拿不到身份就不给。
 #[tokio::test]
 async fn attestation_keys_poll_requires_the_agent_identity() {

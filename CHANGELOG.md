@@ -3,6 +3,13 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- 弱口令字典包解析增加 tar 成员大小上限：`weak-passwords.txt` 按 `MAX_BYTES`、`manifest.json` 按
+  64 KiB 校验，超限直接拒绝，避免畸形包在解压前把超大文件读进内存。
+
 ## [0.99.0-alpha] - 2026-12-27
 
 ### 新增

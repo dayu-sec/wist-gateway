@@ -28,6 +28,8 @@ pub const META_FILE: &str = "current.json";
 pub const MAX_BYTES: usize = 512 * 1024;
 /// 制品（tar.gz）大小上限。
 pub const MAX_PACKAGE_BYTES: usize = 16 * 1024 * 1024;
+/// 包内 `manifest.json` 大小上限（防止解压后读入超大文件）。
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// 去重后的条目上限（与 contracts 的 `weak-passwords` 预算同量级）。
 pub const MAX_ENTRIES: usize = 100_000;
 /// 单条候选口令的长度上限（防抄错/垃圾输入）。
@@ -160,6 +162,12 @@ pub fn parse_package_bytes(
             let file_name = path.file_name().and_then(|name| name.to_str());
             match file_name {
                 Some(name) if name == FILE_NAME => {
+                    if entry.size() > MAX_BYTES as u64 {
+                        return Err(format!(
+                            "{FILE_NAME} 过大：{} 字节（上限 {MAX_BYTES}）",
+                            entry.size()
+                        ));
+                    }
                     let mut data = Vec::new();
                     entry
                         .read_to_end(&mut data)
@@ -167,6 +175,12 @@ pub fn parse_package_bytes(
                     dictionary_bytes = Some(data);
                 }
                 Some("manifest.json") => {
+                    if entry.size() > MAX_MANIFEST_BYTES as u64 {
+                        return Err(format!(
+                            "manifest.json 过大：{} 字节（上限 {MAX_MANIFEST_BYTES}）",
+                            entry.size()
+                        ));
+                    }
                     let mut data = Vec::new();
                     entry
                         .read_to_end(&mut data)
@@ -475,6 +489,25 @@ mod tests {
         let (_, loaded) = load_active(&dir).expect("legacy meta should load");
         assert!(loaded.version.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_tar_members_are_rejected_before_reading() {
+        let huge_dictionary = tar_gz(&[(
+            "pkg/weak-passwords.txt",
+            "x".repeat(MAX_BYTES + 1).as_bytes(),
+        )]);
+        let err = parse_package_bytes(&huge_dictionary).expect_err("oversized dictionary");
+        assert!(err.contains("weak-passwords.txt 过大"), "{err}");
+
+        // manifest 也有上限：即便字典本身很小，畸形的大 manifest 也不该整个读进内存。
+        let huge_manifest = vec![b' '; MAX_MANIFEST_BYTES + 1];
+        let archive = tar_gz(&[
+            ("pkg/weak-passwords.txt", b"123456\n".as_slice()),
+            ("pkg/manifest.json", huge_manifest.as_slice()),
+        ]);
+        let err = parse_package_bytes(&archive).expect_err("oversized manifest");
+        assert!(err.contains("manifest.json 过大"), "{err}");
     }
 
     #[test]
