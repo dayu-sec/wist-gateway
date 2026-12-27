@@ -461,7 +461,41 @@ fn normalize_lighthouse_entry(value: &Value) -> Result<Value, String> {
         }
         Some(_) => return Err("lighthouses[].ca_pem must be a string".to_string()),
     }
+    match object.get("network") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(network)) => {
+            let network = network.trim();
+            validate_probe_network(network)?;
+            normalized["network"] = Value::String(network.to_string());
+        }
+        Some(_) => return Err("lighthouses[].network must be a string".to_string()),
+    }
     Ok(normalized)
+}
+
+fn validate_probe_network(network: &str) -> Result<(), String> {
+    if network.is_empty() || network.len() > 128 || network.chars().any(char::is_whitespace) {
+        return Err("lighthouses[].network must be a non-empty CIDR (<= 128 bytes)".to_string());
+    }
+    let Some((addr, prefix)) = network.split_once('/') else {
+        return Err("lighthouses[].network must be a CIDR like 10.0.0.0/24".to_string());
+    };
+    let ip = addr
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| format!("lighthouses[].network has invalid address {addr:?}"))?;
+    let prefix = prefix
+        .parse::<u8>()
+        .map_err(|_| format!("lighthouses[].network has invalid prefix {prefix:?}"))?;
+    let max = match ip {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    if prefix > max {
+        return Err(format!(
+            "lighthouses[].network prefix must be 0..={max}, got {prefix}"
+        ));
+    }
+    Ok(())
 }
 
 /// 本网关**允许**触发的工作面（配置 ∩ 词表）。
@@ -2285,7 +2319,7 @@ mod tests {
                 "topic":"exposure",
                 "probe_token":" plt_1 ",
                 "lighthouses":[
-                    {"lighthouse_id":"internal-X4","vantage_id":"internal-X4","kind":"internal","endpoint":"https://internal.example:19600","probe_id":"prb_1","ca_pem":"-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n","extra":"drop"},
+                    {"lighthouse_id":"internal-X4","vantage_id":"internal-X4","kind":"internal","endpoint":"https://internal.example:19600","probe_id":"prb_1","network":"10.168.0.0/24","ca_pem":"-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n","extra":"drop"},
                     {"lighthouse_id":"internet","vantage_id":"internet","kind":"internet","endpoint":"https://light.example","probe_id":"prb_2"}
                 ]
             }"#,
@@ -2300,6 +2334,8 @@ mod tests {
         assert_eq!(lighthouses.len(), 2);
         assert_eq!(lighthouses[0]["lighthouse_id"], "internal-X4");
         assert_eq!(lighthouses[0]["probe_id"], "prb_1");
+        assert_eq!(lighthouses[0]["network"], "10.168.0.0/24");
+        assert!(lighthouses[1].get("network").is_none());
         assert!(lighthouses[0].get("extra").is_none(), "非契约字段要丢掉");
         assert_eq!(lighthouses[1]["kind"], "internet");
 
@@ -2312,6 +2348,8 @@ mod tests {
             json!({"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"e","probe_id":"p"}]}),
             json!({"topic":"exposure","probe_token":"   ","probe_id":"p"}),
             json!({"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p","ca_pem":123}]}),
+            json!({"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p","network":"bad"}]}),
+            json!({"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p","network":123}]}),
             json!({"topic":"disk","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p"}]}),
         ] {
             let request: GatewayLaunchInvestigationRequest =
