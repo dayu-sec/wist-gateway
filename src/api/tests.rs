@@ -29558,13 +29558,26 @@ async fn exposure_settings_set_clear_and_validation() {
     assert_eq!(body["network_level"], 2, "{body}");
     assert!(body["updated_by"].as_str().is_some(), "{body}");
 
-    // 越界拒绝且不落库（仍是 2）。
+    // 最大合法等级 4（机密网）也可保存。
     let response = put_json_to_router(
         &env.config,
         &env.store_handle,
         uri,
         Some(TEST_ADMIN_API_TOKEN),
         &serde_json::json!({ "network_level": 4 }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["network_level"], 4, "{body}");
+
+    // 越界拒绝且不落库（仍是 4）。
+    let response = put_json_to_router(
+        &env.config,
+        &env.store_handle,
+        uri,
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "network_level": 5 }),
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -29575,7 +29588,7 @@ async fn exposure_settings_set_clear_and_validation() {
     );
     let response = get_admin(&env, uri).await;
     let body: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(body["network_level"], 2, "{body}");
+    assert_eq!(body["network_level"], 4, "{body}");
 
     // 非法类型 / 缺字段 → 422。
     let response = put_json_to_router(

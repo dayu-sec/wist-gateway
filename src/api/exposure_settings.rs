@@ -3,8 +3,8 @@
 //! 运维在管理面（`wist-gateway-web`「节点配置」页或本端点）设置网络暴露等级；
 //! 网关在发起 `exposure` 调查时把它注入参数 `network_exposure_level`，agentd
 //! 据此在报告 `exposure.reachability` 上写 `network_exposure_level` 与映射后的
-//! `threat_level`（0 internet/high、1 office/medium、2 restricted/low、
-//! 3 isolated/none）。未设置 = `unknown`。
+//! `threat_level`（0 internet/high、1 office/medium、2 dev/low、
+//! 3 prod/low、4 classified/none）。未设置 = `unknown`。
 //!
 //! `PUT` 写入等级；`DELETE` 清除设置（回到未配置）。不落部署配置、不依赖重启。
 
@@ -38,7 +38,7 @@ pub struct ExposureSettingsView {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetExposureSettingsRequest {
-    /// 0 互联网暴露 / 1 办公网暴露 / 2 受限内网 / 3 隔离。
+    /// 0 互联网暴露 / 1 办公网暴露 / 2 开发网 / 3 生产网 / 4 机密网。
     pub network_level: u8,
 }
 
@@ -109,7 +109,7 @@ pub async fn update_exposure_settings(
         return ApiError::bad_request(
             codes::EXPOSURE_SETTINGS_INVALID,
             format!(
-                "network_level must be 0 (internet) / 1 (office) / 2 (restricted) / 3 (isolated), got {}",
+                "network_level must be 0 (internet) / 1 (office) / 2 (dev) / 3 (prod) / 4 (classified), got {}",
                 input.network_level
             ),
         )

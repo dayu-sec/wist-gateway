@@ -607,14 +607,14 @@ impl Default for StoredLightSettings {
     }
 }
 
-/// 网络暴露等级的最大合法值（对应 `isolated`）。
-pub const MAX_EXPOSURE_NETWORK_LEVEL: u8 = 3;
+/// 网络暴露等级的最大合法值（对应 `classified`）。
+pub const MAX_EXPOSURE_NETWORK_LEVEL: u8 = 4;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoredExposureSettings {
     pub setting_id: String,
-    /// 0 互联网暴露 / 1 办公网暴露 / 2 受限内网 / 3 隔离。
+    /// 0 互联网暴露 / 1 办公网暴露 / 2 开发网 / 3 生产网 / 4 机密网。
     pub network_level: u8,
     pub updated_by: String,
     pub updated_at: String,
