@@ -140,6 +140,7 @@ codes! {
     COLLECTION_SENSITIVITY_OVERRIDE_UNAVAILABLE => "collection_sensitivity_override_unavailable",
     EXPOSURE_SETTINGS_INVALID => "exposure_settings_invalid",
     EXPOSURE_SETTINGS_UNAVAILABLE => "exposure_settings_unavailable",
+    LIGHT_SETTINGS_UNAVAILABLE => "light_settings_unavailable",
     COS_PATH_REQUIRED => "cos_path_required",
     COS_RESOLVE_FAILED => "cos_resolve_failed",
     CREDENTIAL_ID_GENERATION_FAILED => "credential_id_generation_failed",

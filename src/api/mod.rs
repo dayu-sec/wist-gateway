@@ -78,6 +78,8 @@ mod faces;
 mod collection_settings;
 // NOTE(hand-added): 暴露面网络暴露等级的管理面覆盖（GET/PUT/DELETE /api/v1/admin/exposure/settings）。
 mod exposure_settings;
+// NOTE(hand-added): 办公灯塔运行态开关（GET/PUT /api/v1/admin/light/settings）。
+mod light_settings;
 // NOTE(hand-added): 租户运行时敏感度策略下限（D9，只收紧）。同样需在重新生成控制面代码时回补。
 mod sensitivity_overrides;
 // NOTE(hand-added): 数据面（wparse）配置与规则的只读浏览（页面「配置与规则」tab）。
@@ -244,6 +246,7 @@ use knowledge_ops::{
     activate_knowledge_package, list_knowledge_packages, reconcile_knowledge_locks,
     record_knowledge_package, view_knowledge, view_knowledge_locks, view_knowledge_package,
 };
+use light_settings::{update_light_settings, view_light_settings};
 use log_sources::{
     delete_agent_log_source, delete_agent_log_sources, list_agent_log_sources, put_agent_log_source,
 };
@@ -1004,6 +1007,11 @@ pub fn router_with_state(state: ApiState) -> Router {
             get(view_exposure_settings)
                 .put(update_exposure_settings)
                 .delete(clear_exposure_settings),
+        )
+        // NOTE(hand-added): 办公灯塔运行态开关（管理面单例设置）。见 api/light_settings.rs。
+        .route(
+            "/api/v1/admin/light/settings",
+            get(view_light_settings).put(update_light_settings),
         )
         // NOTE(hand-added): 租户运行时敏感度策略下限（D9，只收紧）。
         .route(

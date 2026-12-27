@@ -92,6 +92,7 @@ const MAINTENANCE_ADMIN_ONLY_WRITE_PREFIXES: &[&str] = &[
     "/api/v1/admin/discovery/snapshot",
     "/api/v1/admin/collection/settings",
     "/api/v1/admin/exposure/settings",
+    "/api/v1/admin/light/settings",
     "/api/v1/admin/collection/sensitivity-overrides",
 ];
 

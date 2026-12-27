@@ -4417,6 +4417,54 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn get_light_settings(&self) -> StoreResult<Option<StoredLightSettings>> {
+        let row = sqlx::query(
+            "SELECT setting_id, enabled, updated_by, updated_at \
+             FROM light_settings WHERE setting_id = ?1",
+        )
+        .bind(DEFAULT_LIGHT_SETTINGS_ID)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select light settings"))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let enabled: i64 = row
+            .try_get("enabled")
+            .map_err(|err| sql_error(err, "read light settings enabled"))?;
+        Ok(Some(StoredLightSettings {
+            setting_id: row
+                .try_get("setting_id")
+                .map_err(|err| sql_error(err, "read light settings setting_id"))?,
+            enabled: enabled != 0,
+            updated_by: row
+                .try_get("updated_by")
+                .map_err(|err| sql_error(err, "read light settings updated_by"))?,
+            updated_at: row
+                .try_get("updated_at")
+                .map_err(|err| sql_error(err, "read light settings updated_at"))?,
+        }))
+    }
+
+    async fn save_light_settings(&self, settings: &StoredLightSettings) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO light_settings \
+             (setting_id, enabled, updated_by, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (setting_id) DO UPDATE SET \
+             enabled = excluded.enabled, \
+             updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+        )
+        .bind(&settings.setting_id)
+        .bind(if settings.enabled { 1_i64 } else { 0_i64 })
+        .bind(&settings.updated_by)
+        .bind(&settings.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert light settings"))?;
+        Ok(())
+    }
+
     async fn list_sensitivity_tenant_overrides(
         &self,
     ) -> StoreResult<Vec<StoredSensitivityTenantOverride>> {

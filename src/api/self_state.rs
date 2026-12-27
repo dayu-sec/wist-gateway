@@ -45,6 +45,8 @@ pub struct GatewaySelfState {
     /// 网关**对外基址**（对外域名）：管理面「对外地址」优先，未设回落 `[server] public_base_url`。
     /// 供 host 侧 gwlinkd 上报中心（中心据此知道该网关对外域名）。
     pub public_base_url: String,
+    /// 办公灯塔运行态开关（默认开启）；由 gwlinkd 上报中心，中心据此入队/拒绝拉取。
+    pub light_enabled: bool,
     pub collected_at: DateTime,
     pub store_healthy: bool,
     pub agent_count: i64,
@@ -155,6 +157,7 @@ pub(super) async fn self_state(state: &ApiState, gateway_id: &str) -> GatewaySel
     // 由 host 侧 gwlinkd 读自述面后随注册 / 状态上报转带给中心。
     let public_base_url =
         super::install::effective_advertise_base(&state.config, &state.store).await;
+    let light_enabled = super::light_settings::effective_light_enabled(state).await;
 
     // 数据面累计计数（进程内一份）；存储大小取 SQLite 文件大小。
     let store_bytes = store_file_bytes(&state.config);
@@ -174,6 +177,7 @@ pub(super) async fn self_state(state: &ApiState, gateway_id: &str) -> GatewaySel
         gateway_id: gateway_id.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         public_base_url,
+        light_enabled,
         collected_at: now,
         store_healthy,
         agent_count,
@@ -314,6 +318,7 @@ mod tests {
             gateway_id: "gw-1".into(),
             version: "0.1.15".into(),
             public_base_url: "https://gw.example.com".into(),
+            light_enabled: true,
             collected_at: DateTime::now(),
             store_healthy: true,
             agent_count: 3,
@@ -359,6 +364,7 @@ mod tests {
                 "last_error",
                 "last_ingest_at",
                 "last_seen_lag_seconds",
+                "light_enabled",
                 "load_15m",
                 "load_1m",
                 "load_5m",

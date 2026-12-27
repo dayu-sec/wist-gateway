@@ -583,6 +583,30 @@ pub struct StoredCollectionSettings {
 /// 没有行 = 未配置（报告 `threat_level = unknown`）。
 pub const DEFAULT_EXPOSURE_SETTINGS_ID: &str = "default";
 
+/// 办公灯塔运行态开关的单例 id。
+pub const DEFAULT_LIGHT_SETTINGS_ID: &str = "default";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredLightSettings {
+    pub setting_id: String,
+    /// 是否启用本网关集成的办公灯塔；缺省（无行）= 开启。
+    pub enabled: bool,
+    pub updated_by: String,
+    pub updated_at: String,
+}
+
+impl Default for StoredLightSettings {
+    fn default() -> Self {
+        Self {
+            setting_id: DEFAULT_LIGHT_SETTINGS_ID.to_string(),
+            enabled: true,
+            updated_by: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
 /// 网络暴露等级的最大合法值（对应 `isolated`）。
 pub const MAX_EXPOSURE_NETWORK_LEVEL: u8 = 3;
 
@@ -2262,6 +2286,12 @@ pub trait Store: Send + Sync + fmt::Debug {
 
     /// 清除暴露面网络暴露等级设置（回到未配置）。
     async fn clear_exposure_settings(&self) -> StoreResult<()>;
+
+    /// 读取办公灯塔运行态开关；`None` = 尚未设置（默认开启）。
+    async fn get_light_settings(&self) -> StoreResult<Option<StoredLightSettings>>;
+
+    /// 写入/覆盖办公灯塔运行态开关（单例行）。
+    async fn save_light_settings(&self, settings: &StoredLightSettings) -> StoreResult<()>;
 
     /// 读取全部租户敏感度策略下限（D9，按内容形态）。
     async fn list_sensitivity_tenant_overrides(
