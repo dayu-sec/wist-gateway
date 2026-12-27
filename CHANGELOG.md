@@ -3,6 +3,13 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.100.0-alpha] - 2026-12-28
+
+### 新增
+
+- 暴露面调查命令透传 `lighthouses[].network`（灯塔侧网段 CIDR）并校验其合法性；
+  旧命令不带该字段时保持兼容，报告与 Atlas 可显示「灯塔侧网段 → 本机观测源 IP」。
+
 ## [0.99.1-alpha] - 2026-12-27
 
 ### 修复
