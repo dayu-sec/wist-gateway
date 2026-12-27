@@ -3,6 +3,21 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.99.0-alpha] - 2026-12-27
+
+### 新增
+
+- 办公灯塔运行态开关：新增 `GET/PUT /api/v1/admin/light/settings`（管理面 singletons 设置，
+  默认开启）；网关自述面带出 `light_enabled`，gwlinkd 上报中心后，中心据此入队/拒绝灯塔拉取，
+  切换无需重启服务。
+- 暴露面网络暴露等级扩充到 `0..=4`（2 开发网 / 3 生产网 / 4 机密网）：`PUT /api/v1/admin/exposure/settings`
+  接受 0..4，越界仍返回 `400 exposure_settings_invalid`；新增迁移 `0060_exposure_network_level_4.sql`
+  重建设置表 CHECK 约束并保留已有行。
+
+### 变更
+
+- 暴露面等级错误提示同步为 `0 (internet) / 1 (office) / 2 (dev) / 3 (prod) / 4 (classified)`。
+
 ## [0.98.0-alpha] - 2026-12-27
 
 ### 变更
