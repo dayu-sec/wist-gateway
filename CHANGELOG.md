@@ -3,6 +3,21 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 改进
+
+- 安装包历史列表不再逐包读取归档：录入包时把包内 `compat.json` 落库到
+  `agent_install_package_history.compat_manifest`（新增迁移
+  `0061_agent_install_package_compat_manifest.sql`），
+  `GET /api/v1/admin/agent/install-packages` 直接查库出兼容性报告。修复「新建升级计划」页
+  长时间卡在「正在读取可用版本…」：此前每次请求都要把每条历史包整读一遍（现场 100+ 个
+  ~15 MB 的包是 GB 级 I/O）。升级前的旧行仍回退读包并懒回填，网关启动时后台预回填一次。
+- 按版本升级派活（`dispatch_spec_for`）优先用落库的兼容声明，旧行回落到带缓存的读包，
+  不再每派一台就把 15 MB 的包归档整读一遍。
+- 新增回归测试：落库声明在包副本缺失时仍能给出兼容性结论、旧行懒回填与启动后台回填幂等、
+  新旧行混排对齐、无 `compat.json` 记为确认无声明、派活对落库/旧行不兼容声明的拦截。
+
 ## [0.100.0-alpha] - 2026-12-28
 
 ### 新增

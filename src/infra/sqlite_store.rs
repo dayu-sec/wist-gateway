@@ -787,6 +787,7 @@ fn agent_install_package_from_row(row: &SqliteRow) -> StoreResult<StoredAgentIns
         version: column!(row, "version"),
         arch: column!(row, "arch"),
         cached_path: column!(row, "cached_path"),
+        compat_manifest: column_opt!(row, "compat_manifest"),
         created_by: column!(row, "created_by"),
         created_at: column!(row, "created_at"),
     })
@@ -1357,7 +1358,7 @@ impl Store for SqliteStore {
         // 按录入时间倒序：最近录入的排前面（管理面列表与「刚录的那个」对齐）。
         let rows = sqlx::query(
             "SELECT package_id, source, package_sha256, version, arch, cached_path, \
-             created_by, created_at FROM agent_install_package_history \
+             compat_manifest, created_by, created_at FROM agent_install_package_history \
              ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
@@ -1372,7 +1373,8 @@ impl Store for SqliteStore {
     ) -> StoreResult<Option<StoredAgentInstallPackage>> {
         let row = sqlx::query(
             "SELECT package_id, source, package_sha256, version, arch, cached_path, \
-             created_by, created_at FROM agent_install_package_history WHERE package_id = ?1",
+             compat_manifest, created_by, created_at FROM agent_install_package_history \
+             WHERE package_id = ?1",
         )
         .bind(package_id)
         .fetch_optional(&self.pool)
@@ -1387,11 +1389,12 @@ impl Store for SqliteStore {
     ) -> StoreResult<()> {
         sqlx::query(
             "INSERT INTO agent_install_package_history (package_id, source, package_sha256, \
-             version, arch, cached_path, created_by, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             version, arch, cached_path, compat_manifest, created_by, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
              ON CONFLICT (package_id) DO UPDATE SET source = excluded.source, \
              package_sha256 = excluded.package_sha256, version = excluded.version, \
              arch = excluded.arch, cached_path = excluded.cached_path, \
+             compat_manifest = excluded.compat_manifest, \
              created_by = excluded.created_by, created_at = excluded.created_at",
         )
         .bind(&package.package_id)
@@ -1400,11 +1403,29 @@ impl Store for SqliteStore {
         .bind(&package.version)
         .bind(&package.arch)
         .bind(&package.cached_path)
+        .bind(&package.compat_manifest)
         .bind(&package.created_by)
         .bind(&package.created_at)
         .execute(&self.pool)
         .await
         .map_err(|err| sql_error(err, "upsert agent install package by id"))?;
+        Ok(())
+    }
+
+    async fn set_agent_install_package_compat_manifest(
+        &self,
+        package_id: &str,
+        compat_manifest: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE agent_install_package_history SET compat_manifest = ?1 \
+             WHERE package_id = ?2",
+        )
+        .bind(compat_manifest)
+        .bind(package_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "backfill agent install package compat manifest"))?;
         Ok(())
     }
 
@@ -6850,6 +6871,7 @@ mod tests {
             "version",
             "arch",
             "cached_path",
+            "compat_manifest",
             "created_by",
             "created_at",
         ] {
@@ -9450,6 +9472,7 @@ mod tests {
             version: "0.1.9".to_string(),
             arch: "aarch64-apple-darwin".to_string(),
             cached_path: "/state/install-package/history/pkg-0000000000000001".to_string(),
+            compat_manifest: Some("{\"component\":\"wist-agentd\"}".to_string()),
             created_by: "platform-eng".to_string(),
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
         };
@@ -9467,6 +9490,7 @@ mod tests {
         assert_eq!(loaded.version, "0.1.9");
         assert_eq!(loaded.arch, "aarch64-apple-darwin");
         assert_eq!(loaded.created_by, "platform-eng");
+        assert_eq!(loaded.compat_manifest, first.compat_manifest);
 
         // 同 package_id 再写覆盖同一行（内容寻址幂等）。
         let updated = StoredAgentInstallPackage {
@@ -9481,6 +9505,18 @@ mod tests {
         let list = store.list_agent_install_packages().await.unwrap();
         assert_eq!(list.len(), 1, "same package_id must stay one row");
         assert_eq!(list[0].source, updated.source);
+
+        // 旧行回填：整列覆盖写入（值由包内容决定，幂等）。
+        store
+            .set_agent_install_package_compat_manifest(&first.package_id, "")
+            .await
+            .unwrap();
+        let backfilled = store
+            .get_agent_install_package_by_id(&first.package_id)
+            .await
+            .unwrap()
+            .expect("history entry");
+        assert_eq!(backfilled.compat_manifest.as_deref(), Some(""));
 
         // 新包排前面（created_at DESC）。
         let second = StoredAgentInstallPackage {

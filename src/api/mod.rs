@@ -281,6 +281,9 @@ pub use revocation_gc::{REVOCATION_GC_TICK, spawn_revocation_gc_tick};
 // NOTE(hand-added): 网关（容器）自述状态的周期自采（趋势用）。同上，需回补本模块与 `main` 的 spawn。
 pub use self_state_history::{SELF_STATE_SAMPLE_TICK, spawn_self_state_sample_tick};
 
+// NOTE(hand-added): 升级前的安装包历史行后台回填 compat 清单（见 admin_ops）。
+pub use admin_ops::spawn_install_package_compat_backfill;
+
 // NOTE(hand-added): 采集日志历史分卷的周期清理（空闲时也要清）。同上，需回补本模块与 `main`
 // 的 spawn。
 pub mod log_prune;

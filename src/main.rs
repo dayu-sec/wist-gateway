@@ -127,6 +127,10 @@ async fn run_main() -> Result<(), wist_gateway::AppError> {
     // 为什么不用 center 推的 `gateway_*`：那是 center 的 VM，网关这台 VM 里没有它。
     wist_gateway::api::spawn_self_state_sample_tick(state.clone());
 
+    // 升级前的安装包历史行没记录 compat 清单：后台回填一次，别让第一个打开
+    // 「新建升级计划」的人等几秒读完全部归档。
+    wist_gateway::api::spawn_install_package_compat_backfill(state.clone());
+
     // 采集日志历史分卷的周期清理：轮转只在**写入**时发生，网关空闲（没有新日志）时也要清。
     wist_gateway::api::spawn_agent_log_prune_tick(
         state.config.agent_log_file(),

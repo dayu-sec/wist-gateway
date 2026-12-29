@@ -1,0 +1,11 @@
+-- 安装包录入历史记下包内兼容声明（`compat.json` 的 JSON 文本），列表接口不再逐包重读归档。
+--
+-- 为什么加：`GET /api/v1/admin/agent/install-packages` 会给每条历史包读一遍 tar
+-- （`std::fs::read` 整个文件），现场 100+ 个 ~15 MB 的包就是 GB 级 I/O —— 建升级计划页
+-- 一打开就卡在「正在读取可用版本…」。清单在录入（`fetch_verified_package`）时就已经读过，
+-- 而且包按 sha256 内容寻址、字节不会变，落库即可长期复用。
+--
+-- NULL  = 升级前的旧行（未记录）→ 列表接口退回读包并懒回填一次；
+-- ''    = 已确认包里没有 compat.json（兼容性按 unknown 处理）；
+-- 非空  = compat.json 的 JSON 文本。
+ALTER TABLE agent_install_package_history ADD COLUMN compat_manifest TEXT;

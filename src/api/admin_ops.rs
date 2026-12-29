@@ -2577,6 +2577,9 @@ pub(crate) async fn apply_agent_install_package(
     // 全部平台都通过兼容性检查后，才真正写缓存（避免其中一台不兼容时留下半套新缓存）。
     let mut cached_fetched = Vec::with_capacity(fetched.len());
     for (platform, package_url, verified, origin) in fetched {
+        // 兼容声明在 `fetch_verified_package` 里已经读过：趁 `verified` 还没被消费，序列化下来
+        // 随历史行落库 —— 管理面列表就不必每次把每个包的归档重读一遍。
+        let compat_manifest = encode_compat_manifest(verified.compat.as_ref());
         let cached = match cache_verified_package(&state.config, &platform, verified) {
             Ok(cached) => cached,
             Err(err) => {
@@ -2589,14 +2592,14 @@ pub(crate) async fn apply_agent_install_package(
                 .into_response();
             }
         };
-        cached_fetched.push((platform, package_url, cached, origin));
+        cached_fetched.push((platform, package_url, cached, origin, compat_manifest));
     }
     let requested_by = input
         .requested_by
         .unwrap_or_else(|| "platform-maintenance-engineer".to_string());
     let recorded_at = chrono::Utc::now().to_rfc3339();
     // 第三阶段：落库（每平台一份设置 + 一条内容寻址历史）。
-    for (platform, package_url, cached, origin) in cached_fetched {
+    for (platform, package_url, cached, origin, compat_manifest) in cached_fetched {
         let package_sha256 = format!("sha256:{}", cached.sha256);
         // 「历史里的 source」= **provenance**：② 记中心地址（origin）；人填来源同 `package_url`。
         let source = origin.unwrap_or_else(|| package_url.clone());
@@ -2625,6 +2628,7 @@ pub(crate) async fn apply_agent_install_package(
             version: cached.version.clone(),
             arch: cached.arch.clone(),
             cached_path: cached.cached_path.to_string_lossy().to_string(),
+            compat_manifest: Some(compat_manifest),
             created_by: requested_by.clone(),
             created_at: recorded_at.clone(),
         };
@@ -2757,15 +2761,12 @@ pub async fn admin_resolve_cos_path(
     }
 }
 
-/// 列出 wist-agentd 安装包的**录入历史**（管理面）。
-///
-/// 按录入时间倒序返回；每条带内容寻址 id（可用于 `GET /api/v1/agent/packages/{package_id}`
-/// 按条目取包，备份升级用）。`source` 只是留痕，取包走网关自己的副本。
 /// 安装包清单缓存：`路径 → (文件长度, mtime, 清单)`。
 ///
-/// 为什么需要：`list_agent_install_packages` 会给**每一条**历史包调
-/// `wist_release::compat::read_manifest_from_path`，而它是 `std::fs::read` 整个文件
-/// —— 现场 109 个 ~15 MB 的包就是 1.2 GB/次，接口要 6 秒，而升级页每打开一次就调一次。
+/// 只用于**升级前的旧历史行**（`compat_manifest IS NULL`）：新录入的包在落库时就记下了
+/// 兼容声明（见 [`StoredAgentInstallPackage::compat_manifest`]），列表不再读包。旧行首次
+/// 列出时仍要读一次（`read_manifest_from_path` 是 `std::fs::read` 整个文件，现场 100+ 个
+/// ~15 MB 的包就是 GB 级 I/O），结果会回填进库，之后（含进程重启后）就只剩查库。
 /// 清单只可能在文件本身变化时变，所以按 (len, mtime) 失效就够了。
 static PACKAGE_MANIFEST_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CachedPackageManifest>>,
@@ -2778,7 +2779,9 @@ struct CachedPackageManifest {
 }
 
 /// 读清单（带缓存）。文件不存在 / 读不到时返回 `None`，与原先行为一致。
-fn cached_package_manifest(path: &std::path::Path) -> Option<wist_release::compat::CompatManifest> {
+pub(crate) fn cached_package_manifest(
+    path: &std::path::Path,
+) -> Option<wist_release::compat::CompatManifest> {
     let Ok(meta) = std::fs::metadata(path) else {
         return None;
     };
@@ -2819,6 +2822,17 @@ fn cached_package_manifest(path: &std::path::Path) -> Option<wist_release::compa
     manifest
 }
 
+/// 兼容声明 → 入库文本：`None` → 空串（已确认包里没有声明）。
+fn encode_compat_manifest(manifest: Option<&wist_release::compat::CompatManifest>) -> String {
+    manifest
+        .and_then(|manifest| serde_json::to_string(manifest).ok())
+        .unwrap_or_default()
+}
+
+/// 列出 wist-agentd 安装包的**录入历史**（管理面）。
+///
+/// 按录入时间倒序返回；每条带内容寻址 id（可用于 `GET /api/v1/agent/packages/{package_id}`
+/// 按条目取包，备份升级用）。`source` 只是留痕，取包走网关自己的副本。
 pub async fn list_agent_install_packages(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -2835,33 +2849,82 @@ pub async fn list_agent_install_packages(
             let current = gateway_compat_current();
             let checked_at = chrono::Utc::now().to_rfc3339();
 
-            // 读清单是**重活**（每个包整个读一遍）：串行读 109 个 ~15 MB 的包要 6 秒。
+            // 兼容声明优先取**录入时**落库的那份 —— 列表不再逐包读归档（100+ 个包是
+            // GB 级 I/O，建升级计划页一打开就卡住）。只有升级前的旧行（`compat_manifest`
+            // 为空值 NULL）没记录：退回读包（带缓存），读到后回填进库，下一次就只剩查库。
+            let mut manifests: Vec<Option<wist_release::compat::CompatManifest>> =
+                Vec::with_capacity(entries.len());
+            let mut legacy: Vec<(usize, String, String)> = Vec::new();
+            for (index, entry) in entries.iter().enumerate() {
+                match entry.compat_manifest.as_deref() {
+                    // `Some("")`：已确认包里没有声明。
+                    Some(raw) if raw.trim().is_empty() => manifests.push(None),
+                    Some(raw) => match serde_json::from_str(raw.trim()) {
+                        Ok(manifest) => manifests.push(Some(manifest)),
+                        // 库里的文本读不懂（不该发生）：按旧行处理，退回读包并回填覆盖。
+                        Err(_) => {
+                            manifests.push(None);
+                            legacy.push((
+                                index,
+                                entry.package_id.clone(),
+                                entry.cached_path.trim().to_string(),
+                            ));
+                        }
+                    },
+                    None => {
+                        manifests.push(None);
+                        legacy.push((
+                            index,
+                            entry.package_id.clone(),
+                            entry.cached_path.trim().to_string(),
+                        ));
+                    }
+                }
+            }
+
+            // 旧行读包是**重活**（每个包整个读一遍）：串行读 109 个 ~15 MB 的包要 6 秒。
             // 丢到阻塞线程池并行读，结果按下标放回 —— 顺序不变，契约也不变。
             //
             // **并发度必须限住**：阻塞线程池默认几百条，109 个包全上就是 1.6 GB 常驻内存；
             // 按小批量分批，峰值只有 CONCURRENCY × 单个包大小。
             const MANIFEST_READ_CONCURRENCY: usize = 8;
-            let mut manifests: Vec<Option<wist_release::compat::CompatManifest>> =
-                vec![None; entries.len()];
             let mut start = 0usize;
-            while start < entries.len() {
-                let end = (start + MANIFEST_READ_CONCURRENCY).min(entries.len());
+            while start < legacy.len() {
+                let end = (start + MANIFEST_READ_CONCURRENCY).min(legacy.len());
                 let mut set = tokio::task::JoinSet::new();
-                for (offset, entry) in entries[start..end].iter().enumerate() {
-                    let index = start + offset;
-                    let path = entry.cached_path.trim().to_string();
+                for (index, package_id, path) in legacy[start..end].iter().cloned() {
                     set.spawn_blocking(move || {
-                        let manifest = if path.is_empty() {
-                            None
-                        } else {
+                        // 包副本在盘上才算「读过了」：文件缺失不能当成「确认没有声明」回填，
+                        // 否则副本补回来以后就永远读不到声明了。
+                        let readable = !path.is_empty() && std::path::Path::new(&path).exists();
+                        let manifest = if readable {
                             cached_package_manifest(std::path::Path::new(&path))
+                        } else {
+                            None
                         };
-                        (index, manifest)
+                        (index, package_id, readable, manifest)
                     });
                 }
                 while let Some(joined) = set.join_next().await {
-                    if let Ok((index, manifest)) = joined {
-                        manifests[index] = manifest;
+                    let Ok((index, package_id, readable, manifest)) = joined else {
+                        continue;
+                    };
+                    manifests[index] = manifest.clone();
+                    if !readable {
+                        continue;
+                    }
+                    // 回填失败不影响本次响应：下次列表再读一次包即可。
+                    if let Err(err) = state
+                        .store
+                        .set_agent_install_package_compat_manifest(
+                            &package_id,
+                            &encode_compat_manifest(manifest.as_ref()),
+                        )
+                        .await
+                    {
+                        log::warn!(
+                            "event=InstallPackageCompatBackfillFailed package_id={package_id} error={err}"
+                        );
                     }
                 }
                 start = end;
@@ -2901,6 +2964,59 @@ pub async fn list_agent_install_packages(
             err,
         )
         .into_response(),
+    }
+}
+
+/// 启动时后台回填旧历史行的 compat 清单。
+///
+/// 升级上来的旧行没有记录 `compat_manifest`，第一次列表要逐个读包（GB 级 I/O）。
+/// 启动后就先在后台把它回填掉，避免第一个打开建升级计划页的人等几秒；
+/// 已回填的行（含所有新录入的包）直接跳过，不阻塞服务启动。
+///
+/// 串行读：背后是磁盘 / 解压的活，不需要为了快几个秒去抢启动期的 IO。
+pub fn spawn_install_package_compat_backfill(state: ApiState) {
+    tokio::spawn(async move {
+        backfill_install_package_compat_manifests(&state).await;
+    });
+}
+
+/// [`spawn_install_package_compat_backfill`] 的实际内核（抽出来便于直接测试）。
+pub(crate) async fn backfill_install_package_compat_manifests(state: &ApiState) {
+    let entries = match state.store.list_agent_install_packages().await {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!("event=InstallPackageCompatBackfillSkipped error={err}");
+            return;
+        }
+    };
+    for entry in entries {
+        if entry.compat_manifest.is_some() {
+            continue;
+        }
+        let path = entry.cached_path.trim().to_string();
+        if path.is_empty() || !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        let read = tokio::task::spawn_blocking(move || {
+            cached_package_manifest(std::path::Path::new(&path))
+        })
+        .await;
+        let Ok(manifest) = read else {
+            continue;
+        };
+        if let Err(err) = state
+            .store
+            .set_agent_install_package_compat_manifest(
+                &entry.package_id,
+                &encode_compat_manifest(manifest.as_ref()),
+            )
+            .await
+        {
+            log::warn!(
+                "event=InstallPackageCompatBackfillFailed package_id={} error={err}",
+                entry.package_id
+            );
+        }
     }
 }
 

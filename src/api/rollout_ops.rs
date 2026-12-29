@@ -383,13 +383,19 @@ async fn dispatch_spec_for(
         .into_response());
     };
     // 包里声明了 `requires`（上游 = 当前网关）时，先核对；不兼容就拒绝派活，并提示先升网关。
-    let manifest = (!package.cached_path.trim().is_empty())
-        .then(|| {
-            wist_release::compat::read_manifest_from_path(std::path::Path::new(
-                &package.cached_path,
-            ))
-        })
-        .flatten();
+    // 声明优先用录入时落库的那份（包按 sha256 内容寻址，字节不变）；旧行回落到带缓存的
+    // 读包，否则每派一台就把 15 MB 的包整读一遍。
+    let manifest = match package.compat_manifest.as_deref() {
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => serde_json::from_str(raw.trim()).ok(),
+        None => (!package.cached_path.trim().is_empty())
+            .then(|| {
+                super::admin_ops::cached_package_manifest(std::path::Path::new(
+                    &package.cached_path,
+                ))
+            })
+            .flatten(),
+    };
     let current = std::collections::BTreeMap::from([(
         "wist-gateway".to_string(),
         env!("CARGO_PKG_VERSION").to_string(),
@@ -1527,6 +1533,7 @@ mod tests {
             version: version.to_string(),
             arch: arch.to_string(),
             cached_path: String::new(),
+            compat_manifest: None,
             created_by: String::new(),
             created_at: String::new(),
         }

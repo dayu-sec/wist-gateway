@@ -661,6 +661,15 @@ pub struct StoredAgentInstallPackage {
     pub arch: String,
     /// 网关自己存的那份副本路径。
     pub cached_path: String,
+    /// 录入时从包内读到的兼容声明（`compat.json`）的 JSON 文本。
+    ///
+    /// - `None`：升级前的旧行没有记录 → 管理面列表退回读包并懒回填一次；
+    /// - `Some("")`：已确认包里没有声明；
+    /// - `Some(json)`：声明本身。
+    ///
+    /// 落库是为了让「列出安装包历史」不用把每个包的归档重读一遍（现场 100+ 个
+    /// ~15 MB 的包是 GB 级 I/O）；包按 sha256 内容寻址，字节不会变，清单可以长期复用。
+    pub compat_manifest: Option<String>,
     pub created_by: String,
     pub created_at: String,
 }
@@ -1782,6 +1791,13 @@ pub trait Store: Send + Sync + fmt::Debug {
     async fn upsert_agent_install_package_by_id(
         &self,
         package: &StoredAgentInstallPackage,
+    ) -> StoreResult<()>;
+
+    /// 给一条旧历史行回填兼容声明（值由包内容决定，重复写幂等）。
+    async fn set_agent_install_package_compat_manifest(
+        &self,
+        package_id: &str,
+        compat_manifest: &str,
     ) -> StoreResult<()>;
 
     /// 读取 Agent 数据面上送地址设置；未设置过返回 `None`（调用方不下发上送段）。

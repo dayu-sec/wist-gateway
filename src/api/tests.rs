@@ -9788,6 +9788,299 @@ async fn install_package_history_marks_a_package_without_a_manifest_unknown() {
     assert_eq!(body["packages"][0]["compatibility"]["status"], "unknown");
 }
 
+/// 列表的兼容性读的是**录入时落库的**声明：包副本不在盘上也照样给结论，
+/// 不再每次请求把 100+ 个 ~15 MB 的包整个读一遍。
+#[tokio::test]
+async fn install_package_history_uses_recorded_compat_manifest_without_reading_the_package() {
+    let env = TestEnv::new().await;
+    let pkg = tar_gz_with_entry(
+        "wist-agentd-0.6.0-aarch64-apple-darwin/compat.json",
+        br#"{"requires":{"wist-gateway":">=0.0.1"}}"#,
+    );
+    set_install_package_source(&env, "recorded-manifest", &pkg).await;
+
+    let history = env.store.list_agent_install_packages().await.unwrap();
+    assert!(
+        history[0]
+            .compat_manifest
+            .as_deref()
+            .is_some_and(|raw| raw.contains("wist-gateway")),
+        "录入时应把 compat.json 落库：{:?}",
+        history[0].compat_manifest
+    );
+    // 把包副本拿掉：列表还能报 ok，说明读的是库里的声明，不是重新读包。
+    std::fs::remove_file(&history[0].cached_path).unwrap();
+
+    let list = get_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agent/install-packages",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(list).await;
+    assert_eq!(body["packages"][0]["compatibility"]["status"], "ok");
+}
+
+/// 旧行（未记录 compat_manifest）仍然能列出：退回读包并懒回填，之后不再依赖磁盘。
+#[tokio::test]
+async fn install_package_history_backfills_legacy_rows_compat_manifest() {
+    let env = TestEnv::new().await;
+    let pkg = tar_gz_with_entry(
+        "wist-agentd-0.7.0-aarch64-apple-darwin/compat.json",
+        br#"{"requires":{"wist-gateway":">=0.0.1"}}"#,
+    );
+    set_install_package_source(&env, "legacy-row", &pkg).await;
+
+    let mut legacy = env
+        .store
+        .list_agent_install_packages()
+        .await
+        .unwrap()
+        .remove(0);
+    legacy.compat_manifest = None;
+    env.store
+        .upsert_agent_install_package_by_id(&legacy)
+        .await
+        .unwrap();
+
+    let list = get_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agent/install-packages",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(list).await;
+    assert_eq!(body["packages"][0]["compatibility"]["status"], "ok");
+
+    let backfilled = env
+        .store
+        .get_agent_install_package_by_id(&legacy.package_id)
+        .await
+        .unwrap()
+        .expect("history entry");
+    assert!(
+        backfilled
+            .compat_manifest
+            .as_deref()
+            .is_some_and(|raw| raw.contains("wist-gateway")),
+        "旧行列出后应回填 compat_manifest：{:?}",
+        backfilled.compat_manifest
+    );
+}
+
+/// 启动后台回填：旧行读一次包后落库；再跑一次幂等（已回填的行跳过）。
+#[tokio::test]
+async fn compat_manifest_backfill_fills_legacy_rows_idempotently() {
+    let env = TestEnv::new().await;
+    let pkg = tar_gz_with_entry(
+        "wist-agentd-0.8.0-aarch64-apple-darwin/compat.json",
+        br#"{"requires":{"wist-gateway":">=0.0.1"}}"#,
+    );
+    set_install_package_source(&env, "startup-backfill", &pkg).await;
+
+    let mut legacy = env
+        .store
+        .list_agent_install_packages()
+        .await
+        .unwrap()
+        .remove(0);
+    legacy.compat_manifest = None;
+    env.store
+        .upsert_agent_install_package_by_id(&legacy)
+        .await
+        .unwrap();
+
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    super::admin_ops::backfill_install_package_compat_manifests(&state).await;
+    // 再跑一次：已回填的行跳过，不报错也不改值。
+    super::admin_ops::backfill_install_package_compat_manifests(&state).await;
+
+    let filled = env
+        .store
+        .get_agent_install_package_by_id(&legacy.package_id)
+        .await
+        .unwrap()
+        .expect("history entry");
+    assert!(
+        filled
+            .compat_manifest
+            .as_deref()
+            .is_some_and(|raw| raw.contains("wist-gateway")),
+        "后台回填应写入 compat_manifest：{:?}",
+        filled.compat_manifest
+    );
+}
+
+/// 没有 compat.json 的包在录入时要记成 `Some("")`（已确认无声明），而不是留 NULL：
+/// 否则列表会把它当旧行，每次重新读包。
+#[tokio::test]
+async fn install_package_history_records_empty_manifest_for_a_package_without_compat() {
+    let env = TestEnv::new().await;
+    let pkg = tar_gz_with_entry(
+        "wist-agentd-0.4.1-aarch64-apple-darwin/wist-agentd",
+        b"agentd-0.4.1",
+    );
+    set_install_package_source(&env, "no-compat", &pkg).await;
+
+    let history = env.store.list_agent_install_packages().await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].compat_manifest.as_deref(),
+        Some(""),
+        "无 compat.json 的包应落成空串（确认无声明），不是 NULL"
+    );
+
+    // 删掉包副本后列表仍是 unknown：读的是库里「确认无声明」，不是读包失败。
+    std::fs::remove_file(&history[0].cached_path).unwrap();
+    let list = get_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agent/install-packages",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(list).await;
+    assert_eq!(body["packages"][0]["compatibility"]["status"], "unknown");
+}
+
+/// 新行（已落库声明）与旧行（NULL）混排时按下标对齐不错位：顺序与各自结论都对。
+#[tokio::test]
+async fn install_package_history_mixes_recorded_and_legacy_rows_in_order() {
+    let env = TestEnv::new_without_package().await;
+    // 旧行：老日期，只有包副本 + NULL 清单 → 要从包里读出声明（ok）。
+    let legacy_bytes = tar_gz_with_entry(
+        "wist-agentd-0.9.0-aarch64-apple-darwin/compat.json",
+        br#"{"requires":{"wist-gateway":">=0.0.1"}}"#,
+    );
+    let legacy_path = write_source_package(&env, "legacy-agentd-0.9.0.tar.gz", &legacy_bytes);
+    let legacy = StoredAgentInstallPackage {
+        package_id: "pkg-00000000000000aa".to_string(),
+        source: "/packages/legacy.tar.gz".to_string(),
+        package_sha256: "sha256:legacy".to_string(),
+        version: "0.9.0".to_string(),
+        arch: "aarch64-apple-darwin".to_string(),
+        cached_path: legacy_path,
+        compat_manifest: None,
+        created_by: "eng".to_string(),
+        created_at: "2026-01-01T00:00:00+00:00".to_string(),
+    };
+    env.store
+        .upsert_agent_install_package_by_id(&legacy)
+        .await
+        .unwrap();
+
+    // 新行：录入一个没有 compat.json 的包 → `Some("")`，结论 unknown。
+    let fresh = tar_gz_with_entry(
+        "wist-agentd-0.10.0-aarch64-apple-darwin/wist-agentd",
+        b"agentd-0.10.0",
+    );
+    set_install_package_source(&env, "fresh", &fresh).await;
+
+    let list = get_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agent/install-packages",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(list).await;
+    assert_eq!(body["packages"].as_array().map(Vec::len), Some(2));
+    assert_eq!(body["packages"][0]["version"], "0.10.0");
+    assert_eq!(body["packages"][0]["compatibility"]["status"], "unknown");
+    assert_eq!(body["packages"][1]["version"], "0.9.0");
+    assert_eq!(body["packages"][1]["compatibility"]["status"], "ok");
+
+    // 旧行被回填，新行保持空串。
+    let backfilled = env
+        .store
+        .get_agent_install_package_by_id(&legacy.package_id)
+        .await
+        .unwrap()
+        .expect("legacy history entry");
+    assert!(
+        backfilled
+            .compat_manifest
+            .as_deref()
+            .is_some_and(|raw| raw.contains("wist-gateway")),
+        "旧行应回填 compat_manifest：{:?}",
+        backfilled.compat_manifest
+    );
+}
+
+/// 旧行的包副本不在盘上时不能当作「确认无声明」回填；副本补回来后还能读出声明。
+#[tokio::test]
+async fn install_package_history_does_not_backfill_a_legacy_row_without_its_package() {
+    let env = TestEnv::new_without_package().await;
+    let missing_path = env._root.join("missing-agentd.tar.gz");
+    let legacy = StoredAgentInstallPackage {
+        package_id: "pkg-00000000000000cc".to_string(),
+        source: "/packages/gone.tar.gz".to_string(),
+        package_sha256: "sha256:gone".to_string(),
+        version: "0.11.0".to_string(),
+        arch: "aarch64-apple-darwin".to_string(),
+        cached_path: missing_path.to_string_lossy().to_string(),
+        compat_manifest: None,
+        created_by: "eng".to_string(),
+        created_at: "2026-01-01T00:00:00+00:00".to_string(),
+    };
+    env.store
+        .upsert_agent_install_package_by_id(&legacy)
+        .await
+        .unwrap();
+
+    let list = get_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agent/install-packages",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(list).await;
+    assert_eq!(body["packages"][0]["compatibility"]["status"], "unknown");
+    let still_legacy = env
+        .store
+        .get_agent_install_package_by_id(&legacy.package_id)
+        .await
+        .unwrap()
+        .expect("legacy history entry");
+    assert_eq!(
+        still_legacy.compat_manifest, None,
+        "包副本缺失时不能写成确认无声明"
+    );
+
+    // 副本补回来（带 compat.json）：下一次列表读出并回填。
+    let bytes = tar_gz_with_entry(
+        "wist-agentd-0.11.0-aarch64-apple-darwin/compat.json",
+        br#"{"requires":{"wist-gateway":">=0.0.1"}}"#,
+    );
+    std::fs::write(&missing_path, &bytes).unwrap();
+    let list = get_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agent/install-packages",
+        Some(TEST_ADMIN_API_TOKEN),
+    )
+    .await;
+    let body: serde_json::Value = decode_json_response(list).await;
+    assert_eq!(body["packages"][0]["compatibility"]["status"], "ok");
+    let backfilled = env
+        .store
+        .get_agent_install_package_by_id(&legacy.package_id)
+        .await
+        .unwrap()
+        .expect("legacy history entry");
+    assert!(
+        backfilled
+            .compat_manifest
+            .as_deref()
+            .is_some_and(|raw| raw.contains("wist-gateway")),
+        "副本补回后应回填 compat_manifest：{:?}",
+        backfilled.compat_manifest
+    );
+}
+
 #[tokio::test]
 async fn install_package_rejects_a_mixed_set_without_writing_any_cache() {
     let env = TestEnv::new_without_package().await;
@@ -10766,6 +11059,7 @@ async fn install_package_history_orders_newest_first() {
         version: "0.1.0".to_string(),
         arch: "aarch64-apple-darwin".to_string(),
         cached_path: "/state/older".to_string(),
+        compat_manifest: None,
         created_by: "eng".to_string(),
         created_at: "2026-01-01T00:00:00+00:00".to_string(),
     };
@@ -15660,6 +15954,7 @@ fn agent_package_history(package_id: &str, version: &str, arch: &str) -> StoredA
         version: version.to_string(),
         arch: arch.to_string(),
         cached_path: format!("/state/agentd-{version}-{arch}"),
+        compat_manifest: None,
         created_by: "eng".to_string(),
         created_at: "2026-01-01T00:00:00+00:00".to_string(),
     }
@@ -15942,6 +16237,83 @@ async fn version_based_upgrade_resolves_the_artifact_for_the_target_platform() {
     );
     // 核对：不写 target_version —— agentd 要求它与包内自报版本逐字一致，而计划里存的是发布版本。
     assert!(spec.get("target_version").is_none(), "{spec}");
+}
+
+/// 派活的兼容校验用**落库的**声明：包副本不在盘上也拦得住不兼容，不靠整读 tar。
+#[tokio::test]
+async fn version_based_upgrade_blocks_a_stored_incompatible_manifest_without_the_package() {
+    let env = TestEnv::new().await;
+    a_classified_macos_agent(&env).await;
+    let mut package =
+        agent_package_history("pkg-00000000000000aa", "0.1.9", "aarch64-apple-darwin");
+    package.compat_manifest = Some(r#"{"requires":{"wist-gateway":">=99.0.0"}}"#.to_string());
+    env.store
+        .upsert_agent_install_package_by_id(&package)
+        .await
+        .unwrap();
+
+    // 建计划只校验「包存在」，此时不拦兼容性。
+    let response = create_version_rollout_plan(&env, &["agent-node-a"], "0.1.9").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let plan: serde_json::Value = decode_json_response(response).await;
+    let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
+
+    // 批准 → 物化派活：落库声明要求更新网关 → 409。
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/rollout-plans/approve",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "plan_id": plan_id }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "rollout_package_incompatible");
+}
+
+/// 旧行（未记录 compat_manifest）派活仍从包副本读出声明并拦截不兼容（回退路径）。
+#[tokio::test]
+async fn version_based_upgrade_blocks_a_legacy_package_with_incompatible_manifest() {
+    let env = TestEnv::new().await;
+    a_classified_macos_agent(&env).await;
+    let bytes = tar_gz_with_entry(
+        "wist-agentd-0.1.9-aarch64-apple-darwin/compat.json",
+        br#"{"requires":{"wist-gateway":">=99.0.0"}}"#,
+    );
+    let cached_path = write_source_package(&env, "legacy-incompatible.tar.gz", &bytes);
+    let package = StoredAgentInstallPackage {
+        package_id: "pkg-00000000000000bb".to_string(),
+        source: "/packages/legacy.tar.gz".to_string(),
+        package_sha256: "sha256:legacy".to_string(),
+        version: "0.1.9".to_string(),
+        arch: "aarch64-apple-darwin".to_string(),
+        cached_path,
+        compat_manifest: None,
+        created_by: "eng".to_string(),
+        created_at: "2026-01-01T00:00:00+00:00".to_string(),
+    };
+    env.store
+        .upsert_agent_install_package_by_id(&package)
+        .await
+        .unwrap();
+
+    let response = create_version_rollout_plan(&env, &["agent-node-a"], "0.1.9").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let plan: serde_json::Value = decode_json_response(response).await;
+    let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
+
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/rollout-plans/approve",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "plan_id": plan_id }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "rollout_package_incompatible");
 }
 
 #[tokio::test]
