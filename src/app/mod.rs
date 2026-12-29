@@ -34,6 +34,10 @@ pub mod knowledge;
 /// 不同点是它允许“可选”（旧包没有这个文件时回落到 agentd 内置表）。
 pub mod exporter_policy;
 
+/// Agent 面向的知识库模式表（`server-software.toml` / `security-libraries.toml` /
+/// `governed-software.toml`）：统一加载、校验与下发。
+pub mod pattern_tables;
+
 /// 弱口令字典（独立字典库 `wist-weak-passwords`）：`weak-passwords` 调查经 `:poll` 下发。
 pub mod weak_password_dictionary;
 

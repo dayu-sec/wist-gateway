@@ -28989,6 +28989,204 @@ async fn exporter_policy_poll_requires_the_agent_identity() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
+// ── agent 面向知识库模式表（`knowledge-tables:poll`：server-software / security-libraries / governed-software）──
+
+/// 拉一次全部 agent 面向知识表（mTLS 身份由路由扩展注入）。
+async fn poll_knowledge_tables(env: &TestEnv, credential: &str) -> axum::response::Response {
+    post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/knowledge-tables:poll",
+        Some(credential),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "knowledge_tables",
+            "agent_id": "agent-node-a",
+            "instance_id": "node-a",
+            "requested_at": "2026-12-29T00:00:00Z",
+        }),
+    )
+    .await
+}
+
+/// 真实知识库 → 网关校验装载 → 一次下发三张表：内容与版本都来自同名 TOML。
+#[tokio::test]
+async fn knowledge_tables_come_from_the_knowledge_files() {
+    let mut env = TestEnv::new().await;
+    env.config.content_catalog_file = Some(crate::test_support::knowledge_file("catalog.toml"));
+    env.config.content_packs_file = Some(crate::test_support::knowledge_file("packs.toml"));
+    env.config.content_templates_file = Some(crate::test_support::knowledge_file("templates.toml"));
+    let credential = enroll_agent_credential(&env).await;
+
+    let body: serde_json::Value =
+        decode_json_response(poll_knowledge_tables(&env, &credential).await).await;
+    assert_eq!(body["kind"], "knowledge_tables");
+    let tables = body["tables"].as_object().expect("tables");
+
+    let server = &tables["server_software"];
+    assert!(
+        server["version"].as_i64().unwrap_or(0) >= 1,
+        "真实知识包应当带 server-software.toml：{body}"
+    );
+    let server_categories = server["categories"].as_array().expect("categories");
+    let has = |categories: &Vec<serde_json::Value>, id: &str| {
+        categories.iter().any(|category| category["id"] == id)
+    };
+    assert!(has(server_categories, "database"), "{body}");
+    assert!(has(server_categories, "web"), "{body}");
+    assert!(has(server_categories, "finance_erp"), "{body}");
+    assert!(
+        server["exclude"]
+            .as_array()
+            .expect("exclude")
+            .iter()
+            .any(|pattern| pattern == "management studio"),
+        "排除项也要下发：{body}"
+    );
+
+    let security = &tables["security_libraries"];
+    assert!(
+        security["version"].as_i64().unwrap_or(0) >= 1,
+        "真实知识包应当带 security-libraries.toml：{body}"
+    );
+    let security_categories = security["categories"].as_array().expect("categories");
+    assert!(has(security_categories, "crypto"), "{body}");
+    assert!(has(security_categories, "ssh"), "{body}");
+    assert!(has(security_categories, "database"), "{body}");
+    let crypto = security_categories
+        .iter()
+        .find(|category| category["id"] == "crypto")
+        .expect("crypto category");
+    assert!(
+        crypto["stems"]
+            .as_array()
+            .expect("stems")
+            .iter()
+            .any(|stem| stem == "libssl"),
+        "库族要下发：{body}"
+    );
+
+    let governed = &tables["governed_software"];
+    assert!(
+        governed["version"].as_i64().unwrap_or(0) >= 1,
+        "真实知识包应当带 governed-software.toml：{body}"
+    );
+    let governed_categories = governed["categories"].as_array().expect("categories");
+    let ids: Vec<&str> = governed_categories
+        .iter()
+        .filter_map(|category| category["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["agent", "middleware", "runtime"], "{body}");
+    let middleware = governed_categories
+        .iter()
+        .find(|category| category["id"] == "middleware")
+        .expect("middleware category");
+    assert!(
+        middleware["patterns"]
+            .as_array()
+            .expect("patterns")
+            .iter()
+            .any(|pattern| pattern == "postgres"),
+        "中间件规则要下发：{body}"
+    );
+}
+
+/// 网关空载（没装知识库）：**200 + 空 tables**，不是 503 —— agentd 拿空表就用内置最小集。
+#[tokio::test]
+async fn knowledge_tables_without_knowledge_is_an_empty_answer_not_an_error() {
+    let env = TestEnv::new_without_content().await;
+    let credential = enroll_agent_credential(&env).await;
+
+    let response = poll_knowledge_tables(&env, &credential).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert!(
+        body["tables"].as_object().expect("tables").is_empty(),
+        "{body}"
+    );
+}
+
+/// 这条端点同样只认 mTLS 身份，且 kind / api_version 不符要拒。
+#[tokio::test]
+async fn knowledge_tables_poll_requires_identity_and_valid_kind() {
+    let env = TestEnv::new().await;
+    let credential = enroll_agent_credential(&env).await;
+
+    // 证书身份是 agent-node-a，请求体写成别人 → 拒。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/knowledge-tables:poll",
+        Some(&credential),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "knowledge_tables",
+            "agent_id": "agent-node-b",
+            "instance_id": "node-a",
+            "requested_at": "2026-12-29T00:00:00Z",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // 完全没有身份 → 拒。
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/knowledge-tables:poll",
+        None,
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "knowledge_tables",
+            "agent_id": "agent-node-a",
+            "instance_id": "node-a",
+            "requested_at": "2026-12-29T00:00:00Z",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // kind 不对 → 400 + 稳定错误码。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/knowledge-tables:poll",
+        Some(&credential),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "server_software",
+            "agent_id": "agent-node-a",
+            "instance_id": "node-a",
+            "requested_at": "2026-12-29T00:00:00Z",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(
+        body["error"]["code"], "invalid_knowledge_tables_poll",
+        "{body}"
+    );
+
+    // 未知字段也拒（两侧报文都是 deny_unknown_fields）。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/knowledge-tables:poll",
+        Some(&credential),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "knowledge_tables",
+            "agent_id": "agent-node-a",
+            "instance_id": "node-a",
+            "requested_at": "2026-12-29T00:00:00Z",
+            "extra": true,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 /// FLOW 投递账：四个计数器各自算增量，重启回退同样按「重启后全算新增」。
 ///
 /// 只给出 `dropped` 没有分母时，现场没法判断「丢了 3 条」算不算事故（可能是 3/100，

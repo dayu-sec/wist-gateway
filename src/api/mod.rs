@@ -135,6 +135,10 @@ mod source_search_policy;
 // 旧网关 404 → agentd 回落内置表。见 api/exporter_policy.rs 与
 // `wist-agentd/docs/design/log-source-exporters.md`。
 mod exporter_policy;
+// NOTE(hand-added): agent 面向知识库模式表的统一拉取（`POST /api/v1/agent/knowledge-tables:poll`）。
+// 一次下发 server-software / security-libraries / governed-software 三张表；
+// 旧网关 404 → agentd 回落内置最小集。见 api/knowledge_tables.rs。
+mod knowledge_tables;
 // NOTE(hand-added): 审批人签发公钥（计划验签的信任锚）的自动下发。
 // `POST /api/v1/agent/attestation-keys:poll`；只下发未吊销的公开锚，agentd 落本地目录，
 // 验签仍只读本地文件。旧网关 404 → agentd 继续用本地已有锚。见 api/attestation_keys.rs。

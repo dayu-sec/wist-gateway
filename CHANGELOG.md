@@ -3,6 +3,19 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- 新增 `POST /api/v1/agent/knowledge-tables:poll`：一次下发全部 agent 面向知识库模式表
+  （`server_software` / `security_libraries` / `governed_software`，来自知识库
+  `server-software.toml` / `security-libraries.toml` / `governed-software.toml`）。
+- 新增 `app/pattern_tables.rs` 统一模式表装载、严格字段校验与序列化（各表共享版本 +
+  分类 + 条目形态，`server_software` 另带 `exclude`；按 spec 区分 `patterns` / `stems`）。
+  单张表缺失或损坏不阻塞其它表/整包；知识库空载返回 200 + `tables: {}`，旧网关 404 时
+  agentd 回落内置最小集。
+- 新增错误码 `invalid_knowledge_tables_poll`；补充装载、校验、路由身份/参数与空载集成测试。
+
 ## [0.100.1-alpha] - 2026-12-29
 
 ### 改进

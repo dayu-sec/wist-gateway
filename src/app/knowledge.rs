@@ -56,6 +56,10 @@ pub struct LoadedKnowledge {
     /// 导出器运行参数（二进制搜索目录 / 周期 / 超时）。**可选**：旧包没有这份文件，
     /// 缺了就让 agentd 用内置表（不能因为少一份可选数据而拒载整包）。
     pub exporters: Option<Arc<ExporterPolicyTable>>,
+    /// 服务器软件白名单（分类 + 排除项）。**可选**：旧包没有这份文件，
+    /// 缺了就让 agentd 用内置最小集。
+    /// 安全相关共享库白名单与治理软件分类规则同属 "agent 面向模式表"，统一装进这里。
+    pub pattern_tables: crate::app::pattern_tables::LoadedPatternTables,
     /// 敏感度策略表（D9）：旧包没有这份文件，缺了不影响装载。
     pub sensitivity_policy: Option<Arc<SensitivityPolicyTable>>,
     /// 服务类型 → 面投影（D4）：旧包缺了没影响，只是服务面映射为空。
@@ -116,6 +120,7 @@ impl LoadedKnowledge {
             purpose_rules: None,
             discovery_policies: None,
             exporters: None,
+            pattern_tables: crate::app::pattern_tables::LoadedPatternTables::default(),
             sensitivity_policy: None,
             service_faces: None,
         }
@@ -217,10 +222,35 @@ impl LoadedKnowledge {
             },
             (_, table) => table,
         };
+        // agent 面向的知识库模式表（server-software / security-libraries / governed-software）：
+        // 与三件套**同目录**的可选文件；单张表缺失或坏只告警，不影响其它表/整包。
+        let pattern_tables = {
+            let mut tables = crate::app::pattern_tables::LoadedPatternTables::default();
+            if let Some(dir) = config
+                .content_catalog_file
+                .as_deref()
+                .and_then(|catalog| catalog.parent())
+            {
+                for spec in crate::app::pattern_tables::AGENT_TABLES {
+                    let path = dir.join(spec.file);
+                    match crate::app::pattern_tables::load_optional(&path, &spec) {
+                        Ok(Some(table)) => tables.set(spec.name, Arc::new(table)),
+                        Ok(None) => {}
+                        Err(err) => log::warn!(
+                            "warning: failed to load knowledge table {} {}: {err}",
+                            spec.name,
+                            path.display()
+                        ),
+                    }
+                }
+            }
+            tables
+        };
         let configured = content.is_some()
             || purpose_rules.is_some()
             || discovery_policies.is_some()
             || exporters.is_some()
+            || !pattern_tables.is_empty()
             || sensitivity_policy.is_some();
         let service_faces = config
             .content_catalog_file
@@ -267,6 +297,7 @@ impl LoadedKnowledge {
             purpose_rules,
             discovery_policies,
             exporters,
+            pattern_tables,
             sensitivity_policy,
             service_faces,
         }
@@ -357,6 +388,15 @@ impl LoadedKnowledge {
         let exporters = crate::app::exporter_policy::load_optional(&at("exporters.toml"))
             .map_err(|err| KnowledgeLoadError::at(dir, format!("导出器运行参数：{err}")))?
             .map(Arc::new);
+        // 可选：agent 面向模式表（旧包没有这些文件，缺了回落到 agentd 内置最小集）。
+        let mut pattern_tables = crate::app::pattern_tables::LoadedPatternTables::default();
+        for spec in crate::app::pattern_tables::AGENT_TABLES {
+            let table = crate::app::pattern_tables::load_optional(&at(spec.file), &spec)
+                .map_err(|err| KnowledgeLoadError::at(dir, format!("{}：{err}", spec.name)))?;
+            if let Some(table) = table {
+                pattern_tables.set(spec.name, Arc::new(table));
+            }
+        }
         // 可选：敏感度策略表（D9），旧包缺了不影响装载；存在时必须与目录同版本。
         let sensitivity_policy =
             crate::app::sensitivity::load_optional(&at("sensitivity-policy.toml"))
@@ -388,6 +428,7 @@ impl LoadedKnowledge {
             purpose_rules: Some(Arc::new(purpose_rules)),
             discovery_policies: Some(Arc::new(discovery_policies)),
             exporters,
+            pattern_tables,
             sensitivity_policy,
             service_faces,
         })
@@ -1092,6 +1133,97 @@ mod tests {
         // 这份还只是"装好了"：来源与世代由 `resolve` 在登记之后填上。
         assert_eq!(loaded.source, KnowledgeSource::None);
         assert_eq!(loaded.generation, 0);
+    }
+
+    /// 真实包里带上三张 agent 模式表：统一加载器都能吃下，且保留各自版本/条目字段。
+    #[test]
+    fn loads_agent_pattern_tables_from_a_package_dir() {
+        let dir = stage_real_package();
+        for name in [
+            "server-software.toml",
+            "security-libraries.toml",
+            "governed-software.toml",
+        ] {
+            fs::copy(crate::test_support::knowledge_file(name), dir.join(name))
+                .unwrap_or_else(|err| panic!("copy {name}: {err}"));
+        }
+        let loaded = LoadedKnowledge::load_package_dir(&dir).expect("load package");
+        assert!(loaded.pattern_tables.get("server_software").is_some());
+        assert!(loaded.pattern_tables.get("security_libraries").is_some());
+        assert!(loaded.pattern_tables.get("governed_software").is_some());
+        assert!(
+            loaded
+                .pattern_tables
+                .get("server_software")
+                .expect("server")
+                .version
+                >= 1
+        );
+        assert_eq!(
+            loaded
+                .pattern_tables
+                .get("governed_software")
+                .expect("governed")
+                .categories
+                .iter()
+                .map(|category| category.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agent", "middleware", "runtime"]
+        );
+    }
+
+    /// 坏模式表拒收整包（与其它必需内容同口径），错误里能看出是哪张表。
+    #[test]
+    fn a_bad_pattern_table_rejects_the_package_dir() {
+        let dir = stage_real_package();
+        fs::write(
+            dir.join("server-software.toml"),
+            "server_software_version = 1\nunknown_field = true\n",
+        )
+        .expect("write bad table");
+        let err = LoadedKnowledge::load_package_dir(&dir).expect_err("bad table must fail");
+        assert!(err.to_string().contains("server_software"), "{err}");
+    }
+
+    /// 配置目录路径（`from_config`）：坏的表只告警跳过，不影响其它表与整份知识。
+    #[test]
+    fn from_config_skips_a_bad_pattern_table_and_keeps_the_others() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-knowledge-config-tables-{}-{}",
+            std::process::id(),
+            PACKAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        for name in [
+            "catalog.toml",
+            "packs.toml",
+            "templates.toml",
+            "security-libraries.toml",
+        ] {
+            fs::copy(crate::test_support::knowledge_file(name), dir.join(name))
+                .unwrap_or_else(|err| panic!("copy {name}: {err}"));
+        }
+        fs::write(
+            dir.join("server-software.toml"),
+            "server_software_version = 1\nunknown_field = true\n",
+        )
+        .expect("write bad table");
+        let (mut config, _root) = test_config();
+        config.content_catalog_file = Some(dir.join("catalog.toml"));
+        config.content_packs_file = Some(dir.join("packs.toml"));
+        config.content_templates_file = Some(dir.join("templates.toml"));
+        let loaded = LoadedKnowledge::from_config(&config);
+        assert!(loaded.content.is_some());
+        assert!(
+            loaded.pattern_tables.get("server_software").is_none(),
+            "坏表应被跳过"
+        );
+        assert!(
+            loaded.pattern_tables.get("security_libraries").is_some(),
+            "其它表仍应装载"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 目录不存在也要给出**能直接读**的原因（不是一句裸 io 报错）——
