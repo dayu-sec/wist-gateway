@@ -3430,7 +3430,7 @@ status = "active"
     }
 
     #[test]
-    fn p1_windows_units_require_an_explicit_manual_spec() {
+    fn windows_baseline_includes_4688_but_keeps_rdp_opt_in() {
         let content = real_content();
         if !content
             .units()
@@ -3445,7 +3445,7 @@ status = "active"
             ..Default::default()
         };
 
-        // 自动展开（省略 spec）只能拿到基线，P1 不能默认泄漏。
+        // 自动展开（省略 spec）：4688 是默认进程创建兜底，RDP 仍是手写 spec 才启用。
         let (encoded, _) = super::derive_spec_with_origins(
             &content,
             "WindowsServer",
@@ -3462,8 +3462,15 @@ status = "active"
             baseline
                 .units
                 .iter()
-                .all(|unit| unit.unit_id != "windows-evtlog-process"),
-            "P1 4688 unit must not be selected by the default PrivilegeExecution baseline"
+                .any(|unit| unit.unit_id == "windows-evtlog-process"),
+            "4688 unit must be selected by the default PrivilegeExecution baseline"
+        );
+        assert!(
+            baseline
+                .units
+                .iter()
+                .all(|unit| unit.unit_id != "windows-evtlog-rdp"),
+            "RDP unit must remain opt-in and not be selected by the default baseline"
         );
         assert!(
             baseline
