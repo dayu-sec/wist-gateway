@@ -89,22 +89,31 @@ const MAINTENANCE_ADMIN_ONLY_WRITE_PREFIXES: &[&str] = &[
     "/api/v1/admin/agent/uplink",
     "/api/v1/admin/agent/install-package",
     "/api/v1/admin/agent/install-packages",
-    "/api/v1/admin/discovery/snapshot",
     "/api/v1/admin/collection/settings",
     "/api/v1/admin/exposure/settings",
     "/api/v1/admin/light/settings",
     "/api/v1/admin/collection/sensitivity-overrides",
 ];
 
+/// 维护员只读、写入需要管理员的**路径后缀**：按机器路径（`/agents/{id}/...`）也一并覆盖。
+const MAINTENANCE_ADMIN_ONLY_WRITE_SUFFIXES: &[&str] = &["/discovery/snapshot"];
+
 /// 维护员不能访问的路径后缀（凭据吊销 / 隔离配置等）。
-const MAINTENANCE_ADMIN_ONLY_SUFFIXES: &[&str] =
-    &["/credentials:revoke", "/revocation", "/discovery/snapshot"];
+const MAINTENANCE_ADMIN_ONLY_SUFFIXES: &[&str] = &["/credentials:revoke", "/revocation"];
 
 /// 维护员**可以**操作的授权端点（含撤销）：控制台授权页的日常运维能力 ——
 /// 调查面按机器授权（`PUT/DELETE …/investigations/grant`）与处置授权单
 /// （`GET/PUT/DELETE …/response-grant`）。它们只调整单台机器的授权，不碰
 /// 凭据 / 身份 / 安全配置，所以代理维护（维护员）模式开放。
 const MAINTENANCE_GRANT_SUFFIXES: &[&str] = &["/investigations/grant", "/response-grant"];
+
+/// 维护员**可以**访问的非 `/api/v1/admin/**` 端点：控制台「安装 Agent」页签发 / 授权安装码
+/// （一次性码、批量码、作废当前批量码）。签发只产短时引导凭据，不改配置、不碰管理员专属项。
+const MAINTENANCE_INSTALL_CODE_PATHS: &[&str] = &[
+    "/api/v1/agent/install-code",
+    "/api/v1/agent/install-code/batch",
+    "/api/v1/agent/install-code/batch/revoke",
+];
 
 /// 管理面“发起人”标识，写进审计字段（`agent_commands.requested_by`）。
 ///
@@ -371,7 +380,10 @@ pub(super) fn maintenance_request_allowed(method: &str, raw_path: &str) -> bool 
         return false;
     };
     let path = path.as_str();
-    if path != "/api/v1/version" && !path.starts_with("/api/v1/admin/") {
+    if path != "/api/v1/version"
+        && !path.starts_with("/api/v1/admin/")
+        && !MAINTENANCE_INSTALL_CODE_PATHS.contains(&path)
+    {
         return false;
     }
     // DELETE 默认管理员专属（删除 Agent / 日志源 / 计划等破坏性动作）；
@@ -383,6 +395,9 @@ pub(super) fn maintenance_request_allowed(method: &str, raw_path: &str) -> bool 
         return false;
     }
     if path == "/api/v1/version" {
+        return true;
+    }
+    if MAINTENANCE_INSTALL_CODE_PATHS.contains(&path) {
         return true;
     }
     if MAINTENANCE_ADMIN_ONLY_PREFIXES
@@ -398,9 +413,12 @@ pub(super) fn maintenance_request_allowed(method: &str, raw_path: &str) -> bool 
         return false;
     }
     if !read_only_method
-        && MAINTENANCE_ADMIN_ONLY_WRITE_PREFIXES
+        && (MAINTENANCE_ADMIN_ONLY_WRITE_PREFIXES
             .iter()
             .any(|prefix| path.starts_with(prefix))
+            || MAINTENANCE_ADMIN_ONLY_WRITE_SUFFIXES
+                .iter()
+                .any(|suffix| path.ends_with(suffix)))
     {
         return false;
     }
@@ -495,6 +513,28 @@ mod tests {
             "DELETE",
             "/api/v1/admin/agents/agent-1/response-grant"
         ));
+        // 发现快照设置：代理维护能看到全局与单机两层面（页面只读展示）
+        assert!(maintenance_request_allowed(
+            "GET",
+            "/api/v1/admin/discovery/snapshot"
+        ));
+        assert!(maintenance_request_allowed(
+            "GET",
+            "/api/v1/admin/agents/agent-1/discovery/snapshot"
+        ));
+        // 安装 Agent 页：安装码签发 / 批量码 / 作废批量码对维护员开放。
+        assert!(maintenance_request_allowed(
+            "GET",
+            "/api/v1/agent/install-code"
+        ));
+        assert!(maintenance_request_allowed(
+            "POST",
+            "/api/v1/agent/install-code/batch"
+        ));
+        assert!(maintenance_request_allowed(
+            "POST",
+            "/api/v1/agent/install-code/batch/revoke"
+        ));
     }
 
     #[test]
@@ -528,6 +568,19 @@ mod tests {
             "DELETE",
             "/api/v1/admin/agents/agent-1"
         ));
+        // 发现快照设置只读：全局与单机覆盖的写入都仍属管理员专属。
+        assert!(!maintenance_request_allowed(
+            "POST",
+            "/api/v1/admin/discovery/snapshot"
+        ));
+        assert!(!maintenance_request_allowed(
+            "POST",
+            "/api/v1/admin/agents/agent-1/discovery/snapshot"
+        ));
+        assert!(!maintenance_request_allowed(
+            "DELETE",
+            "/api/v1/admin/discovery/snapshot"
+        ));
         // 授权端点之外的 DELETE 仍默认管理员专属。
         assert!(!maintenance_request_allowed(
             "DELETE",
@@ -537,10 +590,14 @@ mod tests {
             "DELETE",
             "/api/v1/admin/agents/agent-1/response-grant-x"
         ));
-        // 安装码签发不在控制台维护面内（默认拒绝）
+        // 非白名单的 agent 面（不经过 `/api/v1/admin/**`）仍默认拒绝。
         assert!(!maintenance_request_allowed(
             "GET",
-            "/api/v1/agent/install-code"
+            "/api/v1/agent/initial-config"
+        ));
+        assert!(!maintenance_request_allowed(
+            "GET",
+            "/api/v1/agent/install-code/other"
         ));
         // 环回面（`/api/v1/gateway/**`）一律拒绝
         assert!(!maintenance_request_allowed(

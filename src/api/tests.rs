@@ -30998,6 +30998,49 @@ async fn maintenance_role_is_scoped_and_admin_role_is_full() {
         .expect("route response");
     assert_eq!(response.status(), StatusCode::OK);
 
+    // 代理维护模式（维护员）要能打开「发现快照」页：全局视图可读。
+    let response = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/admin/discovery/snapshot")
+                .header("authorization", format!("Bearer {}", issued.code))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 「安装 Agent」页签发安装码（非 `/api/v1/admin/**`）也对维护员开放。
+    let response = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/agent/install-code")
+                .header("authorization", format!("Bearer {}", issued.code))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 但发现快照的写入（含单机覆盖）仍属管理员专属。
+    let response = super::router_with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/agents/agent-node-a/discovery/snapshot")
+                .header("authorization", format!("Bearer {}", issued.code))
+                .header("content-type", "application/json")
+                .body(Body::from("{\"enabled\":true,\"interval_seconds\":300}"))
+                .expect("request"),
+        )
+        .await
+        .expect("route response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
     // 维护员不能管理维护授权码（primary-only）：403 而不是 401，避免前端清掉维护码。
     let response = super::router_with_state(state.clone())
         .oneshot(

@@ -3,6 +3,17 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.103.1-alpha] - 2026-12-31
+
+### 修正
+
+- 代理维护（维护员）模式放开「发现快照」只读：`GET /api/v1/admin/discovery/snapshot`
+  不再返回 `403 admin_role_required`；全局与单机覆盖的写入（POST/DELETE）仍为管理员专属。
+- 代理维护模式放开安装码端点（非 `/api/v1/admin/**`）：
+  `GET /api/v1/agent/install-code`、`POST /api/v1/agent/install-code/batch`、
+  `POST /api/v1/agent/install-code/batch/revoke`，「安装 Agent」页可正常签发/作废安装码；
+  其它 `/api/v1/agent/**` 仍默认拒绝。
+
 ## [0.103.0-alpha] - 2026-12-30
 
 ### 新增
