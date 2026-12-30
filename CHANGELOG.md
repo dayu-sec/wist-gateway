@@ -3,6 +3,16 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.101.1-alpha] - 2026-12-30
+
+### 新增
+
+- 管理面新增批量强制续期客户端证书：`POST /api/v1/admin/agents/credentials:refresh`，
+  请求体 `{"agent_ids":[…]}`（必填、非空、自动去重；先全部校验存在性再排队，
+  任一台不存在整体 404 且不排任何命令）→ 逐台排 `kind=refresh, what=["credentials"]` 命令，
+  agentd 走 forced 续期（不看剩余有效期），网关按 `[agent].ca_chain_file` 给新证书拼中间链。
+  用于存量 leaf-only 证书批量补链 / 强制轮换（不再逐台 ssh）。
+
 ## [0.101.0-alpha] - 2026-12-29
 
 ### 新增
