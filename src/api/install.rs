@@ -1021,9 +1021,12 @@ pub fn agent_initial_config_toml(
     uplink: Option<&StoredAgentUplinkAddress>,
     base: &str,
 ) -> String {
-    // Give each install a unique instance_name derived from its bootstrap token so
-    // cloned machines (shared machine-id) still derive distinct agent identities.
-    let instance_name = format!("host-{}", short_token_id(enrollment_token));
+    // 每次下发初始配置都换一个新的 instance_name：同一张批量安装码装多台机器时，
+    // 若只按 token 派生会拿到同一个名字 → `HostProfile.node_id` → 同一个 `agent_id`，
+    // 第 2 台会被 `duplicate_agent_registration` 拒掉。随机后缀让每台机器各自成号
+    // （共享 machine-id 的克隆机也一样）；重装时 agentd 会从 `state/agent_runtime.json`
+    // 恢复既有身份，不会被这个新名字顶掉。
+    let instance_name = unique_instance_name(enrollment_token);
     // 默认**待命**：Agent 不采集日志、也不上送（指标同样不上送）。
     //
     // 待命由 `[telemetry.logs.output] enabled = false` 表达 —— 它与 `kind` **正交**：
@@ -1166,6 +1169,25 @@ pub fn token_hash(token: &str) -> String {
 
 fn short_token_id(token: &str) -> String {
     token_hash(token).chars().take(12).collect()
+}
+
+/// 初始配置里的实例名：token 短号仅用于溯源，随机后缀保证**每次下发唯一**。
+///
+/// 只按 token 派生对批量安装码是致命的：多台机器共用一张码时会得到同一个
+/// `instance_name`，进而生成同一个 `agent_id`，第二台注册即撞号。
+fn unique_instance_name(enrollment_token: &str) -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut suffix = [0u8; 4];
+    let nonce = if SystemRandom::new().fill(&mut suffix).is_ok() {
+        suffix
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    } else {
+        // 极端情况随机源不可用：退回微秒时间戳，仍避免同一次安装窗口内撞名。
+        format!("{:08x}", chrono::Utc::now().timestamp_subsec_micros())
+    };
+    format!("host-{}-{nonce}", short_token_id(enrollment_token))
 }
 
 fn bootstrap_bearer_token(headers: &HeaderMap) -> Option<&str> {

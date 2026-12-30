@@ -2764,6 +2764,34 @@ async fn initial_config_derives_instance_name_from_token() {
     assert_ne!(first_name, second_name);
 }
 
+/// 批量安装码是**多台机器共用**的：同一 token 两次下发初始配置必须给出不同的
+/// `instance_name`，否则第二台注册时会因 `agent_id` 相同被 `duplicate_agent_registration` 拒掉。
+#[tokio::test]
+async fn initial_config_generates_distinct_instance_names_for_same_token() {
+    let env = TestEnv::new().await;
+    let extract = |text: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("instance_name = \""))
+            .expect("instance_name line")
+            .trim_end_matches('"')
+            .to_string()
+    };
+    let first = extract(&agent_initial_config_toml(
+        &env.config,
+        "batch-token-shared",
+        None,
+        &env.config.public_base_url,
+    ));
+    let second = extract(&agent_initial_config_toml(
+        &env.config,
+        "batch-token-shared",
+        None,
+        &env.config.public_base_url,
+    ));
+    assert!(first.starts_with("host-"));
+    assert_ne!(first, second);
+}
+
 #[tokio::test]
 async fn initial_config_preserves_multiline_trust_bundle() {
     let mut env = TestEnv::new().await;
