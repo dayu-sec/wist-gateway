@@ -178,6 +178,148 @@ pub(crate) fn knowledge_package_tarball_with_compat(
     tarball
 }
 
+/// 测试专用：按 `wist-baseline` 发布形态造一个基线包 tarball（顶层一层
+/// `wist-baseline-0.1.0-alpha/`）。
+///
+/// 默认内容可通过 `config_xml` / `rules` 覆盖；`adjust` 用于对 manifest 做破坏性改动
+/// （例如改 path 触发路径穿越拒收、删 artifact、改 sha）。
+#[cfg(test)]
+pub(crate) fn baseline_package_tarball_with(
+    root: &Path,
+    config_xml: &str,
+    rules: &str,
+    adjust: impl FnOnce(&mut serde_json::Value),
+) -> PathBuf {
+    let package_name = "wist-baseline-0.1.0-alpha";
+    let stage = root.join("baseline-stage").join(package_name);
+    let _ = std::fs::remove_dir_all(root.join("baseline-stage"));
+    std::fs::create_dir_all(stage.join("windows/sysmon")).expect("create sysmon dir");
+    std::fs::create_dir_all(stage.join("linux/audit")).expect("create audit dir");
+
+    let config_bytes = config_xml.as_bytes();
+    let rules_bytes = rules.as_bytes();
+    std::fs::write(stage.join("windows/sysmon/sysmonconfig.xml"), config_bytes)
+        .expect("write sysmon config");
+    std::fs::write(
+        stage.join("linux/audit/95-wist-baseline.rules"),
+        rules_bytes,
+    )
+    .expect("write audit rules");
+
+    let vendor_sha = "a".repeat(64);
+    let exe_sha = "b".repeat(64);
+    let lock = serde_json::json!({
+        "schema": "wist.baseline.sysmon_lock/v1",
+        "product": "Sysmon",
+        "version": "15.31",
+        "url": crate::app::baseline::OFFICIAL_SYSMON_ZIP_URL,
+        "sha256": vendor_sha,
+        "size": 1234,
+        "executables": {
+            "sysmon64.exe": { "sha256": exe_sha, "size": 1000 }
+        }
+    });
+    std::fs::write(
+        stage.join("windows/sysmon/sysmon.lock.json"),
+        serde_json::to_string_pretty(&lock).expect("serialize lock"),
+    )
+    .expect("write lock");
+
+    let mut manifest = serde_json::json!({
+        "schema": "wist.baseline/v1",
+        "package_version": "0.1.0-alpha",
+        "baselines": [
+            {
+                "id": "windows.sysmon",
+                "platform": "windows",
+                "version": "15.31+2026.12.1",
+                "recipe": "windows_sysmon",
+                "artifacts": [
+                    {
+                        "role": "installer",
+                        "source": "vendor",
+                        "url": crate::app::baseline::OFFICIAL_SYSMON_ZIP_URL,
+                        "version": "15.31",
+                        "sha256": vendor_sha,
+                        "size": 1234,
+                        "executable": "sysmon64.exe",
+                        "executable_sha256": exe_sha
+                    },
+                    {
+                        "role": "config",
+                        "source": "package",
+                        "path": "windows/sysmon/sysmonconfig.xml",
+                        "sha256": crate::infra::bytes_sha256_hex(config_bytes),
+                        "size": config_bytes.len()
+                    }
+                ],
+                "requires": { "tool": "sysmon", "min_version": "15.0" }
+            },
+            {
+                "id": "linux.audit",
+                "platform": "linux",
+                "version": "2026.12.1",
+                "recipe": "linux_audit",
+                "artifacts": [
+                    {
+                        "role": "rules",
+                        "source": "package",
+                        "path": "linux/audit/95-wist-baseline.rules",
+                        "sha256": crate::infra::bytes_sha256_hex(rules_bytes),
+                        "size": rules_bytes.len()
+                    }
+                ],
+                "requires": { "tool": "auditd", "min_version": "" }
+            }
+        ]
+    });
+    adjust(&mut manifest);
+    std::fs::write(
+        stage.join("baseline.json"),
+        serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+
+    let tarball = root.join(format!("{package_name}.tar.gz"));
+    let file = std::fs::File::create(&tarball).expect("create tarball");
+    let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    builder
+        .append_dir_all(package_name, &stage)
+        .expect("append package dir");
+    builder
+        .into_inner()
+        .expect("finish tar")
+        .finish()
+        .expect("finish gzip");
+    tarball
+}
+
+#[cfg(test)]
+pub(crate) const TEST_BASELINE_SYSMON_CONFIG: &str = r#"<Sysmon schemaversion="4.90">
+<EventFiltering>
+  <ProcessCreate onmatch="include"><Image condition="contains">:\</Image></ProcessCreate>
+  <NetworkConnect onmatch="include"><Image condition="end with">\w3wp.exe</Image></NetworkConnect>
+  <FileCreate onmatch="include"><TargetFilename condition="contains">\inetpub\wwwroot\</TargetFilename></FileCreate>
+  <FileDelete onmatch="include"><TargetFilename condition="contains">\inetpub\wwwroot\</TargetFilename></FileDelete>
+</EventFiltering>
+</Sysmon>
+"#;
+
+#[cfg(test)]
+pub(crate) const TEST_BASELINE_AUDIT_RULES: &str = "-w /etc/passwd -p wa -k wist_identity\n\
+-a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -k wist_exec\n";
+
+#[cfg(test)]
+pub(crate) fn baseline_package_tarball(root: &Path) -> PathBuf {
+    baseline_package_tarball_with(
+        root,
+        TEST_BASELINE_SYSMON_CONFIG,
+        TEST_BASELINE_AUDIT_RULES,
+        |_| {},
+    )
+}
+
 /// 测试专用：一把 Ed25519 签名密钥（私钥 PEM 落盘 + 裸公钥 + 公钥 PEM）。
 ///
 /// 与发布侧同一套约定：**用私钥签 `sha256_hex` 的 ASCII 字节**（见 `wist-knowledge/scripts/package.sh`）。

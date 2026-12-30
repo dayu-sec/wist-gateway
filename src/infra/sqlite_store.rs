@@ -793,6 +793,31 @@ fn agent_install_package_from_row(row: &SqliteRow) -> StoreResult<StoredAgentIns
     })
 }
 
+fn baseline_package_from_row(row: &SqliteRow) -> StoreResult<StoredBaselinePackage> {
+    Ok(StoredBaselinePackage {
+        package_id: column!(row, "package_id"),
+        source: column!(row, "source"),
+        package_sha256: column!(row, "package_sha256"),
+        package_version: column!(row, "package_version"),
+        manifest_json: column!(row, "manifest_json"),
+        signed_by: column!(row, "signed_by"),
+        cached_path: column!(row, "cached_path"),
+        created_by: column!(row, "created_by"),
+        created_at: column!(row, "created_at"),
+    })
+}
+
+fn baseline_trust_anchor_from_row(row: &SqliteRow) -> StoreResult<StoredBaselineTrustAnchor> {
+    Ok(StoredBaselineTrustAnchor {
+        public_key: column!(row, "public_key"),
+        fingerprint: column!(row, "fingerprint"),
+        source: column!(row, "source"),
+        source_ref: column!(row, "source_ref"),
+        added_by: column!(row, "added_by"),
+        added_at: column!(row, "added_at"),
+    })
+}
+
 fn knowledge_package_from_row(row: &SqliteRow) -> StoreResult<StoredKnowledgePackage> {
     Ok(StoredKnowledgePackage {
         package_id: column!(row, "package_id"),
@@ -5123,6 +5148,209 @@ impl Store for SqliteStore {
         let mut activations = Vec::with_capacity(rows.len());
         for row in rows {
             activations.push(StoredKnowledgeActivation {
+                from_package: column!(row, "from_package"),
+                to_package: column!(row, "to_package"),
+                generation: column!(row, "generation"),
+                reason: column!(row, "reason"),
+                requested_by: column!(row, "requested_by"),
+                created_at: column!(row, "created_at"),
+            });
+        }
+        Ok(activations)
+    }
+
+    // ── 端点安全基线内容包（B2）──
+
+    async fn upsert_baseline_package(&self, package: &StoredBaselinePackage) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO baseline_package (package_id, source, package_sha256, \
+             package_version, manifest_json, signed_by, cached_path, created_by, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT (package_id) DO UPDATE SET source = excluded.source, \
+             package_sha256 = excluded.package_sha256, \
+             package_version = excluded.package_version, \
+             manifest_json = excluded.manifest_json, signed_by = excluded.signed_by, \
+             cached_path = excluded.cached_path, created_by = excluded.created_by, \
+             created_at = excluded.created_at",
+        )
+        .bind(&package.package_id)
+        .bind(&package.source)
+        .bind(&package.package_sha256)
+        .bind(&package.package_version)
+        .bind(&package.manifest_json)
+        .bind(&package.signed_by)
+        .bind(&package.cached_path)
+        .bind(&package.created_by)
+        .bind(&package.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert baseline package"))?;
+        Ok(())
+    }
+
+    async fn baseline_package(
+        &self,
+        package_id: &str,
+    ) -> StoreResult<Option<StoredBaselinePackage>> {
+        let row = sqlx::query(
+            "SELECT package_id, source, package_sha256, package_version, manifest_json, \
+             signed_by, cached_path, created_by, created_at \
+             FROM baseline_package WHERE package_id = ?1",
+        )
+        .bind(package_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select baseline package"))?;
+        row.as_ref().map(baseline_package_from_row).transpose()
+    }
+
+    async fn list_baseline_packages(&self) -> StoreResult<Vec<StoredBaselinePackage>> {
+        let rows = sqlx::query(
+            "SELECT package_id, source, package_sha256, package_version, manifest_json, \
+             signed_by, cached_path, created_by, created_at \
+             FROM baseline_package ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "list baseline packages"))?;
+        let mut packages = Vec::with_capacity(rows.len());
+        for row in rows {
+            packages.push(baseline_package_from_row(&row)?);
+        }
+        Ok(packages)
+    }
+
+    async fn baseline_active(&self) -> StoreResult<Option<StoredBaselineActive>> {
+        let row = sqlx::query(
+            "SELECT package_id, generation, activated_by, activated_at \
+             FROM baseline_active WHERE setting_id = ?1",
+        )
+        .bind(DEFAULT_BASELINE_SETTING_ID)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select active baseline"))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(StoredBaselineActive {
+            package_id: column!(row, "package_id"),
+            generation: column!(row, "generation"),
+            activated_by: column!(row, "activated_by"),
+            activated_at: column!(row, "activated_at"),
+        }))
+    }
+
+    async fn activate_baseline(
+        &self,
+        activation: &BaselineActivation<'_>,
+    ) -> StoreResult<StoredBaselineActive> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| sql_error(err, "begin activate baseline"))?;
+        let previous: Option<(i64, String)> = sqlx::query_as(
+            "SELECT generation, package_id FROM baseline_active WHERE setting_id = ?1",
+        )
+        .bind(DEFAULT_BASELINE_SETTING_ID)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| sql_error(err, "select baseline generation"))?;
+        let (generation, from_package) = match previous {
+            Some((generation, package_id)) => (generation + 1, Some(package_id)),
+            None => (1, None),
+        };
+        sqlx::query(
+            "INSERT INTO baseline_active (setting_id, package_id, generation, activated_by, \
+             activated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (setting_id) DO UPDATE SET package_id = excluded.package_id, \
+             generation = excluded.generation, activated_by = excluded.activated_by, \
+             activated_at = excluded.activated_at",
+        )
+        .bind(DEFAULT_BASELINE_SETTING_ID)
+        .bind(activation.package_id)
+        .bind(generation)
+        .bind(activation.requested_by)
+        .bind(activation.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| sql_error(err, "activate baseline"))?;
+        sqlx::query(
+            "INSERT INTO baseline_activation_log (from_package, to_package, generation, reason, \
+             requested_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(from_package)
+        .bind(activation.package_id)
+        .bind(generation)
+        .bind(activation.reason)
+        .bind(activation.requested_by)
+        .bind(activation.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| sql_error(err, "log baseline activation"))?;
+        tx.commit()
+            .await
+            .map_err(|err| sql_error(err, "commit activate baseline"))?;
+        Ok(StoredBaselineActive {
+            package_id: activation.package_id.to_string(),
+            generation,
+            activated_by: activation.requested_by.to_string(),
+            activated_at: activation.created_at.to_string(),
+        })
+    }
+
+    async fn baseline_trust_anchor(&self) -> StoreResult<Option<StoredBaselineTrustAnchor>> {
+        let row = sqlx::query(
+            "SELECT public_key, fingerprint, source, source_ref, added_by, added_at \
+             FROM baseline_trust_anchor WHERE anchor_id = ?1",
+        )
+        .bind(DEFAULT_BASELINE_TRUST_ANCHOR_ID)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "select baseline trust anchor"))?;
+        row.as_ref().map(baseline_trust_anchor_from_row).transpose()
+    }
+
+    async fn upsert_baseline_trust_anchor(
+        &self,
+        anchor: &StoredBaselineTrustAnchor,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO baseline_trust_anchor (anchor_id, public_key, fingerprint, source, \
+             source_ref, added_by, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT (anchor_id) DO UPDATE SET public_key = excluded.public_key, \
+             fingerprint = excluded.fingerprint, source = excluded.source, \
+             source_ref = excluded.source_ref, added_by = excluded.added_by, \
+             added_at = excluded.added_at",
+        )
+        .bind(DEFAULT_BASELINE_TRUST_ANCHOR_ID)
+        .bind(&anchor.public_key)
+        .bind(&anchor.fingerprint)
+        .bind(&anchor.source)
+        .bind(&anchor.source_ref)
+        .bind(&anchor.added_by)
+        .bind(&anchor.added_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert baseline trust anchor"))?;
+        Ok(())
+    }
+
+    async fn list_baseline_activations(
+        &self,
+        limit: u64,
+    ) -> StoreResult<Vec<StoredBaselineActivation>> {
+        let rows = sqlx::query(
+            "SELECT from_package, to_package, generation, reason, requested_by, created_at \
+             FROM baseline_activation_log ORDER BY id DESC LIMIT ?1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "list baseline activations"))?;
+        let mut activations = Vec::with_capacity(rows.len());
+        for row in rows {
+            activations.push(StoredBaselineActivation {
                 from_package: column!(row, "from_package"),
                 to_package: column!(row, "to_package"),
                 generation: column!(row, "generation"),
@@ -10507,6 +10735,75 @@ mod tests {
         assert_eq!(log.len(), 3);
         assert!(log[0].0.is_none());
         assert_eq!(log[0].1.as_str(), "kbp-a");
+        assert_eq!((log[2].3.as_str(), log[2].2), ("rollback", 3));
+    }
+
+    #[tokio::test]
+    async fn activates_baseline_with_monotonic_generations_and_an_audit_trail() {
+        let store = store().await;
+        assert!(store.baseline_active().await.unwrap().is_none());
+        let row = |package_id: &str| StoredBaselinePackage {
+            package_id: package_id.to_string(),
+            source: "/tmp/pkg.tar.gz".to_string(),
+            package_sha256: format!("sha256:{}", "a".repeat(64)),
+            package_version: "0.1.0-alpha".to_string(),
+            manifest_json:
+                r#"{"schema":"wist.baseline/v1","package_version":"0.1.0-alpha","baselines":[]}"#
+                    .to_string(),
+            signed_by: "fp".to_string(),
+            cached_path: format!("/tmp/{package_id}"),
+            created_by: "tester".to_string(),
+            created_at: "2026-12-30T00:00:00Z".to_string(),
+        };
+        for package_id in ["blp-a", "blp-b"] {
+            store
+                .upsert_baseline_package(&row(package_id))
+                .await
+                .unwrap();
+        }
+        store.upsert_baseline_package(&row("blp-a")).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM baseline_package")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        fn activation<'a>(package_id: &'a str, reason: &'a str) -> BaselineActivation<'a> {
+            BaselineActivation {
+                package_id,
+                reason,
+                requested_by: "admin",
+                created_at: "2026-12-30T00:00:00Z",
+            }
+        }
+        let first = store
+            .activate_baseline(&activation("blp-a", "activate"))
+            .await
+            .unwrap();
+        assert_eq!((first.generation, first.package_id.as_str()), (1, "blp-a"));
+        let second = store
+            .activate_baseline(&activation("blp-b", "activate"))
+            .await
+            .unwrap();
+        assert_eq!(second.generation, 2);
+        let rolled = store
+            .activate_baseline(&activation("blp-a", "rollback"))
+            .await
+            .unwrap();
+        assert_eq!(rolled.generation, 3);
+        assert_eq!(
+            store.baseline_active().await.unwrap().unwrap().package_id,
+            "blp-a"
+        );
+        let log: Vec<(Option<String>, String, i64, String)> = sqlx::query_as(
+            "SELECT from_package, to_package, generation, reason \
+             FROM baseline_activation_log ORDER BY id",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(log[0].0.is_none());
+        assert_eq!(log[0].1.as_str(), "blp-a");
         assert_eq!((log[2].3.as_str(), log[2].2), ("rollback", 3));
     }
 

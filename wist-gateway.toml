@@ -120,6 +120,18 @@ listen_addr = "127.0.0.1:3001"
 # ttl_seconds = 3600                    # 一份证明的有效期；且不晚于计划自身 expires_at
 # approval_ttl_seconds = 86400          # 一张审批单从创建到过期
 
+# ── 可选：wist-hub 软件源（安装包 / 知识库 / 基线库 / 审批程序录入页「Wist Hub」来源）──
+# 配了 base_url 才有该来源；token 可省（页面可输入访问令牌与 Hub 地址，不落库），
+# 配了则作为默认。token 建议写 `${SEC_HUB_TOKEN}`（密钥文件里的值）。
+# 口径与 wist-center 的 `[packages.hub]` 一致：base_url 可填开放面基址（`https://host` 或
+# `https://host/open/v1`），也接受控制台入口（`https://host/api`）。
+# `ca_file` 与 `insecure_skip_tls_verify` 互斥（后者仅本地自签证书联调用）。
+# [hub]
+# base_url = "https://hub.example:19445"
+# token = "${SEC_HUB_TOKEN}"
+# ca_file = "identity/public/hub-ca.pem"
+# insecure_skip_tls_verify = false
+
 # ── 可选：办公灯塔（`wist-light-ctrl`）只读运维面 ──
 # 随 gateway-stack 集成的办公灯塔，明文内部监听只在 compose 内网；管理面
 # `GET /api/v1/admin/light/probe-records` 会代理到这里（鉴权复用 server.admin_api_token）。

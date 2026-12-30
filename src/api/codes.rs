@@ -61,6 +61,18 @@ codes! {
     ATLAS_SNAPSHOT_NOT_FOUND => "atlas_snapshot_not_found",
     ATLAS_SNAPSHOT_STORE_FAILED => "atlas_snapshot_store_failed",
     ATLAS_SNAPSHOT_TOO_LARGE => "atlas_snapshot_too_large",
+    BASELINE_CONTENT_INVALID => "baseline_content_invalid",
+    BASELINE_MANIFEST_INVALID => "baseline_manifest_invalid",
+    BASELINE_PACKAGE_LOOPBACK_ONLY => "baseline_package_loopback_only",
+    BASELINE_PACKAGE_NOT_FOUND => "baseline_package_not_found",
+    BASELINE_SHA256_MISMATCH => "baseline_sha256_mismatch",
+    BASELINE_SIGNATURE_INVALID => "baseline_signature_invalid",
+    BASELINE_SIGNING_KEY_MISSING => "baseline_signing_key_missing",
+    BASELINE_SOURCE_INVALID => "baseline_source_invalid",
+    BASELINE_SOURCE_UNAVAILABLE => "baseline_source_unavailable",
+    BASELINE_STORE_FAILED => "baseline_store_failed",
+    BASELINE_TRUST_ANCHOR_INVALID => "baseline_trust_anchor_invalid",
+    BASELINE_TRUST_ANCHOR_LOOPBACK_ONLY => "baseline_trust_anchor_loopback_only",
     PLAN_CHANGED_SINCE_APPROVAL => "plan_changed_since_approval",
     PLAN_DIGEST_MISMATCH => "plan_digest_mismatch",
     PLAN_SIGNING_UNAVAILABLE => "plan_signing_unavailable",
@@ -171,6 +183,11 @@ codes! {
     EMPTY_REFRESH_WHAT => "empty_refresh_what",
     GITHUB_RELEASE_RESOLVE_FAILED => "github_release_resolve_failed",
     HOST_METRICS_UNAVAILABLE => "host_metrics_unavailable",
+    HUB_BASE_URL_INVALID => "hub_base_url_invalid",
+    HUB_COMPONENT_INVALID => "hub_component_invalid",
+    HUB_NOT_CONFIGURED => "hub_not_configured",
+    HUB_RESOLVE_FAILED => "hub_resolve_failed",
+    HUB_TOKEN_REQUIRED => "hub_token_required",
     INGEST_LOGS_TOO_MANY_RECORDS => "ingest_logs_too_many_records",
     INVALID_STATE => "invalid_state",
     INVALID_REQUEST_BODY => "invalid_request_body",
@@ -344,6 +361,7 @@ codes! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::baseline::BaselineRecordError;
     use crate::app::knowledge::KnowledgeRecordError;
 
     /// 契约关键码：钉住取值（前端 / gwlinkd / agentd 按它分支，改名即破坏）。
@@ -376,9 +394,51 @@ mod tests {
         }
     }
 
+    /// 基线录入错误的 `code()` 必须与词表一致。
+    #[test]
+    fn baseline_record_codes_match_the_registry() {
+        let cases: [(BaselineRecordError, &str); 8] = [
+            (
+                BaselineRecordError::SourceInvalid(String::new()),
+                BASELINE_SOURCE_INVALID,
+            ),
+            (
+                BaselineRecordError::SourceUnavailable(String::new()),
+                BASELINE_SOURCE_UNAVAILABLE,
+            ),
+            (
+                BaselineRecordError::SigningKeyMissing(String::new()),
+                BASELINE_SIGNING_KEY_MISSING,
+            ),
+            (
+                BaselineRecordError::DigestMismatch(String::new()),
+                BASELINE_SHA256_MISMATCH,
+            ),
+            (
+                BaselineRecordError::ManifestInvalid(String::new()),
+                BASELINE_MANIFEST_INVALID,
+            ),
+            (
+                BaselineRecordError::ContentInvalid(String::new()),
+                BASELINE_CONTENT_INVALID,
+            ),
+            (
+                BaselineRecordError::SignatureInvalid(String::new()),
+                BASELINE_SIGNATURE_INVALID,
+            ),
+            (
+                BaselineRecordError::Store(String::new()),
+                BASELINE_STORE_FAILED,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.code(), expected);
+        }
+    }
+
     /// 知识库录入错误的 `code()` 必须与词表一致（词表是唯一来源，防两处漂移）。
     #[test]
-    fn knowledge_record_codes_match_the_registry() {
+    fn knowledge_record_codes_match_their_registry() {
         let cases: [(KnowledgeRecordError, &str); 7] = [
             (
                 KnowledgeRecordError::SourceInvalid(String::new()),

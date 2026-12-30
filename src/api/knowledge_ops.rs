@@ -19,7 +19,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::app::knowledge::{
-    KnowledgeRecordError, KnowledgeSource, PACKAGE_FILES, load_recorded_package, record_package,
+    KnowledgeRecordError, KnowledgeSource, PACKAGE_FILES, load_recorded_package,
+    record_package_with_hub,
 };
 use crate::infra::{KnowledgeActivation, StoredKnowledgePackage, bytes_sha256_hex};
 
@@ -45,6 +46,13 @@ pub struct RecordKnowledgeRequest {
     pub activate: bool,
     #[serde(default)]
     pub requested_by: Option<String>,
+    /// wist-hub 访问令牌（可选，不入库）：页面按请求输入，只在本次取件时使用；
+    /// 缺省 = 用 `[hub] token`。
+    #[serde(default)]
+    pub hub_token: Option<String>,
+    /// wist-hub 基地址（可选覆盖，不入库）：页面按请求输入；缺省 = `[hub] base_url`。
+    #[serde(default)]
+    pub hub_base_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -338,14 +346,24 @@ pub async fn record_knowledge_package(
             "期望摘要 sha256 必填（填发布侧 *.sha256 里那串）".to_string(),
         );
     }
+    let hub = match super::request_hub_config(
+        &state,
+        input.hub_base_url.as_deref(),
+        input.hub_token.as_deref(),
+        &input.source,
+    ) {
+        Ok(hub) => hub,
+        Err(error) => return error.into_response(),
+    };
     let recorded_at = chrono::Utc::now().to_rfc3339();
-    let recorded = match record_package(
+    let recorded = match record_package_with_hub(
         &state.config,
         &state.store,
         &input.source,
         Some(expected_sha256),
         &actor,
         &recorded_at,
+        hub.as_ref(),
     )
     .await
     {

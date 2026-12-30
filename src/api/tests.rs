@@ -13730,6 +13730,8 @@ impl TestEnv {
             knowledge_source_dir: None,
             knowledge_signing_public_key_file: None,
             knowledge_signing_public_key: None,
+            baseline_allow_vendor_installer_fetch: false,
+            hub: None,
             // 选择类 label 的部署默认：测试默认不贴（要测的用例自己填）。
             metrics_labels: std::collections::BTreeMap::new(),
             // `app` 推断注册表：测试默认不装（要测的用例自己挂文件）。
@@ -30831,4 +30833,472 @@ async fn admin_reads_light_probe_records_through_gateway_proxy() {
     assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body: serde_json::Value = decode_json_response(unavailable).await;
     assert_eq!(body["error"]["code"], "light_probe_records_unavailable");
+}
+
+// ── 端点安全基线包管理面（B2）：录入 → 激活 → 回滚 → 环回 ─────────────────────
+
+#[tokio::test]
+async fn baseline_admin_import_activate_rollback_and_views() {
+    let env = TestEnv::new_without_content().await;
+    let key_root = crate::test_support::unique_temp_dir("wist-baseline-api-key");
+    let signing = crate::test_support::knowledge_signing_key(&key_root);
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    let public_key = std::fs::read_to_string(&signing.public_pem_path).expect("read pubkey");
+
+    // 信任锚：未录入时不开放导入；格式错 400；录入后可验签。
+    let anchor = get_view(&state, "/api/v1/admin/baselines/trust-anchor").await;
+    assert_eq!(anchor["configured"], false);
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/trust-anchor",
+        &serde_json::json!({ "public_key": "not a pem" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "baseline_trust_anchor_invalid");
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/trust-anchor",
+        &serde_json::json!({ "public_key": public_key }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let recorded_anchor: serde_json::Value = decode_json_response(response).await;
+    let expected_fingerprint = crate::infra::public_key_fingerprint(&signing.public_raw);
+    assert_eq!(recorded_anchor["configured"], true);
+    assert_eq!(recorded_anchor["fingerprint"], expected_fingerprint);
+    assert_eq!(recorded_anchor["source"], "admin");
+    let anchor = get_view(&state, "/api/v1/admin/baselines/trust-anchor").await;
+    assert_eq!(anchor["configured"], true);
+    assert_eq!(anchor["fingerprint"], expected_fingerprint);
+
+    // 包 1：录入并立即激活。
+    let root1 = crate::test_support::unique_temp_dir("wist-baseline-api-pkg1");
+    let tarball1 = crate::test_support::baseline_package_tarball(&root1);
+    crate::test_support::sign_knowledge_package(&tarball1, &signing.private_key);
+    let sha1 = crate::infra::bytes_sha256_hex(&std::fs::read(&tarball1).expect("read pkg1"));
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/packages",
+        &serde_json::json!({
+            "source": tarball1.to_string_lossy(),
+            "sha256": sha1,
+            "activate": true,
+            "requested_by": "tester",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let package1: serde_json::Value = decode_json_response(response).await;
+    let package_id1 = package1["package_id"]
+        .as_str()
+        .expect("package_id")
+        .to_string();
+    assert!(package_id1.starts_with("blp-"), "{package_id1}");
+    assert_eq!(package1["active"], true);
+    assert_eq!(package1["package_version"], "0.1.0-alpha");
+    assert_eq!(package1["available"], true);
+    assert!(!package1["signed_by"].as_str().unwrap_or("").is_empty());
+    assert_eq!(
+        package1["baselines"].as_array().expect("baselines").len(),
+        2
+    );
+    assert_eq!(package1["baselines"][0]["id"], "windows.sysmon");
+    assert_eq!(package1["baselines"][0]["artifacts"][0]["source"], "vendor");
+    assert!(
+        package1["baselines"][0]["artifacts"][0]
+            .get("path")
+            .is_some_and(serde_json::Value::is_null),
+        "可选字段必须显式为 null（前端契约要求键存在）"
+    );
+    assert_eq!(
+        package1["baselines"][0]["artifacts"][0]["available"], false,
+        "vendor installer 默认不抓取"
+    );
+    assert_eq!(package1["baselines"][0]["artifacts"][1]["available"], true);
+
+    // 总览：生效包 + 条目 + 留痕。
+    let view = get_view(&state, "/api/v1/admin/baselines").await;
+    assert_eq!(view["configured"], true);
+    assert_eq!(view["package_id"], package_id1);
+    assert_eq!(view["generation"], 1);
+    assert_eq!(view["baselines"].as_array().expect("baselines").len(), 2);
+    assert_eq!(view["baselines"][1]["id"], "linux.audit");
+    assert_eq!(view["activations"][0]["reason"], "activate");
+    assert!(view["activations"][0]["from_package"].is_null());
+
+    // 历史 / 详情。
+    let response = get_from_state(&state, "/api/v1/admin/baselines/packages").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(list.as_array().expect("list").len(), 1);
+    let response = get_from_state(
+        &state,
+        &format!("/api/v1/admin/baselines/packages/{package_id1}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 包 2（内容不同 → 不同 package_id）；录入不激活，再切过去并回滚。
+    let root2 = crate::test_support::unique_temp_dir("wist-baseline-api-pkg2");
+    let config_v2 = format!(
+        "{}\n<!-- v2 -->\n",
+        crate::test_support::TEST_BASELINE_SYSMON_CONFIG
+    );
+    let tarball2 = crate::test_support::baseline_package_tarball_with(
+        &root2,
+        &config_v2,
+        crate::test_support::TEST_BASELINE_AUDIT_RULES,
+        |_| {},
+    );
+    crate::test_support::sign_knowledge_package(&tarball2, &signing.private_key);
+    let sha2 = crate::infra::bytes_sha256_hex(&std::fs::read(&tarball2).expect("read pkg2"));
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/packages",
+        &serde_json::json!({
+            "source": tarball2.to_string_lossy(),
+            "sha256": sha2,
+            "activate": false,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let package2: serde_json::Value = decode_json_response(response).await;
+    let package_id2 = package2["package_id"]
+        .as_str()
+        .expect("package_id")
+        .to_string();
+    assert_ne!(package_id1, package_id2);
+    assert_eq!(package2["active"], false);
+    // 录入不生效：指针仍在包 1。
+    let view = get_view(&state, "/api/v1/admin/baselines").await;
+    assert_eq!(view["package_id"], package_id1);
+
+    let response = post_to_state(
+        &state,
+        &format!("/api/v1/admin/baselines/packages/{package_id2}/activate"),
+        &serde_json::json!({ "reason": "activate", "requested_by": "tester" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = get_view(&state, "/api/v1/admin/baselines").await;
+    assert_eq!(view["package_id"], package_id2);
+    assert_eq!(view["generation"], 2);
+
+    let response = post_to_state(
+        &state,
+        &format!("/api/v1/admin/baselines/packages/{package_id1}/activate"),
+        &serde_json::json!({ "reason": "rollback", "requested_by": "tester" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = get_view(&state, "/api/v1/admin/baselines").await;
+    assert_eq!(view["package_id"], package_id1);
+    assert_eq!(view["generation"], 3);
+    assert_eq!(view["activations"][0]["reason"], "rollback");
+    assert_eq!(view["activations"][0]["from_package"], package_id2);
+
+    // 错误码：不存在的包 / 非法 reason。
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/packages/blp-nope/activate",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "baseline_package_not_found");
+
+    let response = post_to_state(
+        &state,
+        &format!("/api/v1/admin/baselines/packages/{package_id1}/activate"),
+        &serde_json::json!({ "reason": "repair" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "baseline_source_invalid");
+}
+
+#[tokio::test]
+async fn baseline_admin_requires_signing_key_and_valid_source() {
+    let env = TestEnv::new_without_content().await;
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    let root = crate::test_support::unique_temp_dir("wist-baseline-api-no-key");
+    let tarball = crate::test_support::baseline_package_tarball(&root);
+    let sha = crate::infra::bytes_sha256_hex(&std::fs::read(&tarball).expect("read tarball"));
+
+    // 未录入公钥 → 503 baseline_signing_key_missing。
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/packages",
+        &serde_json::json!({
+            "source": tarball.to_string_lossy(),
+            "sha256": sha,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "baseline_signing_key_missing");
+
+    // 来源不合法 → 400 baseline_source_invalid。
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/packages",
+        &serde_json::json!({ "source": "relative/path.tar.gz", "sha256": sha }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "baseline_source_invalid");
+
+    // 摘要必填 → 400 sha256_required。
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/packages",
+        &serde_json::json!({ "source": tarball.to_string_lossy(), "sha256": "" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "sha256_required");
+}
+
+#[tokio::test]
+async fn baseline_package_loopback_requires_loopback_and_activates() {
+    use std::net::SocketAddr;
+
+    let env = TestEnv::new_without_content().await;
+    let key_root = crate::test_support::unique_temp_dir("wist-baseline-loopback-key");
+    let signing = crate::test_support::knowledge_signing_key(&key_root);
+    let public_key = std::fs::read_to_string(&signing.public_pem_path).expect("read pubkey");
+    let expected_fingerprint = crate::infra::public_key_fingerprint(&signing.public_raw);
+    let root = crate::test_support::unique_temp_dir("wist-baseline-loopback-pkg");
+    let tarball = crate::test_support::baseline_package_tarball(&root);
+    crate::test_support::sign_knowledge_package(&tarball, &signing.private_key);
+    let sha = crate::infra::bytes_sha256_hex(&std::fs::read(&tarball).expect("read tarball"));
+
+    // 中心同步信任锚：非环回 403；指纹不符 400；环回写入成功。
+    let anchor_body = serde_json::json!({
+        "public_key": public_key,
+        "fingerprint": expected_fingerprint,
+        "origin": "https://center.example/baseline-signing.pub.pem",
+        "requested_by": "gwlinkd-test",
+    });
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/gateway/baseline-trust-anchor",
+        None,
+        &anchor_body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let error: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(
+        error["error"]["code"],
+        "baseline_trust_anchor_loopback_only"
+    );
+    let wrong_fp_body = serde_json::json!({
+        "public_key": public_key,
+        "fingerprint": "0000000000000000",
+    });
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/gateway/baseline-trust-anchor",
+        Some(SocketAddr::from(([127, 0, 0, 1], 40_000))),
+        &wrong_fp_body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(error["error"]["code"], "baseline_trust_anchor_invalid");
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/gateway/baseline-trust-anchor",
+        Some(SocketAddr::from(([127, 0, 0, 1], 40_000))),
+        &anchor_body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let anchor: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(anchor["configured"], true);
+    assert_eq!(anchor["fingerprint"], expected_fingerprint);
+    assert_eq!(anchor["source"], "center");
+
+    let body = serde_json::json!({
+        "source": tarball.to_string_lossy(),
+        "sha256": sha,
+        "origin": "https://center.example/wist-baseline-0.1.0-alpha.tar.gz",
+        "activate": true,
+        "requested_by": "gwlinkd-test",
+    });
+
+    // 非环回 → 403。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/gateway/baseline-package",
+        None,
+        &body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let error: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(error["error"]["code"], "baseline_package_loopback_only");
+
+    // 环回 → 录入 + 激活。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/gateway/baseline-package",
+        Some(SocketAddr::from(([127, 0, 0, 1], 40_000))),
+        &body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let received: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(received["active"], true);
+    assert_eq!(received["package_version"], "0.1.0-alpha");
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    let view = get_view(&state, "/api/v1/admin/baselines").await;
+    assert_eq!(view["configured"], true);
+    assert_eq!(view["generation"], 1);
+}
+
+/// 管理面解析 wist-hub 组件/版本：未配置 400、输入非法 400、鉴权头与 version/target 转发。
+#[tokio::test]
+async fn hub_resolve_queries_component_version_and_target() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::{Router, extract::Query, http::HeaderMap, routing::get};
+
+    let env = TestEnv::new_without_content().await;
+    let state_without_hub = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+    let response = post_to_state(
+        &state_without_hub,
+        "/api/v1/admin/hub/resolve",
+        &serde_json::json!({ "component": "wist-agentd" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "hub_not_configured");
+
+    // 页面只输 token 没有 base_url → 400 hub_token_required。
+    let response = post_to_state(
+        &state_without_hub,
+        "/api/v1/admin/hub/resolve",
+        &serde_json::json!({
+            "component": "wist-agentd",
+            "base_url": "https://hub.example:19445",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "hub_token_required");
+
+    let seen: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_handler = Arc::clone(&seen);
+    let app = Router::new().route(
+        "/open/v1/components/wist-agentd/downloads",
+        get(move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| {
+            let seen = Arc::clone(&seen_handler);
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                seen.lock().expect("seen").push((auth, query));
+                axum::Json(serde_json::json!({
+                    "component": "wist-agentd",
+                    "version": "v0.89.2-alpha",
+                    "packages": [
+                        {
+                            "storage": "txc-cn",
+                            "file": "wist-agentd-v0.89.2-alpha-aarch64-apple-darwin.tar.gz",
+                            "sha256": "sha256:AABB",
+                            "state": "ok",
+                            "download_path": "/open/v1/download/wist-agentd/v0.89.2-alpha/wist-agentd-v0.89.2-alpha-aarch64-apple-darwin.tar.gz?storage=txc-cn"
+                        },
+                        {
+                            "storage": "txc-cn",
+                            "file": "wist-agentd-v0.89.2-alpha-x86_64-pc-windows-msvc.zip",
+                            "sha256": "sha256:CCDD",
+                            "state": "ok",
+                            "url": "https://cos.example/presigned.zip"
+                        }
+                    ]
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind hub stub");
+    let addr = listener.local_addr().expect("stub addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut env = TestEnv::new_without_content().await;
+    env.config.hub = None;
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/hub/resolve",
+        &serde_json::json!({
+            "component": "a/b",
+            "base_url": format!("http://{addr}"),
+            "token": "hub-token-under-test",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "hub_component_invalid");
+
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/hub/resolve",
+        &serde_json::json!({
+            "component": "wist-agentd",
+            "version": "v0.89.2-alpha",
+            "target": "txc-cn",
+            "base_url": format!("http://{addr}/"),
+            "token": "hub-token-under-test",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["version"], "v0.89.2-alpha");
+    assert_eq!(body["assets"].as_array().expect("assets").len(), 2);
+    assert_eq!(
+        body["assets"][0]["name"],
+        "wist-agentd-v0.89.2-alpha-aarch64-apple-darwin.tar.gz"
+    );
+    assert_eq!(
+        body["assets"][0]["artifact_url"],
+        format!(
+            "http://{addr}/open/v1/download/wist-agentd/v0.89.2-alpha/wist-agentd-v0.89.2-alpha-aarch64-apple-darwin.tar.gz?storage=txc-cn"
+        )
+    );
+    let seen = seen.lock().expect("seen");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "Bearer hub-token-under-test");
+    assert_eq!(
+        seen[0].1.get("version").map(String::as_str),
+        Some("v0.89.2-alpha")
+    );
+    assert_eq!(seen[0].1.get("target").map(String::as_str), Some("txc-cn"));
 }

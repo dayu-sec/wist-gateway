@@ -609,6 +609,28 @@ pub async fn record_package(
     created_by: &str,
     created_at: &str,
 ) -> Result<RecordedKnowledge, KnowledgeRecordError> {
+    record_package_with_hub(
+        config,
+        store,
+        source,
+        expected_sha256,
+        created_by,
+        created_at,
+        None,
+    )
+    .await
+}
+
+/// 同 [`record_package`]，但支持 wist-hub 稳定下载链（带 Bearer 令牌）与其 `.sig` 兄弟文件。
+pub async fn record_package_with_hub(
+    config: &AdminConfig,
+    store: &Arc<dyn Store>,
+    source: &str,
+    expected_sha256: Option<&str>,
+    created_by: &str,
+    created_at: &str,
+    hub: Option<&crate::infra::HubConfig>,
+) -> Result<RecordedKnowledge, KnowledgeRecordError> {
     let source = source.trim();
     if source.is_empty() {
         return Err(KnowledgeRecordError::SourceInvalid(
@@ -621,7 +643,7 @@ pub async fn record_package(
              —— 网关跑在容器里，读不到宿主路径"
         )));
     }
-    let bytes = read_source(source).await?;
+    let bytes = read_source(source, hub).await?;
     let sha256 = crate::infra::bytes_sha256_hex(&bytes);
     if let Some(expected) = expected_sha256.map(str::trim).filter(|v| !v.is_empty()) {
         let expected_hex = expected
@@ -640,7 +662,7 @@ pub async fn record_package(
     // 网关只拿公钥 —— 私钥在发布侧（wist-knowledge 的 CI），网关永远拿不到也不应该拿到。
     let signed_by = match config.knowledge_signing_public_key.as_deref() {
         Some(public_key) => {
-            let signature = read_signature(source).await?;
+            let signature = read_signature(source, hub).await?;
             // 签的是**摘要的十六进制文本**：与 `*.sha256` 里那串是同一段字节，
             // 运维拿 openssl 能手工重验；签裸 tarball 反而要先生成摘要。
             if !crate::infra::verify_ed25519(public_key, sha256.as_bytes(), &signature) {
@@ -983,11 +1005,16 @@ fn manifest_template_version(manifest: &PackageManifest) -> Option<i64> {
 ///
 /// 为什么签名文件跟着来源名走：发布侧产物就是 `wist-knowledge-<版本>.tar.gz` + `.sha256` + `.sig`，
 /// 三者同名不同后缀。离线投放时一起拷进 `packages/`，不用在管理面多填一个字段。
-async fn read_signature(source: &str) -> Result<Vec<u8>, KnowledgeRecordError> {
+async fn read_signature(
+    source: &str,
+    hub: Option<&crate::infra::HubConfig>,
+) -> Result<Vec<u8>, KnowledgeRecordError> {
     use base64::Engine as _;
 
-    let path = format!("{source}.sig");
-    let bytes = read_source(&path).await.map_err(|err| match err {
+    let path = hub
+        .and_then(|hub| crate::infra::hub_signature_url(hub, source))
+        .unwrap_or_else(|| format!("{source}.sig"));
+    let bytes = read_source(&path, hub).await.map_err(|err| match err {
         // 配了公钥就必须有签名：这里把"来源拿不到"重述成"签名缺失"，
         // 否则运维看到的是 `读不到来源 …tar.gz.sig`，容易误以为是包本身坏了。
         KnowledgeRecordError::SourceUnavailable(message) => KnowledgeRecordError::SignatureInvalid(
@@ -1004,25 +1031,36 @@ async fn read_signature(source: &str) -> Result<Vec<u8>, KnowledgeRecordError> {
         })
 }
 
-/// 读来源字节：`https://` 走 HTTP，`/absolute/path` 读本机文件（容器内路径）。
-async fn read_source(source: &str) -> Result<Vec<u8>, KnowledgeRecordError> {
+/// 读来源字节：`https://` 走 HTTP，`/absolute/path` 读本机文件（容器内路径）；
+/// 命中 Hub 稳定下载链时带 Bearer 令牌请求 Hub（302 后去令牌）。
+async fn read_source(
+    source: &str,
+    hub: Option<&crate::infra::HubConfig>,
+) -> Result<Vec<u8>, KnowledgeRecordError> {
     // 知识库特有：来源填成了目录时说清楚「要的是 tar.gz 制品」，比泛泛的「读不到」可操作。
     if source.starts_with('/') && std::fs::metadata(source).is_ok_and(|meta| meta.is_dir()) {
         return Err(KnowledgeRecordError::SourceInvalid(format!(
             "来源是目录：知识库包必须是 **tar.gz 制品**（{source}）"
         )));
     }
-    // 读字节这套**机制**（甄别路径 / URL、读完前拦超限、超时、错误分类）在共享 crate，与安装包
-    // 同一份；本函数只保留知识库的**策略与分类**（见下面的常量）。
-    wist_release::package::read_source_within(source, MAX_PACKAGE_BYTES, FETCH_TIMEOUT)
+    let read = match crate::infra::read_source_if_hub(hub, source, MAX_PACKAGE_BYTES, FETCH_TIMEOUT)
         .await
-        .map_err(|err| match err {
-            wist_release::package::PackageError::SourceUnavailable(message) => {
-                KnowledgeRecordError::SourceUnavailable(message)
-            }
-            // 只读来源不会出摘要不符；真出现也归到「拿不到」。
-            other => KnowledgeRecordError::SourceUnavailable(other.to_string()),
-        })
+    {
+        Some(result) => result,
+        None => {
+            // 读字节这套**机制**（甄别路径 / URL、读完前拦超限、超时、错误分类）在共享 crate，
+            // 与安装包同一份；本函数只保留知识库的**策略与分类**（见下面的常量）。
+            wist_release::package::read_source_within(source, MAX_PACKAGE_BYTES, FETCH_TIMEOUT)
+                .await
+        }
+    };
+    read.map_err(|err| match err {
+        wist_release::package::PackageError::SourceUnavailable(message) => {
+            KnowledgeRecordError::SourceUnavailable(message)
+        }
+        // 只读来源不会出摘要不符；真出现也归到「拿不到」。
+        other => KnowledgeRecordError::SourceUnavailable(other.to_string()),
+    })
 }
 
 /// 拉取超时：内容包不大（几 KB～几 MB），但不能无限等 —— 比安装包的 120s 紧。
@@ -1652,7 +1690,7 @@ mod tests {
         // 来源填成目录：给一条能操作的提示（要的是 tar.gz 制品），而不是泛泛的「读不到」。
         let dir = std::env::temp_dir().join("wist-knowledge-src-dir");
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let err = read_source(&dir.to_string_lossy())
+        let err = read_source(&dir.to_string_lossy(), None)
             .await
             .expect_err("directory must be rejected");
         let message = err.to_string();
@@ -1666,12 +1704,14 @@ mod tests {
         let file = std::env::temp_dir().join("wist-knowledge-src.bin");
         std::fs::write(&file, b"payload").expect("write");
         assert_eq!(
-            read_source(&file.to_string_lossy()).await.expect("read"),
+            read_source(&file.to_string_lossy(), None)
+                .await
+                .expect("read"),
             b"payload"
         );
         // 路径不存在 → 归到「来源拿不到」（错误分类不因收进共享 crate 而变化）。
         assert!(matches!(
-            read_source("/definitely/not/here.tar.gz").await,
+            read_source("/definitely/not/here.tar.gz", None).await,
             Err(KnowledgeRecordError::SourceUnavailable(_))
         ));
         let _ = std::fs::remove_file(file);

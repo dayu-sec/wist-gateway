@@ -10,6 +10,9 @@ pub use config::*;
 // NOTE(hand-added): 腾讯 COS 路径解析（安装包页一键填充）。与 github.rs 同款、无凭据。
 pub mod cos;
 pub use cos::*;
+// NOTE(hand-added): wist-hub 软件源（安装包页一键填充 + 稳定链接取件）。
+pub mod hub;
+pub use hub::*;
 pub mod github;
 pub use github::*;
 pub mod ed25519;

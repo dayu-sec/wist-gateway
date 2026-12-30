@@ -120,14 +120,29 @@ Windows (`x86_64-pc-windows-msvc`) is handled by the same package registry: the 
 ### Package sources (one-click fill)
 
 The admin console's install-package entry can fill the three agentd artifacts from a GitHub
-release or a Tencent COS prefix (the knowledge entry uses the same two endpoints and takes the
-single `.tar.gz` asset):
+release, a Tencent COS prefix, or a wist-hub component. The knowledge package, baseline package,
+and approver install-package entries use the same three resolve endpoints (taking the matching
+`.tar.gz` / platform assets); their record requests
+(`POST /api/v1/admin/knowledge/packages`, `POST /api/v1/admin/baselines/packages`,
+`POST /api/v1/admin/approver/install-package`, and the agent install-package request) accept
+optional `hub_token` / `hub_base_url` fields to fetch the stable Hub download links and their
+`.sha256` / `.sig` siblings (the token and base URL are only used for that request and never
+persisted):
 
 - `POST /api/v1/admin/github-release/resolve` — `{ "release_url": "https://github.com/…" }`.
 - `POST /api/v1/admin/cos/resolve` — `{ "cos_path": "<bucket>/wist-agentd/<tag>" }`; also accepts
   `cos://bucket/prefix` and a region-qualified `https://<bucket>.cos.<region>.myqcloud.com/…` URL.
+- `POST /api/v1/admin/hub/resolve` — `{ "component": "wist-agentd", "version"?: "v0.89.2-alpha", "target"?: "txc-cn", "base_url"?: "https://hub…", "token"?: "wcr_…" }`;
+  `[hub] base_url` (and optional `token` / `ca_file` / dev-only `insecure_skip_tls_verify`, same contract
+  as `wist-center`'s `[packages.hub]`) provides the defaults, while the admin console also lets the
+  operator enter the Hub base URL and access token per request (sent only with that resolve/import
+  request, never persisted). Omit `version` for the latest version; omit `target` for all targets.
+  The stable Hub download links (`/open/v1/download/...`) are fetched with the Hub Bearer token,
+  which is dropped on the 302 redirect to the presigned object-store URL. Sibling files such as
+  `*.sig` are requested from the same stable path (`.sig` inserted before the query string) with
+  the token, so baseline / knowledge signature verification also works through wist-hub.
 
-Both return the same shape: `{version, assets:[{name, artifact_url, sha256, platform}]}`. The COS
+All three return the same shape: `{version, assets:[{name, artifact_url, sha256, platform}]}`. The COS
 resolver needs no credentials: the bucket is public-read and the sha256 is carried in the
 `x-cos-meta-artifact-sha256` object metadata (COS only stores an MD5 ETag). Because the download host
 contains the region, the resolver probes the usual regions in order unless the region is present in

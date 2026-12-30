@@ -30,7 +30,9 @@ use crate::api::admin_ops::{
 use crate::api::codes;
 use crate::api::error::ApiError;
 use crate::api::install::supported_approver_platform;
-use crate::api::install_package::{PackageFetchError, fetch_verified_package, write_cache_to};
+use crate::api::install_package::{
+    PackageFetchError, fetch_verified_package_with_hub, write_cache_to,
+};
 use crate::api::{ApiState, rate_limit};
 use crate::infra::{AdminConfig, Store, StoredApproverInstallPackage};
 
@@ -102,6 +104,7 @@ async fn record_approver_install_package(
     package_sha256: Option<&str>,
     origin: Option<&str>,
     requested_by: Option<&str>,
+    hub: Option<&crate::infra::HubConfig>,
 ) -> Result<ApproverPackageView, ApiError> {
     let platform = supported_approver_platform(platform_input.trim()).map_err(|()| {
         ApiError::bad_request(
@@ -136,7 +139,7 @@ async fn record_approver_install_package(
         None => None,
     };
 
-    let verified = fetch_verified_package(&source, expected_sha256.as_deref())
+    let verified = fetch_verified_package_with_hub(&source, expected_sha256.as_deref(), hub)
         .await
         .map_err(|err| {
             let (status, code) = match &err {
@@ -250,6 +253,13 @@ pub struct SetApproverInstallPackageRequest {
     /// 留痕用的录入人；不给用缺省值。
     #[serde(default)]
     pub requested_by: Option<String>,
+    /// wist-hub 访问令牌（可选，不入库）：页面按请求输入，只在本次取包时使用；
+    /// 缺省 = 用 `[hub] token`。
+    #[serde(default)]
+    pub hub_token: Option<String>,
+    /// wist-hub 基地址（可选覆盖，不入库）：页面按请求输入；缺省 = `[hub] base_url`。
+    #[serde(default)]
+    pub hub_base_url: Option<String>,
 }
 
 /// `POST /api/v1/admin/approver/install-package` —— 录入一个平台的包并当场拉取。
@@ -265,6 +275,15 @@ pub async fn set_approver_install_package(
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
+    let hub = match super::request_hub_config(
+        &state,
+        input.hub_base_url.as_deref(),
+        input.hub_token.as_deref(),
+        &input.source,
+    ) {
+        Ok(hub) => hub,
+        Err(error) => return error.into_response(),
+    };
     match record_approver_install_package(
         &state,
         &input.platform,
@@ -272,6 +291,7 @@ pub async fn set_approver_install_package(
         input.package_sha256.as_deref(),
         None,
         input.requested_by.as_deref(),
+        hub.as_ref(),
     )
     .await
     {
@@ -334,6 +354,7 @@ pub async fn receive_approver_package(
             Some(artifact.package_sha256.as_str()),
             artifact.origin.as_deref(),
             input.requested_by.as_deref(),
+            None,
         )
         .await
         {

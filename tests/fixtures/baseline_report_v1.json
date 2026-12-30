@@ -1,0 +1,40 @@
+{
+  "api_version": "v1",
+  "kind": "baseline_report",
+  "agent_id": "agent-node-a",
+  "instance_id": "node-a",
+  "reports": [
+    {
+      "baseline_id": "linux.audit",
+      "version": "2026.12.1",
+      "steps": {
+        "install": {
+          "result": "skipped",
+          "reason": null,
+          "detail": "auditd already installed"
+        },
+        "configure": {
+          "result": "ok",
+          "reason": null,
+          "detail": null
+        },
+        "enable": {
+          "result": "ok",
+          "reason": null,
+          "detail": "auditd active; 2 keys loaded"
+        }
+      },
+      "observed": {
+        "managed_sha256": "1b80e340c386b29aa00bc2d5efc681687b4fa977c26fb0cdff6671c997fe366a",
+        "service": "active",
+        "enabled": "1"
+      },
+      "state": "in_sync",
+      "reason": null,
+      "tool_version": "3.1.1",
+      "applied_at": "2026-12-30T00:00:00Z",
+      "observed_at": "2026-12-30T00:00:05Z",
+      "backup_ref": null
+    }
+  ]
+}

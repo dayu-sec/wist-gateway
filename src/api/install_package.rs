@@ -1,6 +1,6 @@
 //! wist-agentd 安装包的获取、本地缓存与生效来源解析。
 //!
-//! 管理面设置安装包**来源地址**时，网关先把制品拉到本地（[`fetch_verified_package`] +
+//! 管理面设置安装包**来源地址**时，网关先把制品拉到本地（[`fetch_verified_package_with_hub`] +
 //! [`cache_verified_package`]），之后所有安装都从网关自身的 `/api/v1/agent/packages/current` 取这份缓存
 //! （[`effective_package_path`]）。这样做有两个目的：
 //!
@@ -173,11 +173,40 @@ pub struct VerifiedInstallPackage {
 }
 
 /// 取包 + 校验摘要 + 解析身份/兼容声明；**不写任何缓存**。
-pub async fn fetch_verified_package(
+/// 识别 wist-hub 稳定下载链：带 Bearer 令牌请求 Hub（302 后去令牌）。
+/// 预签名 URL / 普通链接 / 本机路径仍走共享 crate 的同一条读取通道。
+pub async fn fetch_verified_package_with_hub(
     source: &str,
     expected_sha256: Option<&str>,
+    hub: Option<&crate::infra::HubConfig>,
 ) -> Result<VerifiedInstallPackage, PackageFetchError> {
-    let (bytes, sha256) = read_verified_source(source, expected_sha256).await?;
+    let (bytes, sha256) = match hub.filter(|hub| crate::infra::hub_url_matches(hub, source)) {
+        Some(hub) => {
+            let bytes = crate::infra::read_hub_source(
+                hub,
+                source,
+                wist_release::package::MAX_PACKAGE_BYTES,
+                wist_release::package::FETCH_TIMEOUT,
+            )
+            .await?;
+            let actual = wist_release::package::sha256_hex_bytes(&bytes);
+            if let Some(expected) = expected_sha256 {
+                let expected_hex =
+                    wist_release::package::parse_digest(expected).map_err(|detail| {
+                        PackageFetchError::DigestMismatch(format!(
+                            "expected sha256 is malformed: {detail}"
+                        ))
+                    })?;
+                if actual != expected_hex {
+                    return Err(PackageFetchError::DigestMismatch(format!(
+                        "artifact sha256 mismatch: expected {expected_hex} got {actual}"
+                    )));
+                }
+            }
+            (bytes, actual)
+        }
+        None => read_verified_source(source, expected_sha256).await?,
+    };
     let package_id = package_id_for_sha256(&sha256);
     let (mut version, mut arch) = read_package_identity(&bytes);
     // Windows 制品（zip）：wist-release 的身份解析只认 tar；zip 由本模块补上，口径一致

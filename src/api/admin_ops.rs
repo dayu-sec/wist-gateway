@@ -28,7 +28,9 @@ use crate::infra::{
 use wist_contracts::work::{OneShotWork, StandingWork, WorkKind, WorkReceipt};
 
 use super::install::{EffectiveBatchInstallPolicy, batch_install_policy_is_valid};
-use super::install_package::{PackageFetchError, cache_verified_package, fetch_verified_package};
+use super::install_package::{
+    PackageFetchError, cache_verified_package, fetch_verified_package_with_hub,
+};
 use super::{ApiState, admin_auth::require_admin_bearer, error::ApiError, rate_limit};
 
 /// 列表默认/最大分页大小（防止一次拉全表）。
@@ -136,6 +138,13 @@ pub struct AgentRevocationLiftedResponse {
 pub struct SetAgentInstallPackageRequest {
     pub artifacts: Vec<SetAgentInstallPackageArtifact>,
     pub requested_by: Option<String>,
+    /// wist-hub 访问令牌（可选，不入库）：页面按请求输入，只在本次取包时使用；
+    /// 缺省 = 用 `[hub] token`。
+    #[serde(default)]
+    pub hub_token: Option<String>,
+    /// wist-hub 基地址（可选覆盖，不入库）：页面按请求输入；缺省 = `[hub] base_url`。
+    #[serde(default)]
+    pub hub_base_url: Option<String>,
 }
 
 /// 请求体里的一个平台制品。
@@ -2451,6 +2460,15 @@ pub(crate) async fn apply_agent_install_package(
         )
         .into_response();
     }
+    if let Some(raw) = input
+        .hub_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && let Err(detail) = crate::infra::normalize_hub_base_url(raw)
+    {
+        return ApiError::bad_request(codes::HUB_BASE_URL_INVALID, detail).into_response();
+    }
     // 第一阶段：平台去重 + 逐项校验来源地址；任一不合格整体拒绝（不写任何东西）。
     let mut seen = std::collections::BTreeSet::new();
     let mut prepared: Vec<(String, String, String, Option<String>)> =
@@ -2509,11 +2527,53 @@ pub(crate) async fn apply_agent_install_package(
     // 第二阶段：全部拉到网关本地（拉取/校验失败整次不生效，不覆盖已有缓存）。
     // 同时核「声明的平台」与「包内读出的 triple」：不符即拒，免得把错平台的包挂到某槽。
     let current = gateway_compat_current();
+    // Hub 访问令牌/基地址可由页面请求带上（不落库）；未带则用 `[hub]` 配置。
+    let request_hub_base = input
+        .hub_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            crate::infra::normalize_hub_base_url(value).unwrap_or_else(|_| value.to_string())
+        })
+        .or_else(|| state.config.hub.as_ref().map(|hub| hub.base_url.clone()));
+    let request_hub_token = input
+        .hub_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            state
+                .config
+                .hub
+                .as_ref()
+                .filter(|hub| !hub.token.is_empty())
+                .map(|hub| hub.token.clone())
+        });
+    let hub_for_fetch = request_hub_base.map(|base_url| crate::infra::HubConfig {
+        base_url,
+        token: request_hub_token.unwrap_or_default(),
+        ca_file: state
+            .config
+            .hub
+            .as_ref()
+            .and_then(|hub| hub.ca_file.clone()),
+        insecure_skip_tls_verify: state
+            .config
+            .hub
+            .as_ref()
+            .is_some_and(|hub| hub.insecure_skip_tls_verify),
+    });
     let mut compatibility = Vec::new();
     let mut fetched = Vec::with_capacity(prepared.len());
     for (platform, package_url, expected_sha256, origin) in &prepared {
-        let verified = match fetch_verified_package(package_url, Some(expected_sha256.as_str()))
-            .await
+        let verified = match fetch_verified_package_with_hub(
+            package_url,
+            Some(expected_sha256.as_str()),
+            hub_for_fetch.as_ref(),
+        )
+        .await
         {
             Ok(verified) => verified,
             Err(err) => {
@@ -2577,7 +2637,7 @@ pub(crate) async fn apply_agent_install_package(
     // 全部平台都通过兼容性检查后，才真正写缓存（避免其中一台不兼容时留下半套新缓存）。
     let mut cached_fetched = Vec::with_capacity(fetched.len());
     for (platform, package_url, verified, origin) in fetched {
-        // 兼容声明在 `fetch_verified_package` 里已经读过：趁 `verified` 还没被消费，序列化下来
+        // 兼容声明在 `fetch_verified_package_with_hub` 里已经读过：趁 `verified` 还没被消费，序列化下来
         // 随历史行落库 —— 管理面列表就不必每次把每个包的归档重读一遍。
         let compat_manifest = encode_compat_manifest(verified.compat.as_ref());
         let cached = match cache_verified_package(&state.config, &platform, verified) {
@@ -2756,6 +2816,134 @@ pub async fn admin_resolve_cos_path(
             StatusCode::GATEWAY_TIMEOUT,
             codes::COS_RESOLVE_FAILED,
             "cos resolve timed out",
+        )
+        .into_response(),
+    }
+}
+
+/// wist-hub 安装包解析请求体。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResolveHubRequest {
+    /// Hub 组件名（单段路径，如 `wist-agentd`）。
+    pub component: String,
+    /// 指定版本；缺省查 Hub 上的最新版本。
+    #[serde(default)]
+    pub version: Option<String>,
+    /// 目标云/地域（`txc-cn` / `txc-hk` / …）；缺省返回全部 target。
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Hub 访问令牌（`download` 角色令牌）；缺省用 `[hub] token`。
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Hub 基地址（可选；缺省用 `[hub] base_url`）。
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+/// 解析 wist-hub 上的组件/版本：`POST /api/v1/admin/hub/resolve`。
+/// 返回与 GitHub / COS 解析同形的 `{version, assets}`（下载地址、sha256、平台）。
+///
+/// 口径与 `wist-center/src/api/admin_ops.rs::admin_resolve_hub` 一致：
+/// 鉴权为 admin bearer；未配置 `[hub]` 返回 400（不是 502，避免伪装成网络问题）。
+pub async fn admin_resolve_hub(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Json(request): Json<ResolveHubRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let component = request.component.trim();
+    if component.is_empty() || component.contains('/') {
+        return ApiError::bad_request(
+            codes::HUB_COMPONENT_INVALID,
+            "component must be a single non-empty path segment",
+        )
+        .into_response();
+    }
+    let base_url = request
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| state.config.hub.as_ref().map(|hub| hub.base_url.clone()));
+    let Some(base_url) = base_url else {
+        return ApiError::bad_request(
+            codes::HUB_NOT_CONFIGURED,
+            "hub source is not configured (missing [hub] base_url)",
+        )
+        .into_response();
+    };
+    let base_url = match crate::infra::normalize_hub_base_url(&base_url) {
+        Ok(url) => url,
+        Err(detail) => {
+            return ApiError::bad_request(codes::HUB_BASE_URL_INVALID, detail).into_response();
+        }
+    };
+    let token = request
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            state
+                .config
+                .hub
+                .as_ref()
+                .filter(|hub| !hub.token.is_empty())
+                .map(|hub| hub.token.clone())
+        });
+    let Some(token) = token else {
+        return ApiError::bad_request(
+            codes::HUB_TOKEN_REQUIRED,
+            "hub access token is required: pass `token` in the request or configure [hub] token",
+        )
+        .into_response();
+    };
+    let hub = crate::infra::HubConfig {
+        base_url,
+        token,
+        ca_file: state
+            .config
+            .hub
+            .as_ref()
+            .and_then(|hub| hub.ca_file.clone()),
+        insecure_skip_tls_verify: state
+            .config
+            .hub
+            .as_ref()
+            .is_some_and(|hub| hub.insecure_skip_tls_verify),
+    };
+    let version = request
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let target = request
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match crate::error::logged_op(
+        module_path!(),
+        "resolve hub component",
+        &[
+            ("component", component.to_string()),
+            ("version", version.unwrap_or("").to_string()),
+            ("target", target.unwrap_or("").to_string()),
+        ],
+        crate::infra::resolve_hub_component(&hub, component, version, target).await,
+    ) {
+        Ok(resolved) => Json(resolved).into_response(),
+        // 失败已由 logged_op 记（含链路）；这里只投影，不重复记。
+        Err(_) => ApiError::handled(
+            StatusCode::BAD_GATEWAY,
+            codes::HUB_RESOLVE_FAILED,
+            "failed to resolve hub component",
         )
         .into_response(),
     }

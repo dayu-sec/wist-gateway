@@ -9,7 +9,7 @@ use orion_sec::{SecFileFmt, load_sec_dict, load_secfile_by};
 use orion_variate::vars::{EnvChecker, EnvDict, EnvEvaluable, ValueType};
 use serde::Deserialize;
 
-use super::{IpNet, sha256_hex};
+use super::{HubConfig, IpNet, sha256_hex};
 use wist_error::ConfigReason;
 
 const DEFAULT_CONFIG_PATH: &str = "wist-gateway.toml";
@@ -244,6 +244,13 @@ pub struct AdminConfig {
     pub knowledge_signing_public_key_file: Option<PathBuf>,
     /// 上面那个文件解析出的**裸公钥**（32 字节）。验签用它，省得每次重解 PEM。
     pub knowledge_signing_public_key: Option<Vec<u8>>,
+    /// 端点安全基线包的验签公钥**不来自配置文件**：由管理面录入，或由中心经 gwlinkd
+    /// 环回同步（`baseline_trust_anchor` 表）。未录入时导入被拒绝
+    /// （`baseline_signing_key_missing`），不影响网关启动。
+    ///
+    /// 是否允许网关在导入 baseline 包时按 manifest 的 `source=vendor` 拉取官方安装包
+    /// （Sysmon zip）并缓存到 content store。默认 `false`（EULA/网络策略由部署方显式开启）。
+    pub baseline_allow_vendor_installer_fetch: bool,
     /// 采集日志落盘的**单文件上限**（字节）：写满就轮转（见 [`crate::infra::LogRetention`]）。
     pub log_max_bytes: u64,
     /// 采集日志保留的历史分卷个数（`<file>.1` … `<file>.N`）。
@@ -271,6 +278,8 @@ pub struct AdminConfig {
     pub open_data_api_token_hash: Option<String>,
     /// `[light]` 段：随本栈集成的办公灯塔（`wist-light-ctrl`）内部只读面。
     pub light: LightConfig,
+    /// `[hub]` 段：wist-hub 软件源（安装包解析 + 稳定下载链接取件）。`None` = 未接入。
+    pub hub: Option<HubConfig>,
 }
 
 /// 明文令牌包装：只用于进程内出站调用（如网关 → 办公灯塔只读面）。
@@ -387,6 +396,9 @@ struct RawAdminConfig {
     investigations: RawInvestigationConfig,
     #[serde(default)]
     knowledge: RawKnowledgeConfig,
+    /// `[baseline]` 段：端点安全基线包的信任与 vendor 拉取配置（B2）。
+    #[serde(default)]
+    baseline: RawBaselineConfig,
     /// `[metrics]` 段：选择类 label 的推断注册表（`app` / `role` 的取值闭集）。
     #[serde(default)]
     metrics: RawMetricsConfig,
@@ -404,6 +416,25 @@ struct RawAdminConfig {
     /// `[light]` 段：随本栈集成的办公灯塔（`wist-light-ctrl`）内部只读面。
     #[serde(default)]
     light: RawLightConfig,
+    /// `[hub]` 段：wist-hub 软件源（`base_url` 与 `token` 成对出现）。
+    #[serde(default)]
+    hub: RawHubConfig,
+}
+
+/// `[hub]`：wist-hub 开放面 API（比照 wist-center 的 `[packages.hub]`）。
+///
+/// `base_url` 通常填 Hub「接口清单」页的只读调用基地址（`https://host` 或 `.../open/v1`）；
+/// 也接受控制台入口（`.../api`）。`token` 只用于服务端取数/下载，不回显、不进日志。
+#[derive(Debug, Default, Deserialize)]
+struct RawHubConfig {
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    ca_file: Option<String>,
+    #[serde(default)]
+    insecure_skip_tls_verify: Option<bool>,
 }
 
 /// `[light]`：办公灯塔内部只读面的出站配置。缺省 = 未集成（管理面读口回 503）。
@@ -487,6 +518,16 @@ struct RawKnowledgeConfig {
     /// 不放行的话升级网关后连旧包都录不进来。收紧成只认 `stable`，就把 `unknown` 去掉。
     #[serde(default)]
     allowed_maturity: Option<Vec<String>>,
+}
+
+/// `[baseline]` 段：端点安全基线包的 vendor 拉取配置（设计 §4.1）。
+///
+/// 验签公钥不在配置里：由管理面录入或中心同步（见 `baseline_trust_anchor` 表）。
+#[derive(Debug, Default, Deserialize)]
+struct RawBaselineConfig {
+    /// 是否允许按 manifest 的 `source=vendor` 拉取官方 Sysmon 安装包并缓存（默认 false）。
+    #[serde(default)]
+    allow_vendor_installer_fetch: Option<bool>,
 }
 
 /// `[ingest]` 段：数据面（warp-parse）**订阅端**的内部接入端点。
@@ -860,6 +901,8 @@ impl AdminConfig {
                 .allowed_maturity
                 .unwrap_or_else(default_knowledge_allowed_maturity),
         )?;
+        let baseline_allow_vendor_installer_fetch =
+            raw.baseline.allow_vendor_installer_fetch.unwrap_or(false);
         let plan_signing_key_file = normalize_optional(
             raw.plan_signing
                 .key_file
@@ -942,6 +985,7 @@ impl AdminConfig {
                 .transpose()?,
         )
         .map(|url| url.trim_end_matches('/').to_string());
+        let hub = normalize_hub_config(raw.hub, &env, config_dir)?;
         let trust_bundle = read_trust_bundle_file(config_dir, &raw.agent.trust_bundle_file, &env)?;
         // `[data_plane] work_dir` 既是管理面只读浏览的根，也是关键服务找 DSNAP 文件的基准，
         // 先算出来复用，不在结构体字面量里算两遍。
@@ -1111,6 +1155,7 @@ impl AdminConfig {
             knowledge_allowed_maturity,
             knowledge_signing_public_key_file,
             knowledge_signing_public_key,
+            baseline_allow_vendor_installer_fetch,
             metrics_labels: raw.agent.metrics_labels,
             metrics_registry_file: normalize_optional(
                 raw.metrics
@@ -1157,6 +1202,7 @@ impl AdminConfig {
                     .map(|_| RedactedToken::new(admin_api_token.clone())),
                 probe_records_url: light_probe_records_url,
             },
+            hub,
         })
     }
 
@@ -1456,6 +1502,30 @@ impl AdminConfig {
         self.knowledge_dir().join(package_id)
     }
 
+    /// 端点安全基线包的根目录：`<state>/baselines/`。
+    ///
+    /// 与知识库同一约定：放在 SQLite 库同目录（`state/`）下；每版一份目录留着，
+    /// 另有 `content/<sha256>` 内容寻址缓存供后续 agent `:content` 下载使用。
+    pub fn baseline_dir(&self) -> PathBuf {
+        let state_dir = self.sqlite_path.parent().unwrap_or(Path::new("."));
+        state_dir.join("baselines")
+    }
+
+    /// 某一个基线内容包的解包目录。
+    pub fn baseline_package_dir(&self, package_id: &str) -> PathBuf {
+        self.baseline_dir().join("packages").join(package_id)
+    }
+
+    /// 基线 artifact 内容寻址目录（`<state>/baselines/content/`）。
+    pub fn baseline_content_dir(&self) -> PathBuf {
+        self.baseline_dir().join("content")
+    }
+
+    /// 某个 sha256 的 artifact 文件路径。
+    pub fn baseline_content_path(&self, sha256_hex: &str) -> PathBuf {
+        self.baseline_content_dir().join(sha256_hex)
+    }
+
     /// 弱口令字典（独立字典库 `wist-weak-passwords`）的落盘目录：`<state>/weak-password-dictionary/`。
     ///
     /// 与知识库同一约定：放在 SQLite 库同目录下，随 `state/` 一起备份或清理；
@@ -1641,6 +1711,57 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// 归一化 `[hub]`：`base_url` 与 `token` 必须成对出现；只写一半直接报错，
+/// 避免「配了地址但没令牌」被静默当成未配置。语义与中心 `[packages.hub]` 同口径。
+fn normalize_hub_config(
+    raw: RawHubConfig,
+    env: &EnvDict,
+    config_dir: &Path,
+) -> Result<Option<HubConfig>, ConfigError> {
+    let base_url = normalize_optional(
+        raw.base_url
+            .as_deref()
+            .map(|value| expand(env, value))
+            .transpose()?,
+    );
+    let token = normalize_optional(
+        raw.token
+            .as_deref()
+            .map(|value| expand(env, value))
+            .transpose()?,
+    );
+    let ca_file = normalize_optional(
+        raw.ca_file
+            .as_deref()
+            .map(|value| expand(env, value))
+            .transpose()?,
+    )
+    .map(|path| absolutize_path(config_dir, Path::new(&path)));
+    let insecure_skip_tls_verify = raw.insecure_skip_tls_verify.unwrap_or(false);
+    let Some(url) = base_url else {
+        if token.is_some() {
+            return Err(config_validation(
+                "hub.base_url is required when hub.token is set",
+            ));
+        }
+        return Ok(None);
+    };
+    let url = crate::infra::normalize_hub_base_url(&url)
+        .map_err(|detail| config_validation(detail.replace("hub base_url", "hub.base_url")))?;
+    if insecure_skip_tls_verify && ca_file.is_some() {
+        return Err(config_validation(
+            "hub.ca_file and hub.insecure_skip_tls_verify are mutually exclusive",
+        ));
+    }
+    // token 可省：页面可按请求输入（不落配置/数据库）；配了则作为默认。
+    Ok(Some(HubConfig {
+        base_url: url,
+        token: token.unwrap_or_default(),
+        ca_file,
+        insecure_skip_tls_verify,
+    }))
 }
 
 fn absolutize_config_path(path: &Path) -> Result<PathBuf, ConfigError> {
@@ -2001,6 +2122,7 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
         knowledge_allowed_maturity: default_knowledge_allowed_maturity(),
         knowledge_signing_public_key_file: None,
         knowledge_signing_public_key: None,
+        baseline_allow_vendor_installer_fetch: false,
         metrics_labels: std::collections::BTreeMap::new(),
         metrics_registry_file: None,
         log_max_bytes: crate::infra::LogRetention::default().max_bytes,
@@ -2015,6 +2137,7 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
         plan_signer: None,
         open_data_api_token_hash: None,
         light: LightConfig::default(),
+        hub: None,
     }
 }
 
@@ -3661,6 +3784,82 @@ environment_id = "env-default"
         let cert_path = write_temp_file(&certificate.pem());
         let key_path = write_temp_file(&key.serialize_pem());
         (file_name(&cert_path), file_name(&key_path))
+    }
+
+    #[test]
+    fn hub_config_is_loaded_and_requires_base_url_and_token_together() {
+        // 缺省：未接入 Hub。
+        let path = write_temp_config(&config_with_purpose(""));
+        let config = AdminConfig::load_from_path(&path).expect("load config");
+        assert!(config.hub.is_none());
+
+        // base_url + token 成对 → 装载，并归一尾部斜杠 / 解析相对 ca_file。
+        let path = write_temp_config(&format!(
+            "[hub]\nbase_url = \"https://hub.example:19445/\"\ntoken = \"wcr_test\"\nca_file = \"ca/hub.pem\"\n\n{}",
+            config_with_purpose("")
+        ));
+        let config = AdminConfig::load_from_path(&path).expect("load config");
+        let hub = config.hub.expect("hub configured");
+        assert_eq!(hub.base_url, "https://hub.example:19445");
+        assert_eq!(hub.token, "wcr_test");
+        assert!(
+            hub.ca_file
+                .as_deref()
+                .is_some_and(|file| file.ends_with("ca/hub.pem")),
+            "ca_file should resolve relative to config dir: {:?}",
+            hub.ca_file
+        );
+        assert!(!hub.insecure_skip_tls_verify);
+
+        // 只有 base_url（token 留空提供给页面按请求输入）→ 装载成功，token 为空。
+        let path = write_temp_config(&format!(
+            "[hub]\nbase_url = \"https://hub.example/\"\n\n{}",
+            config_with_purpose("")
+        ));
+        let config = AdminConfig::load_from_path(&path).expect("base_url without token");
+        let hub = config.hub.expect("hub configured");
+        assert_eq!(hub.base_url, "https://hub.example");
+        assert!(hub.token.is_empty());
+
+        // 只写 token 没有 base_url → 拒启。
+        let path = write_temp_config(&format!(
+            "[hub]\ntoken = \"wcr_test\"\n\n{}",
+            config_with_purpose("")
+        ));
+        let err = AdminConfig::load_from_path(&path).expect_err("missing base_url");
+        assert!(err.to_string().contains("hub.base_url"), "{err}");
+
+        // ca_file 与 insecure_skip_tls_verify 互斥。
+        let path = write_temp_config(&format!(
+            "[hub]\nbase_url = \"https://hub.example\"\ntoken = \"wcr_test\"\nca_file = \"ca/hub.pem\"\ninsecure_skip_tls_verify = true\n\n{}",
+            config_with_purpose("")
+        ));
+        let err = AdminConfig::load_from_path(&path).expect_err("mutually exclusive");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
+
+        // base_url 带 query / fragment → 拒启。
+        let path = write_temp_config(&format!(
+            "[hub]\nbase_url = \"https://hub.example/?x=1\"\ntoken = \"wcr_test\"\n\n{}",
+            config_with_purpose("")
+        ));
+        let err = AdminConfig::load_from_path(&path).expect_err("query not allowed");
+        assert!(err.to_string().contains("hub.base_url"), "{err}");
+    }
+
+    #[test]
+    fn baseline_vendor_fetch_defaults_to_false_and_can_be_enabled() {
+        // 缺省：不拉取 vendor installer（现有部署不受影响）。
+        let path = write_temp_config(&config_with_purpose(""));
+        let config = AdminConfig::load_from_path(&path).expect("load config");
+        assert!(!config.baseline_allow_vendor_installer_fetch);
+
+        // 显式开启 → 装载成功。
+        let path = write_temp_config(&format!(
+            "[baseline]\nallow_vendor_installer_fetch = true\n\n{}",
+            config_with_purpose("")
+        ));
+        let config = AdminConfig::load_from_path(&path).expect("load config");
+        assert!(config.baseline_allow_vendor_installer_fetch);
     }
 
     fn file_name(path: &Path) -> String {

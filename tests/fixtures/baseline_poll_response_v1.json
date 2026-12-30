@@ -1,0 +1,33 @@
+{
+  "schema": "wist.agent_baselines/v1",
+  "api_version": "v1",
+  "kind": "baseline_poll",
+  "available": true,
+  "baselines": [
+    {
+      "id": "windows.sysmon",
+      "platform": "windows",
+      "version": "15.31+2026.12.1",
+      "recipe": "windows_sysmon",
+      "artifacts": [
+        {
+          "role": "installer",
+          "source": "vendor",
+          "sha256": "7f9a33d68973834b02f0b37409aaf46f1d0b69e5f2ea3b1b5006b48b9da8660c",
+          "size": 3652642
+        },
+        {
+          "role": "config",
+          "source": "package",
+          "sha256": "9526bbca124481b5a6dd570d6dc808cd4af76831bcfe9bf21e060d787ebe631b",
+          "size": 2232
+        }
+      ],
+      "requires": {
+        "tool": "sysmon",
+        "min_version": "15.0"
+      }
+    }
+  ],
+  "returned_at": "2026-12-30T00:00:00Z"
+}

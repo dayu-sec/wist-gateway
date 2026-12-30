@@ -48,6 +48,51 @@ mod agent_channel;
 mod facts;
 mod install;
 mod investigations;
+/// 录入接口的 Hub 覆盖项：请求优先、`[hub]` 配置兜底；错误一律 400。
+///
+/// 是否需要 Hub 看两件事：`source` 形如 Hub 稳定下载链接，或请求显式带了 `hub_base_url`。
+/// 需要但拼不出配置时区分 `hub_not_configured` 与 `hub_token_required`，避免落到普通读取通道
+/// 后只看到误导性的 404 / 502。
+pub(crate) fn request_hub_config(
+    state: &ApiState,
+    hub_base_url: Option<&str>,
+    hub_token: Option<&str>,
+    source: &str,
+) -> Result<Option<crate::infra::HubConfig>, ApiError> {
+    let configured = state.config.hub.as_ref();
+    let base_input = hub_base_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let token_input = hub_token.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(raw) = base_input
+        && let Err(detail) = crate::infra::normalize_hub_base_url(raw)
+    {
+        return Err(ApiError::bad_request(codes::HUB_BASE_URL_INVALID, detail));
+    }
+    let needs_hub = crate::infra::looks_like_hub_download_url(source) || base_input.is_some();
+    if !needs_hub {
+        return Ok(None);
+    }
+    match crate::infra::hub_config_for_request(configured, base_input, token_input) {
+        Ok(Some(hub)) => Ok(Some(hub)),
+        Ok(None) => {
+            let has_base = base_input.is_some() || configured.is_some();
+            if !has_base {
+                Err(ApiError::bad_request(
+                    codes::HUB_NOT_CONFIGURED,
+                    "hub source is not configured (missing [hub] base_url)",
+                ))
+            } else {
+                Err(ApiError::bad_request(
+                    codes::HUB_TOKEN_REQUIRED,
+                    "hub access token is required: pass `hub_token` in the request or configure [hub] token",
+                ))
+            }
+        }
+        Err(detail) => Err(ApiError::bad_request(codes::HUB_BASE_URL_INVALID, detail)),
+    }
+}
+
 /// 命令队列（只读）：agentd 待执行 / 执行中 / 已回执，含来源（中心下发 / 页面发起）。
 mod queue;
 mod response_grants;
@@ -91,6 +136,12 @@ mod data_plane;
 // 重新生成控制面代码时需回补本模块与下方路由。设计见
 // docs/design/knowledge-content-management.md §7。
 mod knowledge_ops;
+// NOTE(hand-added): 端点安全基线包的管理面（录入 / 历史 / 详情 / 激活回滚 / 生效视图）。
+// 设计见 wist-agentd docs/design/endpoint-security-baseline-design.md；
+// 重新生成控制面代码时需回补本模块与下方路由。
+mod baseline_ops;
+// NOTE(hand-added): 「安全基线包下发」通道（环回写入）。见 api/baseline_package.rs 说明。
+mod baseline_package;
 // NOTE(hand-added): 灰度发布计划（模型 Control.Rollout）：创建/列表/批准/推进/查看。
 // 计划是编排层，批准/推进时才物化成 OneShotWork；与 agent_ops 的 submit_work_result
 // 通过 reconcile_rollout_entry 回填条目。重新生成控制面代码时需回补本模块与下方路由。
@@ -201,7 +252,7 @@ pub mod wist_agentd_online_registration_interface;
 pub use wist_agentd_online_registration_interface::WistAgentdOnlineRegistrationInterface;
 
 use admin_ops::{
-    admin_resolve_cos_path, admin_resolve_github_release, classify_agent,
+    admin_resolve_cos_path, admin_resolve_github_release, admin_resolve_hub, classify_agent,
     clear_agent_discovery_snapshot, clear_discovery_snapshot_global, delete_agent,
     get_agent_runtime_status, grant_work, lift_agent_revocation, list_agent_install_packages,
     list_agent_revocations, list_agents, pause_work, request_agent_fact_refresh, resume_work,
@@ -211,6 +262,11 @@ use admin_ops::{
     view_agent_fact_refresh, view_agent_install_package, view_agent_install_policy,
     view_agent_purpose, view_agent_uplink, view_agent_work, view_discovery_policies,
     view_discovery_snapshot, view_purpose_coverage,
+};
+use baseline_ops::{
+    activate_baseline_package, list_baseline_packages, record_baseline_package,
+    record_baseline_trust_anchor, view_baseline_package, view_baseline_trust_anchor,
+    view_baselines,
 };
 use collection_settings::{update_collection_settings, view_collection_settings};
 use content_ops::view_content;
@@ -603,6 +659,16 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/gateway/knowledge-package",
             post(knowledge_package::receive_knowledge_package),
+        )
+        // NOTE(hand-added): 中心下发安全基线包（环回写入）。见 api/baseline_package.rs 说明。
+        .route(
+            "/api/v1/gateway/baseline-package",
+            post(baseline_package::receive_baseline_package),
+        )
+        // NOTE(hand-added): 中心同步安全基线验签公钥（环回写入）。
+        .route(
+            "/api/v1/gateway/baseline-trust-anchor",
+            post(baseline_package::receive_baseline_trust_anchor),
         )
         // NOTE(hand-added): 中心下发弱口令字典（独立字典库 `wist-weak-passwords`，环回写入）。
         // 见 api/weak_password_dictionary.rs 说明。
@@ -1053,6 +1119,25 @@ pub fn router_with_state(state: ApiState) -> Router {
             "/api/v1/admin/knowledge/locks:reconcile",
             post(reconcile_knowledge_locks),
         )
+        // NOTE(hand-added): 端点安全基线包的管理面（B2）。与知识库同一姿态：录入 ≠ 生效。
+        // 重新生成控制面代码时这几条路由与 `api/baseline_ops.rs` 都要保住。
+        .route("/api/v1/admin/baselines", get(view_baselines))
+        .route(
+            "/api/v1/admin/baselines/trust-anchor",
+            get(view_baseline_trust_anchor).post(record_baseline_trust_anchor),
+        )
+        .route(
+            "/api/v1/admin/baselines/packages",
+            get(list_baseline_packages).post(record_baseline_package),
+        )
+        .route(
+            "/api/v1/admin/baselines/packages/{package_id}",
+            get(view_baseline_package),
+        )
+        .route(
+            "/api/v1/admin/baselines/packages/{package_id}/activate",
+            post(activate_baseline_package),
+        )
         // NOTE(hand-added): 采集日志的查看（读本地落盘文件）。见 api/logs.rs 顶部说明。
         .route("/api/v1/admin/logs", get(view_agent_logs))
         // NOTE(hand-added): wist-agentd 安装包地址的读取/设置。已在 jumo 模型
@@ -1075,6 +1160,8 @@ pub fn router_with_state(state: ApiState) -> Router {
         )
         // 管理面：解析腾讯 COS 路径（按 bucket/组件/版本 展开三平台制品；与上面同形）。
         .route("/api/v1/admin/cos/resolve", post(admin_resolve_cos_path))
+        // 管理面：解析 wist-hub 组件/版本（下载地址 / sha256 / 平台，供录入页一键填充）
+        .route("/api/v1/admin/hub/resolve", post(admin_resolve_hub))
         // NOTE(hand-added): Agent 数据面上送地址的读取/设置。它是 `uplink:poll` 现算上送
         // 授权时的目标来源；未设置时授权只能是待命（没有目标，Agent 不采集日志也不上送数据面）。
         .route(

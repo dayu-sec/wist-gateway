@@ -246,6 +246,12 @@ pub const DEFAULT_AGENT_INSTALL_POLICY_SETTING_ID: &str = "default";
 /// 知识库生效指针的单例 id（`knowledge_active.setting_id`）。
 pub const DEFAULT_KNOWLEDGE_SETTING_ID: &str = "default";
 
+/// 基线生效指针的单例 id（`baseline_active.setting_id`）。
+pub const DEFAULT_BASELINE_SETTING_ID: &str = "default";
+
+/// 基线验签公钥的单例 id（`baseline_trust_anchor.anchor_id`）。
+pub const DEFAULT_BASELINE_TRUST_ANCHOR_ID: &str = "default";
+
 /// 单例设置行 id：gwlinkd 状态（心跳）只有一个生效值。
 pub const DEFAULT_GATEWAY_LINKD_STATUS_SETTING_ID: &str = "default";
 
@@ -760,6 +766,83 @@ pub struct StoredKnowledgeActivation {
     pub reason: String,
     pub requested_by: String,
     pub created_at: String,
+}
+
+/// 端点安全基线内容包（B2：设计与实施计划见 wist-agentd docs/design/endpoint-security-baseline-*）。
+///
+/// 与 [`StoredKnowledgePackage`] 同构，差别是 `manifest_json` 直接保存 baseline.json 全文，
+/// 后续 agent poll 直接从它取条目 / artifact。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredBaselinePackage {
+    /// 内容寻址键：`blp-<sha256 前 16 位>`；同一份包重复录入落同一行。
+    pub package_id: String,
+    /// 原始录入（`/abs/path` 或 `https://…`），只作留痕。
+    pub source: String,
+    /// 网关据自己缓存的那份字节算出的摘要，统一 `sha256:<64 hex>`。
+    pub package_sha256: String,
+    /// 包内 `baseline.json` 的 `package_version`（跟 wist-baseline `version.txt`）。
+    pub package_version: String,
+    /// `baseline.json` 完整 JSON 文本。
+    pub manifest_json: String,
+    /// 验签公钥指纹（baseline 强制验签）。
+    pub signed_by: String,
+    /// 网关自己存的那份**解包目录**路径。
+    pub cached_path: String,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+/// 基线**生效指针**（单例）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredBaselineActive {
+    pub package_id: String,
+    /// 单调递增的世代号：每次激活 +1。
+    pub generation: i64,
+    pub activated_by: String,
+    pub activated_at: String,
+}
+
+/// 切基线生效指针的参数。
+#[derive(Debug, Clone)]
+pub struct BaselineActivation<'a> {
+    pub package_id: &'a str,
+    /// `activate` | `rollback`。
+    pub reason: &'a str,
+    pub requested_by: &'a str,
+    pub created_at: &'a str,
+}
+
+/// 一条基线**切换留痕**（`baseline_activation_log`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredBaselineActivation {
+    pub from_package: Option<String>,
+    pub to_package: String,
+    pub generation: i64,
+    pub reason: String,
+    pub requested_by: String,
+    pub created_at: String,
+}
+
+/// 基线验签公钥（信任锚，单例）。
+///
+/// **不来自网关配置文件**：由管理面录入，或由中心经 gwlinkd 环回同步。
+/// 导入基线包时强制验签；没有这一行 → 拒绝导入（`baseline_signing_key_missing`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredBaselineTrustAnchor {
+    /// Ed25519 SPKI PEM（公开信息）。
+    pub public_key: String,
+    /// 裸公钥 sha256 前 16 位 hex。
+    pub fingerprint: String,
+    /// `admin` | `center`。
+    pub source: String,
+    /// 中心 origin（留痕）或人工备注。
+    pub source_ref: String,
+    pub added_by: String,
+    pub added_at: String,
 }
 /// 时序指标样本 DTO（历史在 VictoriaMetrics，库里只留最近值）。
 ///
@@ -2696,6 +2779,39 @@ pub trait Store: Send + Sync + fmt::Debug {
         &self,
         limit: u64,
     ) -> StoreResult<Vec<StoredKnowledgeActivation>>;
+
+    // ── 端点安全基线内容包（B2）──
+
+    async fn upsert_baseline_package(&self, package: &StoredBaselinePackage) -> StoreResult<()>;
+
+    async fn baseline_package(
+        &self,
+        package_id: &str,
+    ) -> StoreResult<Option<StoredBaselinePackage>>;
+
+    async fn list_baseline_packages(&self) -> StoreResult<Vec<StoredBaselinePackage>>;
+
+    async fn baseline_active(&self) -> StoreResult<Option<StoredBaselineActive>>;
+
+    /// 切基线生效指针：`generation` 在上一次基础上 +1，并写一条审计，**单事务**。
+    async fn activate_baseline(
+        &self,
+        activation: &BaselineActivation<'_>,
+    ) -> StoreResult<StoredBaselineActive>;
+
+    async fn list_baseline_activations(
+        &self,
+        limit: u64,
+    ) -> StoreResult<Vec<StoredBaselineActivation>>;
+
+    /// 基线验签公钥（单例；`None` = 还没录入/同步过，导入会被拒绝）。
+    async fn baseline_trust_anchor(&self) -> StoreResult<Option<StoredBaselineTrustAnchor>>;
+
+    /// 录入 / 轮换基线验签公钥（覆盖单例行）。
+    async fn upsert_baseline_trust_anchor(
+        &self,
+        anchor: &StoredBaselineTrustAnchor,
+    ) -> StoreResult<()>;
 
     /// **谁还锁在旧版目录**：按 `catalog_version` 分组统计常驻工作数（设计 §8.3）。
     ///

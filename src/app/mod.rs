@@ -28,6 +28,11 @@ pub mod discovery_policy;
 // 管理面登记生效包，运行时切换）。重生成控制面代码时需回补本模块。
 pub mod knowledge;
 
+// NOTE(hand-added): 端点安全基线内容包（B2：录入/验签/校验/存储/激活）。
+// 设计见 wist-agentd docs/design/endpoint-security-baseline-design.md；
+// 重新生成控制面代码时需回补本模块。
+pub mod baseline;
+
 /// 导出器运行参数表（知识库 `exporters.toml`）：二进制搜索目录 + 周期 / 超时。
 ///
 /// 与 `discovery_policy` 同一姿态：**结构 + 校验在网关，值在知识库**；
