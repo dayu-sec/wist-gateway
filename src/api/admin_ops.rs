@@ -966,8 +966,8 @@ pub(crate) async fn grant_standing_work_as(
         }
     };
     // `ApplicationLog` 的特殊之处不在入口，而在**物化方式**：它没有知识库单元，
-    // 单元来自「这台机器的自定义采集目录」。授权入口与其它面**完全一样**（标准受权流），
-    // 只是目录/后缀仍然是网关侧配置（`/custom-log-sources`）—— 配置 ≠ 授权。
+    // 单元来自「这台机器的自定义采集目录」。配置即授权：目录配置变更会同步刷新
+    // 常驻工作；标准授权入口仍可显式刷新/恢复该面工作。
     // 具体分支在 `spec_result` 处（不进模板展开）。
     let classification = match state.store.get_agent_classification(agent_id).await {
         Ok(classification) => classification,
@@ -1036,7 +1036,23 @@ pub(crate) async fn grant_standing_work_as(
         return rejection_response(rejection);
     }
     let existing = match state.store.list_standing_work(agent_id).await {
-        Ok(works) => works.into_iter().find(|work| work.family == family),
+        Ok(works) => {
+            if family == crate::app::work::APPLICATION_METRICS_FAMILY {
+                // 旧版本写过 `CustomMetrics`：重新授权时优先复用新面名，
+                // 否则接管旧工作（保住 work_id，落库时把 family 迁到新面名）。
+                works
+                    .iter()
+                    .find(|work| work.family == crate::app::work::APPLICATION_METRICS_FAMILY)
+                    .cloned()
+                    .or_else(|| {
+                        works.into_iter().find(|work| {
+                            super::file_metric_sources::is_file_metrics_family(&work.family)
+                        })
+                    })
+            } else {
+                works.into_iter().find(|work| work.family == family)
+            }
+        }
         Err(err) => {
             return ApiError::internal(
                 codes::STANDING_WORK_UNAVAILABLE,
@@ -1108,23 +1124,66 @@ pub(crate) async fn grant_standing_work_as(
         sensitivity,
     };
     // D8：来源统一按面的 origins 管线处理（curated + host_config 合并选中）。
-    let custom_log_sources =
-        if content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG) {
-            match state.store.list_agent_custom_log_sources(agent_id).await {
-                Ok(sources) => sources,
-                Err(err) => {
-                    return ApiError::internal(
-                        codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
-                        "failed to load custom log sources",
-                        err,
-                    )
-                    .into_response();
-                }
+    // 自定义日志目录只属于 `ApplicationLog`；指标面走 `file-metric-sources`。
+    let custom_log_sources = if family == wist_contracts::work::CUSTOM_LOG_FAMILY
+        && content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
+    {
+        match state.store.list_agent_custom_log_sources(agent_id).await {
+            Ok(sources) => sources,
+            Err(err) => {
+                return ApiError::internal(
+                    codes::CUSTOM_LOG_SOURCE_UNAVAILABLE,
+                    "failed to load custom log sources",
+                    err,
+                )
+                .into_response();
             }
+        }
+    } else {
+        Vec::new()
+    };
+    let file_metric_sources = if family == crate::app::work::APPLICATION_METRICS_FAMILY {
+        match super::file_metric_sources::load_work(state, agent_id).await {
+            Ok(work) => work
+                .map(|work| super::file_metric_sources::parse_sources(&work.spec))
+                .unwrap_or_default(),
+            Err(err) => {
+                return ApiError::internal(
+                    codes::STANDING_WORK_UNAVAILABLE,
+                    "failed to load file metric sources",
+                    err,
+                )
+                .into_response();
+            }
+        }
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let host_configured = if family == crate::app::work::APPLICATION_METRICS_FAMILY {
+        !file_metric_sources.is_empty()
+    } else {
+        content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
+            && !custom_log_sources.is_empty()
+    };
+    let spec_result = if family == crate::app::work::APPLICATION_METRICS_FAMILY {
+        if !requested_spec.is_empty() {
+            return ApiError::bad_request(
+                codes::WORK_SPEC_UNDERIVABLE,
+                format!("{family} 不支持手写 spec：指标来源由指标采集配置驱动"),
+            )
+            .into_response();
+        }
+        if file_metric_sources.is_empty() {
+            Err(work_rules::WorkRejection::Conflict(format!(
+                "{family} 还没有指标来源：先在「指标采集」页配置至少一条 \
+                 （PUT /api/v1/admin/agents/{{agent_id}}/file-metric-sources/{{source_id}}）再授权"
+            )))
         } else {
-            Vec::new()
-        };
-    let spec_result = if requested_spec.is_empty() {
+            super::file_metric_sources::build_spec(&file_metric_sources)
+                .map(|spec| (spec, content.catalog_version))
+                .map_err(work_rules::WorkRejection::Conflict)
+        }
+    } else if requested_spec.is_empty() {
         // 与预检**同一份**事实（已在上面取好）：摘要 + 路径维度被本机实测覆盖。
         work_rules::derive_spec_with_origins(
             content,
@@ -1187,9 +1246,7 @@ pub(crate) async fn grant_standing_work_as(
     };
     let spec_origin = if !requested_spec.is_empty() {
         wist_contracts::work::spec_origin::MANUAL
-    } else if content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
-        && !custom_log_sources.is_empty()
-    {
+    } else if host_configured {
         wist_contracts::work::spec_origin::HOST_CONFIG
     } else {
         wist_contracts::work::spec_origin::CURATED
@@ -1197,9 +1254,7 @@ pub(crate) async fn grant_standing_work_as(
     .to_string();
     let mode = if !requested_spec.is_empty() {
         "manual"
-    } else if content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
-        && !custom_log_sources.is_empty()
-    {
+    } else if host_configured {
         "derived"
     } else {
         "template"

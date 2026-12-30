@@ -20803,7 +20803,7 @@ async fn a_custom_log_directory_becomes_application_log_work() {
         "{body}"
     );
 
-    // 2) 配目录：配置 ≠ 授权 —— 只落库，不派活。
+    // 2) 配目录：配置即授权 —— 写入即同步物化常驻工作。
     let response = send_admin(
         &env,
         "PUT",
@@ -20817,35 +20817,8 @@ async fn a_custom_log_directory_becomes_application_log_work() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(body["work_status"], "not_granted", "{body}");
-    assert!(
-        env.store
-            .list_standing_work("agent-node-a")
-            .await
-            .unwrap()
-            .iter()
-            .all(|work| work.family != "ApplicationLog"),
-        "配置本身不应当产生常驻工作"
-    );
+    assert_eq!(body["work_status"], "active", "{body}");
 
-    // 列表把配置与 roots 一并给出；未授权时工作状态是 none。
-    let response = send_admin(&env, "GET", uri, None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let view: serde_json::Value = decode_json_response(response).await;
-    assert_eq!(view["work_status"], "none", "{view}");
-    assert!(view["allowed_source_roots"].as_array().is_some(), "{view}");
-    assert_eq!(view["sources"].as_array().map(Vec::len), Some(1), "{view}");
-    assert_eq!(view["sources"][0]["source_id"], "myproj");
-    assert_eq!(view["sources"][0]["dir"], "/data/logs/myproj");
-    assert_eq!(view["sources"][0]["suffixes"][0], "log");
-
-    // 3) 标准受权：按这台机器的配置物化常驻工作。
-    let response = grant_work(
-        &env,
-        serde_json::json!({ "work_kind": "Standing", "family": "ApplicationLog" }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
     let works = env.store.list_standing_work("agent-node-a").await.unwrap();
     let work = works
         .iter()
@@ -20875,6 +20848,34 @@ async fn a_custom_log_directory_becomes_application_log_work() {
     assert_eq!(
         spec.units[0].sources[0].suffixes,
         vec!["log".to_string(), ".txt".to_string()]
+    );
+
+    // 列表把配置、roots 与同步后的工作状态一并给出。
+    let response = send_admin(&env, "GET", uri, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(view["work_status"], "active", "{view}");
+    assert!(view["allowed_source_roots"].as_array().is_some(), "{view}");
+    assert_eq!(view["sources"].as_array().map(Vec::len), Some(1), "{view}");
+    assert_eq!(view["sources"][0]["source_id"], "myproj");
+    assert_eq!(view["sources"][0]["dir"], "/data/logs/myproj");
+    assert_eq!(view["sources"][0]["suffixes"][0], "log");
+
+    // 3) 标准授权入口仍然可用：配置已授权时重复授权不另起工作。
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "ApplicationLog" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    assert_eq!(
+        works
+            .iter()
+            .filter(|work| work.family == "ApplicationLog" && work.status == "active")
+            .count(),
+        1,
+        "同一面只能有一条工作"
     );
 
     // 4) 已授权时改配置 → 刷新下发内容（不是另起一份工作）。
@@ -20982,6 +20983,270 @@ async fn a_custom_log_source_gets_a_server_derived_id() {
         );
         assert!(suffix.len() <= 64, "{suffix}");
     }
+}
+
+#[tokio::test]
+async fn file_metric_sources_use_the_application_metrics_family() {
+    let mut env = TestEnv::new().await;
+    env.config.content_catalog_file = Some(crate::test_support::knowledge_file("catalog.toml"));
+    env.config.content_packs_file = Some(crate::test_support::knowledge_file("packs.toml"));
+    env.config.content_templates_file = Some(crate::test_support::knowledge_file("templates.toml"));
+    enroll_agent_credential(&env).await;
+    let response = post_facts(
+        &env,
+        &fact_report_for("agent-node-a", "node-a", "linux", "x86_64", &[]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let uri = "/api/v1/admin/agents/agent-node-a/file-metric-sources";
+
+    // 1) 写来源 = 配置即授权，物化成 ApplicationMetrics 面的常驻工作。
+    let response = send_admin(
+        &env,
+        "PUT",
+        &format!("{uri}/wparse"),
+        Some(serde_json::json!({
+            "path": "/data/metrics/monitor.jsonl",
+            "interval": "15s",
+            "label_fields": ["sink_group"]
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["work_status"], "active", "{body}");
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    let work = works
+        .iter()
+        .find(|work| work.family == "ApplicationMetrics")
+        .expect("ApplicationMetrics work");
+    assert_eq!(work.status, "active");
+    assert_eq!(work.grant_origin, "admin");
+    assert_eq!(work.spec_origin, "host_config");
+    let spec = wist_contracts::work::WorkSpec::parse_any(&work.spec).expect("spec");
+    assert_eq!(spec.units.len(), 1);
+    assert_eq!(spec.units[0].unit_id, "file-metrics-wparse");
+
+    // 预检也要看到这个面与它按主机配置的单元（与授权同源）。
+    let preflight = get_preflight(&env, "agent-node-a").await;
+    let family = preflight["families"]
+        .as_array()
+        .and_then(|families| {
+            families
+                .iter()
+                .find(|family| family["family"] == "ApplicationMetrics")
+        })
+        .expect("ApplicationMetrics preflight family");
+    assert_eq!(family["state"], "grantable", "{preflight}");
+    assert_eq!(family["selected_units"][0], "file-metrics-wparse");
+    let unit = family["units"]
+        .as_array()
+        .and_then(|units| {
+            units
+                .iter()
+                .find(|unit| unit["unit_id"] == "file-metrics-wparse")
+        })
+        .expect("ApplicationMetrics unit");
+    assert_eq!(unit["origin"], "host_config");
+    assert_eq!(unit["result"], "selected");
+
+    // 2) 标准授权入口仍可用：复用同一条 ApplicationMetrics 工作，不另起一条。
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "ApplicationMetrics" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    let active: Vec<_> = works
+        .iter()
+        .filter(|work| work.family == "ApplicationMetrics" && work.status == "active")
+        .collect();
+    assert_eq!(active.len(), 1, "同一面只能有一条工作");
+    assert_eq!(active[0].work_id, work.work_id);
+    let basis = env
+        .store
+        .get_standing_work_basis(&active[0].work_id)
+        .await
+        .expect("basis")
+        .expect("selection basis recorded");
+    assert_eq!(basis.mode, "derived");
+    assert_eq!(
+        basis.selected_units,
+        vec!["file-metrics-wparse".to_string()]
+    );
+    assert_eq!(basis.selected_unit_origins.len(), 1);
+    assert_eq!(basis.selected_unit_origins[0].origin, "host_config");
+
+    // 3) 多条来源共存：按来源拆单元；删其中一条不撤销工作。
+    let response = send_admin(
+        &env,
+        "PUT",
+        &format!("{uri}/extra"),
+        Some(serde_json::json!({ "path": "/data/metrics/extra.jsonl" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    let work = works
+        .iter()
+        .find(|work| work.family == "ApplicationMetrics")
+        .expect("ApplicationMetrics work");
+    let spec = wist_contracts::work::WorkSpec::parse_any(&work.spec).expect("spec");
+    assert_eq!(spec.units.len(), 2);
+    assert!(
+        spec.units
+            .iter()
+            .any(|unit| unit.unit_id == "file-metrics-extra")
+    );
+    let response = send_admin(&env, "DELETE", &format!("{uri}/wparse"), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["work_status"], "active", "{body}");
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    let work = works
+        .iter()
+        .find(|work| work.family == "ApplicationMetrics")
+        .expect("ApplicationMetrics work");
+    let spec = wist_contracts::work::WorkSpec::parse_any(&work.spec).expect("spec");
+    assert_eq!(spec.units.len(), 1);
+    assert_eq!(spec.units[0].unit_id, "file-metrics-extra");
+
+    // 4) 删掉最后一条：工作转 revoked；再手工授权 409 并指向指标采集接口。
+    let response = send_admin(&env, "DELETE", &format!("{uri}/extra"), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["work_status"], "revoked", "{body}");
+    let response = grant_work(
+        &env,
+        serde_json::json!({ "work_kind": "Standing", "family": "ApplicationMetrics" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("file-metric-sources")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_legacy_custom_metrics_work_is_migrated_to_application_metrics() {
+    let env = TestEnv::new().await;
+    enroll_agent_credential(&env).await;
+    let source = wist_contracts::work::FileMetricsSource {
+        path: "/data/metrics/monitor.jsonl".to_string(),
+        interval: "15s".to_string(),
+        format: "jsonl".to_string(),
+        name_field: "__name__".to_string(),
+        value_field: "values".to_string(),
+        timestamp_field: Some("ts".to_string()),
+        label_fields: Vec::new(),
+        startup_position: "tail".to_string(),
+    };
+    let mut sources = std::collections::BTreeMap::new();
+    sources.insert("wparse".to_string(), source);
+    let spec = super::file_metric_sources::build_spec(&sources).expect("spec");
+    let legacy = crate::infra::StandingWork {
+        work_id: "work-agent-node-a-CustomMetrics".to_string(),
+        agent_id: "agent-node-a".to_string(),
+        family: "CustomMetrics".to_string(),
+        spec,
+        catalog_version: 0,
+        plan_version: 1,
+        effective_from: "2026-01-01T00:00:00Z".to_string(),
+        status: "active".to_string(),
+        grant_origin: "admin".to_string(),
+        spec_origin: "manual".to_string(),
+        updated_by: "admin".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    env.store.save_standing_work(&legacy).await.unwrap();
+    let uri = "/api/v1/admin/agents/agent-node-a/file-metric-sources";
+    let response = send_admin(
+        &env,
+        "PUT",
+        &format!("{uri}/extra"),
+        Some(serde_json::json!({ "path": "/data/metrics/extra.jsonl" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    assert!(
+        works
+            .iter()
+            .all(|work| work.family != "CustomMetrics" || work.status == "revoked"),
+        "旧 CustomMetrics 工作不能继续 active 下发"
+    );
+    let work = works
+        .iter()
+        .find(|work| work.family == "ApplicationMetrics")
+        .expect("migrated work");
+    assert_eq!(work.work_id, legacy.work_id);
+    assert_eq!(work.status, "active");
+}
+
+#[tokio::test]
+async fn a_duplicate_legacy_file_metric_work_is_retired_on_write() {
+    let env = TestEnv::new().await;
+    enroll_agent_credential(&env).await;
+    let source = wist_contracts::work::FileMetricsSource {
+        path: "/data/metrics/monitor.jsonl".to_string(),
+        interval: "15s".to_string(),
+        format: "jsonl".to_string(),
+        name_field: "__name__".to_string(),
+        value_field: "values".to_string(),
+        timestamp_field: Some("ts".to_string()),
+        label_fields: Vec::new(),
+        startup_position: "tail".to_string(),
+    };
+    let mut sources = std::collections::BTreeMap::new();
+    sources.insert("wparse".to_string(), source);
+    let spec = super::file_metric_sources::build_spec(&sources).expect("spec");
+    let base = crate::infra::StandingWork {
+        work_id: "work-agent-node-a-ApplicationMetrics".to_string(),
+        agent_id: "agent-node-a".to_string(),
+        family: "ApplicationMetrics".to_string(),
+        spec: spec.clone(),
+        catalog_version: 0,
+        plan_version: 1,
+        effective_from: "2026-01-01T00:00:00Z".to_string(),
+        status: "active".to_string(),
+        grant_origin: "admin".to_string(),
+        spec_origin: "host_config".to_string(),
+        updated_by: "admin".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    env.store.save_standing_work(&base).await.unwrap();
+    let legacy = crate::infra::StandingWork {
+        work_id: "work-agent-node-a-CustomMetrics".to_string(),
+        family: "CustomMetrics".to_string(),
+        ..base.clone()
+    };
+    env.store.save_standing_work(&legacy).await.unwrap();
+    let uri = "/api/v1/admin/agents/agent-node-a/file-metric-sources";
+    let response = send_admin(
+        &env,
+        "PUT",
+        &format!("{uri}/extra"),
+        Some(serde_json::json!({ "path": "/data/metrics/extra.jsonl" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let works = env.store.list_standing_work("agent-node-a").await.unwrap();
+    let legacy = works
+        .iter()
+        .find(|work| work.work_id == "work-agent-node-a-CustomMetrics")
+        .expect("legacy work stays for trace");
+    assert_eq!(legacy.status, "revoked", "重复的旧工作要被撤回");
+    let active: Vec<_> = works
+        .iter()
+        .filter(|work| work.family == "ApplicationMetrics" && work.status == "active")
+        .collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].work_id, base.work_id);
 }
 
 #[tokio::test]
@@ -30270,6 +30535,61 @@ async fn knowledge_lock_reconcile_reports_custom_log_family_without_sources() {
         .expect("work row");
     assert_eq!(still.catalog_version, 0);
     assert_eq!(still.spec, r#"{"units":[]}"#);
+}
+
+/// 自定义指标来源（`ApplicationMetrics` 与旧 `CustomMetrics`）不在知识库目录里：
+/// 目录重算不得把它们当作“采集面已下线”而列出/撤回。
+#[tokio::test]
+async fn knowledge_lock_reconcile_skips_file_metric_sources() {
+    let env = TestEnv::new().await;
+    let _ = a_classified_macos_agent(&env).await;
+    for (work_id, family) in [
+        ("work-agent-node-a-ApplicationMetrics", "ApplicationMetrics"),
+        ("work-agent-node-a-CustomMetrics", "CustomMetrics"),
+    ] {
+        let work = wist_contracts::work::StandingWork {
+            work_id: work_id.to_string(),
+            agent_id: "agent-node-a".to_string(),
+            family: family.to_string(),
+            spec: r#"{"units":[]}"#.to_string(),
+            catalog_version: 0,
+            plan_version: 1,
+            effective_from: "2026-01-01T00:00:00Z".to_string(),
+            status: "active".to_string(),
+            grant_origin: "admin".to_string(),
+            spec_origin: "host_config".to_string(),
+            updated_by: "admin".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        env.store
+            .save_standing_work(&work)
+            .await
+            .expect("seed work");
+    }
+
+    let response = post_lock_reconcile(
+        &env,
+        &serde_json::json!({ "dry_run": false, "allow_expand": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["total"], 0, "{body}");
+    assert_eq!(body["applied"], 0, "{body}");
+    assert_eq!(body["failed"], 0, "{body}");
+    for work_id in [
+        "work-agent-node-a-ApplicationMetrics",
+        "work-agent-node-a-CustomMetrics",
+    ] {
+        let work = env
+            .store
+            .get_standing_work(work_id)
+            .await
+            .expect("read work")
+            .expect("work row");
+        assert_eq!(work.status, "active");
+        assert_eq!(work.catalog_version, 0);
+    }
 }
 
 /// 管理面鉴权：没有 admin bearer 不能触发对齐。

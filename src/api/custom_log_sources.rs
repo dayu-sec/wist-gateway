@@ -17,10 +17,9 @@
 //!    要采 roots 外的东西是**策略级变更**（改网关配置），不是单机例外。
 //! 2. **能力不齐就不落库**：旧 agentd 不认识 `suffixes` 会把整份 spec 当未知字段拒收；
 //!    写入时先按这台 agent 自报的能力判一次，缺能力就 409 并点名，而不是存下来等派活失败。
-//! 3. **配置 ≠ 授权**：配置只决定“采哪里、哪些算日志”，不自动派活；
-//!    授权走标准入口（`family = ApplicationLog`），授权时按配置物化常驻工作
-//!    （`unit_id = application-log-<source_id>`）。未授权时配置只落库；已授权时配置变更
-//!    同步刷新下发内容，最后一条删掉时工作转 `revoked`。
+//! 3. **配置即授权**：写入/删除配置会同步物化 `ApplicationLog` 面的常驻工作
+//!    （`unit_id = application-log-<source_id>`），配置变更同步刷新下发内容；
+//!    最后一条删掉且没有策展单元时工作转 `revoked`。
 //!
 //! 目录/后缀/读法的形状判据与知识库装载期、agentd 本机校验**共用契约里那一份**
 //! （`wist_contracts::work`），避免出现「页面能填、agentd 不认」。
@@ -481,60 +480,22 @@ async fn upsert_custom_log_source(
         .filter(|existing| existing.source_id != source.source_id)
         .chain(std::iter::once(source.clone()))
         .collect();
-    let granted = matches!(
-        custom_log_work(state, agent_id).await,
-        Ok(Some(ref work)) if work.status == "active"
-    );
-    let sensitivity_snapshot = match state.sensitivity_snapshot().await {
-        Ok(snapshot) => snapshot,
-        Err(err) => {
-            return ApiError::internal(
-                codes::COLLECTION_SENSITIVITY_OVERRIDE_UNAVAILABLE,
-                "failed to load sensitivity tenant overrides",
-                err,
-            )
-            .into_response();
+    // 配置即授权：按 D8 合并 curated + host_config（Windows curated 单元不能被配置刷新丢掉）；
+    // 无内容/事实时退化为按 host_config 物化。
+    let plan = match derive_merged_application_log_spec(state, agent_id, &prospective).await {
+        Ok(plan) => plan,
+        Err(message) => {
+            return ApiError::conflict(codes::CUSTOM_LOG_SOURCE_UNSUPPORTED, message)
+                .into_response();
         }
     };
-    // 已授权：按 D8 合并 curated + host_config（Windows curated 单元不能被配置刷新丢掉）。
-    // 未授权：只验证配置可物化（写入校验）。
-    let spec = if granted {
-        match derive_merged_application_log_spec(state, agent_id, &prospective).await {
-            Ok(Some(spec)) => spec,
-            Ok(None) => {
-                return ApiError::conflict(
-                    codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
-                    "no collectable custom log source after applying this change",
-                )
-                .into_response();
-            }
-            Err(message) => {
-                return ApiError::conflict(codes::CUSTOM_LOG_SOURCE_UNSUPPORTED, message)
-                    .into_response();
-            }
-        }
-    } else {
-        match work_rules::materialize_custom_log_spec(
-            &prospective,
-            capabilities.as_ref(),
-            sensitivity_snapshot.resolver(),
-        ) {
-            Ok(Some(spec)) => spec,
-            Ok(None) => {
-                return ApiError::conflict(
-                    codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
-                    "no collectable custom log source after applying this change",
-                )
-                .into_response();
-            }
-            Err(rejection) => {
-                return ApiError::conflict(
-                    codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
-                    rejection.message().to_string(),
-                )
-                .into_response();
-            }
-        }
+    let selection_basis = plan.selection_basis;
+    let Some(spec) = plan.spec else {
+        return ApiError::conflict(
+            codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
+            "no collectable custom log source after applying this change",
+        )
+        .into_response();
     };
 
     if let Err(err) = state.store.upsert_agent_custom_log_source(&source).await {
@@ -545,19 +506,17 @@ async fn upsert_custom_log_source(
         )
         .into_response();
     }
-    // **配置 ≠ 授权**：只有这一面已经被授权（存在 active 常驻工作）时才刷新下发内容。
-    // 未授权 / 已撤销时只落配置；授权由标准入口
-    // （`POST /api/v1/admin/agents/{agent_id}/work`，`family = ApplicationLog`）按配置物化。
-    if granted {
-        // 写工作失败 → 回滚这条配置，别让“保存成功”与“其实没下发”并存。
-        if let Err(response) = save_custom_log_work(state, agent_id, Some(spec)).await {
-            rollback_custom_log_source(state, agent_id, &source.source_id, previous.as_ref()).await;
-            return response;
-        }
+    // 配置即授权：写入后立刻同步该面的常驻工作。
+    // 写工作失败 → 回滚这条配置，别让“保存成功”与“其实没下发”并存。
+    if let Err(response) =
+        save_custom_log_work(state, agent_id, Some(spec), selection_basis.as_ref()).await
+    {
+        rollback_custom_log_source(state, agent_id, &source.source_id, previous.as_ref()).await;
+        return response;
     }
     Json(serde_json::json!({
         "source": CustomLogSourceView::new(&source, capabilities.as_ref()),
-        "work_status": if granted { "active" } else { "not_granted" },
+        "work_status": "active",
     }))
     .into_response()
 }
@@ -612,52 +571,13 @@ pub async fn delete_custom_log_source(
         .filter(|existing| existing.source_id != source_id)
         .collect();
     // 同样先物化再删：剩余来源承接不了时返回 409，而不是删完才发现工作没法写。
-    // 已授权时按 D8 合并 curated + host_config：删掉最后一条自定义目录时，Windows 的
+    // 按 D8 合并 curated + host_config：删掉最后一条自定义目录时，Windows 的
     // curated 单元仍在，工作不该被撤销；合并后确实一个单元都没有才转 `revoked`。
-    // 未授权时只校验剩余配置仍可物化。
-    let sensitivity_snapshot = match state.sensitivity_snapshot().await {
-        Ok(snapshot) => snapshot,
-        Err(err) => {
-            return ApiError::internal(
-                codes::COLLECTION_SENSITIVITY_OVERRIDE_UNAVAILABLE,
-                "failed to load sensitivity tenant overrides",
-                err,
-            )
-            .into_response();
-        }
-    };
-    let granted = matches!(
-        custom_log_work(&state, &agent_id).await,
-        Ok(Some(ref work)) if work.status == "active"
-    );
-    let spec = if granted {
-        match derive_merged_application_log_spec(&state, &agent_id, &prospective).await {
-            Ok(spec) => spec,
-            Err(message) => {
-                return ApiError::conflict(codes::CUSTOM_LOG_SOURCE_UNSUPPORTED, message)
-                    .into_response();
-            }
-        }
-    } else if prospective.is_empty() {
-        None
-    } else {
-        let capabilities = match load_capabilities(&state, &agent_id).await {
-            Ok(capabilities) => capabilities,
-            Err(response) => return response,
-        };
-        match work_rules::materialize_custom_log_spec(
-            &prospective,
-            capabilities.as_ref(),
-            sensitivity_snapshot.resolver(),
-        ) {
-            Ok(spec) => spec,
-            Err(rejection) => {
-                return ApiError::conflict(
-                    codes::CUSTOM_LOG_SOURCE_UNSUPPORTED,
-                    rejection.message().to_string(),
-                )
+    let plan = match derive_merged_application_log_spec(&state, &agent_id, &prospective).await {
+        Ok(plan) => plan,
+        Err(message) => {
+            return ApiError::conflict(codes::CUSTOM_LOG_SOURCE_UNSUPPORTED, message)
                 .into_response();
-            }
         }
     };
 
@@ -683,7 +603,13 @@ pub async fn delete_custom_log_source(
             .into_response();
         }
     }
-    if let Err(response) = save_custom_log_work(&state, &agent_id, spec).await {
+    let CustomLogWorkPlan {
+        spec,
+        selection_basis,
+    } = plan;
+    if let Err(response) =
+        save_custom_log_work(&state, &agent_id, spec, selection_basis.as_ref()).await
+    {
         rollback_custom_log_source(&state, &agent_id, &source_id, Some(&previous)).await;
         return response;
     }
@@ -702,24 +628,64 @@ pub async fn delete_custom_log_source(
     .into_response()
 }
 
-/// 已授权时按 D8 合并派生 `ApplicationLog` 的 spec（curated + host_config）。
+/// 合并派生出来的期望工作。
+///
+/// `spec = None` 表示合并后一个单元也裁不出来（没有 curated 单元且自定义来源已清空），
+/// 调用方据此撤销常驻工作。
+struct CustomLogWorkPlan {
+    spec: Option<String>,
+    /// 知识库与事实可用时一并派生的选中依据；退化到 host_config 物化时为空。
+    selection_basis: Option<wist_contracts::work::SelectionBasis>,
+}
+
+/// 无内容/无事实时的退化路径：只按 `host_config` 物化，不产生选中依据。
+async fn materialize_host_config_plan(
+    state: &ApiState,
+    agent_id: &str,
+    prospective: &[StoredCustomLogSource],
+) -> Result<CustomLogWorkPlan, String> {
+    if prospective.is_empty() {
+        return Ok(CustomLogWorkPlan {
+            spec: None,
+            selection_basis: None,
+        });
+    }
+    let capabilities = state
+        .store
+        .get_agent(agent_id)
+        .await
+        .map_err(|err| format!("读取 Agent 登记失败：{err}"))?
+        .and_then(|agent| agent.logs_capabilities);
+    let sensitivity_snapshot = state
+        .sensitivity_snapshot()
+        .await
+        .map_err(|err| format!("读取敏感度租户覆盖失败：{err}"))?;
+    match work_rules::materialize_custom_log_spec(
+        prospective,
+        capabilities.as_ref(),
+        sensitivity_snapshot.resolver(),
+    ) {
+        Ok(spec) => Ok(CustomLogWorkPlan {
+            spec,
+            selection_basis: None,
+        }),
+        Err(rejection) => Err(rejection.message().to_string()),
+    }
+}
+
+/// 按 D8 合并派生 `ApplicationLog` 的 spec（curated + host_config）。
 ///
 /// 与 `agent_ops::derive_agent_family_specs` / `admin_ops::grant_standing_work_as`
 /// 同源取数；区别只在于自定义来源用**待落库的 `prospective` 集合**，让写库前就能验证
 /// 「改完还能不能物化」，失败时状态尚未变更。
-///
-/// `Ok(None)` 表示合并后一个单元也裁不出来（没有 curated 单元且自定义来源已清空），
-/// 调用方据此撤销常驻工作。
 async fn derive_merged_application_log_spec(
     state: &ApiState,
     agent_id: &str,
     prospective: &[StoredCustomLogSource],
-) -> Result<Option<String>, String> {
+) -> Result<CustomLogWorkPlan, String> {
     let knowledge = state.knowledge();
     let Some(content) = knowledge.content.as_deref() else {
-        return Err(
-            "collection content is not loaded: 配置 [content] 三件套后重启网关".to_string(),
-        );
+        return materialize_host_config_plan(state, agent_id, prospective).await;
     };
     let sensitivity_snapshot = state
         .sensitivity_snapshot()
@@ -745,12 +711,21 @@ async fn derive_merged_application_log_spec(
         Ok(None) => {
             // 没有事实摘要时只能按 host_config 物化（取不到 curated 单元），
             // 与配置页既有行为保持一致。
+            if prospective.is_empty() {
+                return Ok(CustomLogWorkPlan {
+                    spec: None,
+                    selection_basis: None,
+                });
+            }
             return match work_rules::materialize_custom_log_spec(
                 prospective,
                 capabilities.as_ref(),
                 sensitivity_snapshot.resolver_for(content),
             ) {
-                Ok(spec) => Ok(spec),
+                Ok(spec) => Ok(CustomLogWorkPlan {
+                    spec,
+                    selection_basis: None,
+                }),
                 Err(rejection) => Err(rejection.message().to_string()),
             };
         }
@@ -799,10 +774,45 @@ async fn derive_merged_application_log_spec(
         source_context,
         prospective,
     ) {
-        Ok((spec, _)) => Ok(Some(spec)),
+        Ok((spec, catalog_version)) => {
+            let now = chrono::Utc::now().to_rfc3339();
+            let mode = if content.family_supports_origin(
+                CUSTOM_LOG_FAMILY,
+                wist_contracts::work::unit_origin::HOST_CONFIG,
+            ) && !prospective.is_empty()
+            {
+                "derived"
+            } else {
+                "template"
+            };
+            let selection_basis = work_rules::build_selection_basis(
+                content,
+                &machine_class,
+                &platform,
+                CUSTOM_LOG_FAMILY,
+                &facts,
+                source_context,
+                prospective,
+                &spec,
+                catalog_version,
+                mode,
+                "admin",
+                &now,
+            );
+            selection_basis
+                .validate()
+                .map_err(|detail| format!("构建选中依据失败：{detail}"))?;
+            Ok(CustomLogWorkPlan {
+                spec: Some(spec),
+                selection_basis: Some(selection_basis),
+            })
+        }
         Err(rejection) => {
             if prospective.is_empty() {
-                Ok(None)
+                Ok(CustomLogWorkPlan {
+                    spec: None,
+                    selection_basis: None,
+                })
             } else {
                 Err(rejection.message().to_string())
             }
@@ -880,6 +890,7 @@ async fn save_custom_log_work(
     state: &ApiState,
     agent_id: &str,
     spec: Option<String>,
+    selection_basis: Option<&wist_contracts::work::SelectionBasis>,
 ) -> Result<(), Response> {
     let existing = custom_log_work(state, agent_id).await.map_err(|err| {
         ApiError::internal(
@@ -971,6 +982,28 @@ async fn save_custom_log_work(
         )
         .into_response()
     })?;
+    if let Some(selection_basis) = selection_basis {
+        if let Err(detail) = selection_basis.validate() {
+            return Err(ApiError::internal(
+                codes::WORK_GRANT_BUILD_FAILED,
+                "failed to build selection basis",
+                detail,
+            )
+            .into_response());
+        }
+        state
+            .store
+            .save_standing_work_basis(&work.work_id, selection_basis, &work.updated_at)
+            .await
+            .map_err(|err| {
+                ApiError::internal(
+                    codes::STANDING_WORK_STORE_FAILED,
+                    "failed to store selection basis",
+                    err,
+                )
+                .into_response()
+            })?;
+    }
     bump_work_sequence(state, agent_id).await
 }
 

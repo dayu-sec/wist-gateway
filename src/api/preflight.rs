@@ -383,6 +383,17 @@ pub async fn evaluate(state: &ApiState, agent_id: &str) -> Result<PreflightView,
                 err,
             )
         })?;
+    let file_metric_sources = super::file_metric_sources::load_work(state, agent_id)
+        .await
+        .map_err(|err| {
+            ApiError::internal(
+                codes::PREFLIGHT_UNAVAILABLE,
+                "failed to load file metric sources",
+                err,
+            )
+        })?
+        .map(|work| super::file_metric_sources::parse_sources(&work.spec))
+        .unwrap_or_default();
     Ok(build_view(
         agent_id,
         classification.map(|item| item.machine_class),
@@ -391,6 +402,7 @@ pub async fn evaluate(state: &ApiState, agent_id: &str) -> Result<PreflightView,
         content,
         sources,
         &custom_log_sources,
+        &file_metric_sources,
         capabilities.as_ref(),
         pending,
         pending_since,
@@ -467,6 +479,10 @@ fn build_view(
     content: Option<std::sync::Arc<ContentSet>>,
     sources: crate::app::log_source::SourceContext<'_>,
     custom_log_sources: &[StoredCustomLogSource],
+    file_metric_sources: &std::collections::BTreeMap<
+        String,
+        wist_contracts::work::FileMetricsSource,
+    >,
     capabilities: Option<&wist_contracts::capability_report::LogsCapabilities>,
     pending: bool,
     pending_since: Option<String>,
@@ -592,7 +608,18 @@ fn build_view(
     let mut family_ids: Vec<String> = template.family_scope.clone();
     if !custom_log_sources.is_empty() {
         for meta in content.families() {
-            if meta.supports_origin(wist_contracts::work::unit_origin::HOST_CONFIG)
+            if meta.id == wist_contracts::work::CUSTOM_LOG_FAMILY
+                && meta.supports_origin(wist_contracts::work::unit_origin::HOST_CONFIG)
+                && !family_ids.contains(&meta.id)
+            {
+                family_ids.push(meta.id.clone());
+            }
+        }
+    }
+    if !file_metric_sources.is_empty() {
+        for meta in content.families() {
+            if meta.id == crate::app::work::APPLICATION_METRICS_FAMILY
+                && meta.supports_origin(wist_contracts::work::unit_origin::HOST_CONFIG)
                 && !family_ids.contains(&meta.id)
             {
                 family_ids.push(meta.id.clone());
@@ -668,6 +695,30 @@ fn build_view(
             for source in custom_log_sources {
                 let unit_id = wist_contracts::work::custom_log_unit_id(&source.source_id);
                 let result = if source.dispatch_gaps(capabilities).is_empty() {
+                    selected_units.push(unit_id.clone());
+                    "selected"
+                } else {
+                    "collect_not_ready"
+                };
+                units.push(UnitView {
+                    unit_id,
+                    result: result.to_string(),
+                    match_expr: String::new(),
+                    min_agentd_version: None,
+                    max_agentd_version: None,
+                    paths: Vec::new(),
+                    unresolved_sources: Vec::new(),
+                    origin: Some(wist_contracts::work::unit_origin::HOST_CONFIG.to_string()),
+                });
+            }
+        }
+        if family == crate::app::work::APPLICATION_METRICS_FAMILY
+            && content
+                .family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
+        {
+            for (source_id, source) in file_metric_sources {
+                let unit_id = crate::app::work::application_metrics_unit_id(source_id);
+                let result = if source.validate().is_ok() {
                     selected_units.push(unit_id.clone());
                     "selected"
                 } else {

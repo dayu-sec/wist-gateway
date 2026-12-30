@@ -21,6 +21,18 @@ use wist_contracts::work::{
     SelectionUnitOrigin, WorkSpec, WorkSpecSource, WorkSpecUnit,
 };
 
+/// 自定义文件指标采集面（与 `wist_contracts::work::CUSTOM_LOG_FAMILY` 对称）。
+pub const APPLICATION_METRICS_FAMILY: &str = "ApplicationMetrics";
+/// 自定义文件指标单元 id 前缀（`file-metrics-<source_id>`）。
+pub const APPLICATION_METRICS_UNIT_ID: &str = "file-metrics";
+/// 含分隔符的前缀，供判定单元来源时使用。
+pub const APPLICATION_METRICS_UNIT_PREFIX: &str = "file-metrics-";
+
+/// 一条自定义文件指标来源对应的工作单元 id。
+pub fn application_metrics_unit_id(source_id: &str) -> String {
+    format!("{APPLICATION_METRICS_UNIT_ID}-{source_id}")
+}
+
 /// 授权/撤回被拒的原因。映射成 HTTP 状态码是 api 层的事。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkRejection {
@@ -183,7 +195,12 @@ pub fn derive_spec_with_origins(
         capabilities,
         log_sources,
     );
-    let host_units = if supports_host && !custom_log_sources.is_empty() {
+    // host_config 单元目前只由自定义日志目录提供（`ApplicationLog`）。
+    // `ApplicationMetrics` 的 FileMetrics 单元由指标配置入口自行物化，不走这里。
+    let host_units = if family == wist_contracts::work::CUSTOM_LOG_FAMILY
+        && supports_host
+        && !custom_log_sources.is_empty()
+    {
         materialize_custom_log_units(custom_log_sources, capabilities, log_sources.sensitivity)?
     } else {
         Vec::new()
@@ -199,9 +216,12 @@ pub fn derive_spec_with_origins(
             catalog_version = curated_version;
         }
         Err(rejection) => {
-            if supports_host && custom_log_sources.is_empty() {
+            if family == wist_contracts::work::CUSTOM_LOG_FAMILY
+                && supports_host
+                && custom_log_sources.is_empty()
+            {
                 return Err(WorkRejection::Conflict(format!(
-                    "{family} 还没有采集目录：先在「采集目录」页配置至少一条 \
+                    "{family} 还没有采集目录：先在「日志采集」页配置至少一条 \
                      （PUT /api/v1/admin/agents/{{agent_id}}/custom-log-sources/{{source_id}}）再授权"
                 )));
             }
@@ -306,11 +326,29 @@ pub fn build_selection_basis(
         .map(|spec| spec.units.iter().map(|unit| unit.unit_id.clone()).collect())
         .unwrap_or_default();
     // D8：逐个选中单元标出来源。host_config 单元不在目录里，只能从按主机配置识别；
+    // （自定义日志用 source 集；应用指标的 `file-metrics-*` 单元由指标配置物化）
     // 其余按目录单元 origin 归一（旧包缺字段按 curated）。
-    let host_unit_ids: BTreeSet<String> = custom_log_sources
-        .iter()
-        .map(|source| wist_contracts::work::custom_log_unit_id(&source.source_id))
-        .collect();
+    let host_unit_ids: BTreeSet<String> = if family == crate::app::work::APPLICATION_METRICS_FAMILY
+    {
+        parsed
+            .as_ref()
+            .map(|spec| {
+                spec.units
+                    .iter()
+                    .filter(|unit| {
+                        unit.unit_id
+                            .starts_with(crate::app::work::APPLICATION_METRICS_UNIT_PREFIX)
+                    })
+                    .map(|unit| unit.unit_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        custom_log_sources
+            .iter()
+            .map(|source| wist_contracts::work::custom_log_unit_id(&source.source_id))
+            .collect()
+    };
     let selected_unit_origins: Vec<SelectionUnitOrigin> = parsed
         .as_ref()
         .map(|spec| {
@@ -528,7 +566,10 @@ pub(crate) fn derive_family_specs(
             },
             None => curated_reason = Some("no unit selected".to_string()),
         }
-        let host_units = if supports_host && !custom_log_sources.is_empty() {
+        let host_units = if family == wist_contracts::work::CUSTOM_LOG_FAMILY
+            && supports_host
+            && !custom_log_sources.is_empty()
+        {
             match materialize_custom_log_units(
                 custom_log_sources,
                 capabilities,
@@ -562,8 +603,11 @@ pub(crate) fn derive_family_specs(
             continue;
         }
         if units.is_empty() {
-            let reason = if supports_host && custom_log_sources.is_empty() {
-                format!("{family} 还没有采集目录：先在「采集目录」页配置至少一条再授权")
+            let reason = if family == wist_contracts::work::CUSTOM_LOG_FAMILY
+                && supports_host
+                && custom_log_sources.is_empty()
+            {
+                format!("{family} 还没有采集目录：先在「日志采集」页配置至少一条再授权")
             } else {
                 curated_reason.unwrap_or_else(|| "no unit selected".to_string())
             };

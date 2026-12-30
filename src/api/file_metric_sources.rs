@@ -1,8 +1,11 @@
-//! 通用文件指标来源的管理面 API（M0 最小下发入口）。
+//! 通用文件指标来源的管理面 API（`ApplicationMetrics` 面的按主机配置来源）。
 //!
-//! 这里刻意不做完整采集面/知识库/授权拆分：先提供一个 admin-only 入口，把来源配置
-//! 物化成一份标准 `StandingWork`（`family = CustomMetrics`，来源 kind = `FileMetrics`），
-//! 复用现有 work poll 通道下发给 agentd。agentd 不读本机配置，也不认识 wparse。
+//! 把来源配置物化成一份标准 `StandingWork`（`family = ApplicationMetrics`，来源
+//! kind = `FileMetrics`），复用现有 work poll 通道下发给 agentd。agentd 不读本机配置，
+//! 也不认识 wparse。
+//!
+//! 配置即授权：写入/删除来源即同步物化/刷新/撤销该面的常驻工作；旧版本使用过的
+//! `CustomMetrics` 工作会在下一次写入时迁移到新面名。
 //!
 //! 约束：
 //! - 路径必须在 `[collection] allowed_source_roots` 内；
@@ -33,8 +36,13 @@ use crate::api::rate_limit;
 use crate::app::log_source::{is_under_roots, normalize_dir, sensitive_dir_reason};
 use crate::infra::StandingWork;
 
-pub(crate) const FILE_METRICS_FAMILY: &str = "CustomMetrics";
-const UNIT_PREFIX: &str = "file-metrics-";
+pub(crate) const FILE_METRICS_FAMILY: &str = crate::app::work::APPLICATION_METRICS_FAMILY;
+/// 旧版本写过的 family（仅做迁移兼容）。
+pub(crate) const LEGACY_FILE_METRICS_FAMILY: &str = "CustomMetrics";
+
+pub(crate) fn is_file_metrics_family(family: &str) -> bool {
+    family == FILE_METRICS_FAMILY || family == LEGACY_FILE_METRICS_FAMILY
+}
 
 fn validate_source_id(source_id: &str) -> Result<String, String> {
     let value = source_id.trim();
@@ -109,7 +117,7 @@ fn validate_source(
     Ok(source)
 }
 
-fn parse_sources(spec: &str) -> BTreeMap<String, FileMetricsSource> {
+pub(crate) fn parse_sources(spec: &str) -> BTreeMap<String, FileMetricsSource> {
     let mut sources = BTreeMap::new();
     let Ok(parsed) = WorkSpec::parse_any(spec) else {
         return sources;
@@ -118,7 +126,10 @@ fn parse_sources(spec: &str) -> BTreeMap<String, FileMetricsSource> {
         if unit.capability != "collect_metrics" {
             continue;
         }
-        let Some(source_id) = unit.unit_id.strip_prefix(UNIT_PREFIX) else {
+        let Some(source_id) = unit
+            .unit_id
+            .strip_prefix(crate::app::work::APPLICATION_METRICS_UNIT_PREFIX)
+        else {
             continue;
         };
         for source in unit.sources {
@@ -133,11 +144,11 @@ fn parse_sources(spec: &str) -> BTreeMap<String, FileMetricsSource> {
     sources
 }
 
-fn build_spec(sources: &BTreeMap<String, FileMetricsSource>) -> Result<String, String> {
+pub(crate) fn build_spec(sources: &BTreeMap<String, FileMetricsSource>) -> Result<String, String> {
     let mut units = Vec::with_capacity(sources.len());
     for (source_id, source) in sources {
         units.push(WorkSpecUnitV2 {
-            unit_id: format!("{UNIT_PREFIX}{source_id}"),
+            unit_id: crate::app::work::application_metrics_unit_id(source_id),
             capability: "collect_metrics".to_string(),
             rule_ref: String::new(),
             requires_privilege: "none".to_string(),
@@ -237,16 +248,17 @@ impl From<(String, FileMetricsSource)> for FileMetricSourceView {
     }
 }
 
-async fn load_work(
+pub(crate) async fn load_work(
     state: &ApiState,
     agent_id: &str,
 ) -> Result<Option<StandingWork>, crate::infra::StoreError> {
-    Ok(state
-        .store
-        .list_standing_work(agent_id)
-        .await?
+    let works = state.store.list_standing_work(agent_id).await?;
+    if let Some(work) = works.iter().find(|work| work.family == FILE_METRICS_FAMILY) {
+        return Ok(Some(work.clone()));
+    }
+    Ok(works
         .into_iter()
-        .find(|work| work.family == FILE_METRICS_FAMILY))
+        .find(|work| work.family == LEGACY_FILE_METRICS_FAMILY))
 }
 
 async fn save_work(
@@ -272,16 +284,21 @@ async fn save_work(
         agent_id: agent_id.to_string(),
         family: FILE_METRICS_FAMILY.to_string(),
         spec,
-        catalog_version: existing.map(|work| work.catalog_version).unwrap_or(0),
+        catalog_version: state
+            .knowledge()
+            .content
+            .as_deref()
+            .map(|content| content.catalog_version)
+            .unwrap_or_else(|| existing.map(|work| work.catalog_version).unwrap_or(0)),
         plan_version: existing.map(|work| work.plan_version + 1).unwrap_or(1),
         effective_from: existing
             .map(|work| work.effective_from.clone())
             .unwrap_or_else(|| now.clone()),
         status: if revoked { "revoked" } else { "active" }.to_string(),
         grant_origin: "admin".to_string(),
-        spec_origin: "manual".to_string(),
+        spec_origin: wist_contracts::work::spec_origin::HOST_CONFIG.to_string(),
         updated_by: "admin".to_string(),
-        updated_at: now,
+        updated_at: now.clone(),
     };
     state.store.save_standing_work(&work).await.map_err(|err| {
         ApiError::internal(
@@ -291,6 +308,26 @@ async fn save_work(
         )
         .into_response()
     })?;
+    // 迁移兼容：若同机还存在另一条旧 family 的常驻工作，避免它继续以旧 spec 下发
+    // （与刚保存的这条形成重复采集），在这里一并撤回。
+    if let Ok(works) = state.store.list_standing_work(agent_id).await {
+        for mut other in works {
+            if other.work_id == work.work_id
+                || !is_file_metrics_family(&other.family)
+                || other.status == "revoked"
+            {
+                continue;
+            }
+            other.status = "revoked".to_string();
+            other.updated_at = now.clone();
+            if let Err(err) = state.store.save_standing_work(&other).await {
+                log::warn!(
+                    "warn failed to retire duplicate file metrics work agent_id={agent_id} work_id={} err={err}",
+                    other.work_id
+                );
+            }
+        }
+    }
     state
         .store
         .next_work_sequence(agent_id, &work.updated_at)

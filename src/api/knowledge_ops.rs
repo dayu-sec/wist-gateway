@@ -736,8 +736,8 @@ pub async fn reconcile_knowledge_locks(
             continue;
         }
         // 自定义文件指标来源是管理面直写的本机来源，不在知识库采集目录里：
-        // 目录重算不得把它当作“采集面已下线”自动撤回。
-        if work.family == super::file_metric_sources::FILE_METRICS_FAMILY {
+        // 目录重算不得把它当作“采集面已下线”自动撤回（含旧 family `CustomMetrics`）。
+        if super::file_metric_sources::is_file_metrics_family(&work.family) {
             continue;
         }
         targets_by_agent

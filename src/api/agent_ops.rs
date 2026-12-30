@@ -1663,7 +1663,7 @@ async fn ensure_baseline_work(state: &ApiState, agent_id: &str, platform: &str) 
     // 不参与“开箱/人是否插过手”的判定，也不得阻挡其它面的基线自动授权。
     let works: Vec<_> = works
         .into_iter()
-        .filter(|work| work.family != super::file_metric_sources::FILE_METRICS_FAMILY)
+        .filter(|work| !super::file_metric_sources::is_file_metrics_family(&work.family))
         .collect();
     let untouched = works
         .iter()
@@ -1928,6 +1928,22 @@ pub(crate) async fn derive_agent_family_specs(
     if families.is_empty() {
         return Ok(Default::default());
     }
+    // 应用指标由 `file-metric-sources` 配置驱动，源数据存在它自己的常驻工作 spec 里，
+    // 不随知识库目录/模板重算。这里单独剔除并记一条 skip，保留原 spec 不动。
+    let mut requested = families.clone();
+    let metrics_requested = requested.remove(crate::app::work::APPLICATION_METRICS_FAMILY);
+    const METRICS_SKIP_REASON: &str =
+        "ApplicationMetrics 由「指标采集」配置驱动，不随知识库目录重算";
+    if requested.is_empty() {
+        let mut skipped = std::collections::BTreeMap::new();
+        if metrics_requested {
+            skipped.insert(
+                crate::app::work::APPLICATION_METRICS_FAMILY.to_string(),
+                METRICS_SKIP_REASON.to_string(),
+            );
+        }
+        return Ok((std::collections::BTreeMap::new(), skipped));
+    }
     let facts = match crate::api::preflight::evaluation_facts(state, agent_id).await {
         Ok(Some(facts)) => facts,
         Ok(None) => return Err("还没有事实摘要（无事实就无从裁剪）".to_string()),
@@ -1990,19 +2006,23 @@ pub(crate) async fn derive_agent_family_specs(
         sensitivity: sensitivity_snapshot.resolver_for(content),
     };
 
-    let needs_host_config = families.iter().any(|family| {
-        content.family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
+    let needs_host_config = requested.iter().any(|family| {
+        family == wist_contracts::work::CUSTOM_LOG_FAMILY
+            && content
+                .family_supports_origin(family, wist_contracts::work::unit_origin::HOST_CONFIG)
     });
     let custom_log_sources = if needs_host_config {
         match state.store.list_agent_custom_log_sources(agent_id).await {
             Ok(sources) => sources,
             Err(err) => {
                 let mut skipped = std::collections::BTreeMap::new();
-                for family in families {
-                    if content.family_supports_origin(
-                        family,
-                        wist_contracts::work::unit_origin::HOST_CONFIG,
-                    ) {
+                for family in &requested {
+                    if family == wist_contracts::work::CUSTOM_LOG_FAMILY
+                        && content.family_supports_origin(
+                            family,
+                            wist_contracts::work::unit_origin::HOST_CONFIG,
+                        )
+                    {
                         skipped.insert(family.clone(), format!("读取自定义采集目录失败：{err}"));
                     }
                 }
@@ -2014,11 +2034,17 @@ pub(crate) async fn derive_agent_family_specs(
     };
     let mut specs = std::collections::BTreeMap::new();
     let mut skipped = std::collections::BTreeMap::new();
+    if metrics_requested {
+        skipped.insert(
+            crate::app::work::APPLICATION_METRICS_FAMILY.to_string(),
+            METRICS_SKIP_REASON.to_string(),
+        );
+    }
     match crate::app::work::derive_family_specs(
         content,
         &machine_class,
         &platform,
-        families,
+        &requested,
         &facts,
         capabilities.as_ref(),
         source_context,
@@ -2029,7 +2055,7 @@ pub(crate) async fn derive_agent_family_specs(
             skipped.extend(derived_skipped);
         }
         Err(rejection) => {
-            for family in families {
+            for family in &requested {
                 skipped.insert(family.clone(), rejection.message().to_string());
             }
         }

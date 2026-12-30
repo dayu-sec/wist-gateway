@@ -10,6 +10,14 @@
 - 管理面新增批量强制续期客户端证书 `POST /api/v1/admin/agents/credentials:refresh`
   （同 0.101.1：逐台排 `refresh(credentials)` 命令，用于存量 leaf-only 证书补链 / 强制轮换）。
 
+### 变更
+
+- 日志采集恢复「配置即授权」：`/custom-log-sources` 写入/删除即同步物化/刷新/撤销
+  `ApplicationLog` 常驻工作（不再要求先到工作页手工授权）；有知识库与事实时同时刷新选中依据。
+- 自定义文件指标从临时 `CustomMetrics` 对齐为正式采集面 `ApplicationMetrics`：
+  `/file-metric-sources` 写入/删除物化该面常驻工作（单元 `file-metrics-<source_id>`），
+  支持标准授权入口重复授权；旧 `CustomMetrics` 工作在下一次写入时自动迁移。
+
 ### 修复
 
 - 知识库目录版本相关用例改用运行时读取的 `catalog_version`（不再写死 45），

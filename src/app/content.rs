@@ -76,6 +76,9 @@ pub const FAMILIES: &[&str] = &[
     // `application-log-<source_id>`（D8）。描述“业务应用自己的日志”，
     // 与系统日志类面量级/保留期/消费者都不同，所以单开一面。
     "ApplicationLog",
+    // 应用指标：与 `ApplicationLog` 对称，管理 API 按主机配置来源，物化为
+    // `host_config` 单元 `file-metrics-<source_id>`（来源 kind = `FileMetrics`）。
+    "ApplicationMetrics",
 ];
 /// 只在 macOS 出现的面（照 `families.mju` 的分类）。**仅用于旧包回落**：
 /// 带 `[[families]]` 的包按词表里的 `platforms` 判，不看这里。
@@ -869,6 +872,8 @@ fn default_vocabulary() -> BTreeMap<String, FamilyMeta> {
                         wist_contracts::work::unit_origin::CURATED.to_string(),
                         wist_contracts::work::unit_origin::HOST_CONFIG.to_string(),
                     ]
+                } else if *id == crate::app::work::APPLICATION_METRICS_FAMILY {
+                    vec![wist_contracts::work::unit_origin::HOST_CONFIG.to_string()]
                 } else {
                     vec![wist_contracts::work::unit_origin::CURATED.to_string()]
                 },
