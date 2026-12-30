@@ -3426,17 +3426,37 @@ status = "active"
             .expect("event filter preserved through gateway materialization");
         assert!(filter.include_event_ids.contains(&4624));
         assert!(filter.include_event_ids.contains(&4625));
+        assert!(filter.include_event_ids.contains(&4776));
         assert!(
             spec.units
                 .iter()
                 .all(|unit| unit.unit_id != "windows-evtlog-security"),
             "new agent must not get the legacy full Security unit"
         );
+        let object_access = spec
+            .units
+            .iter()
+            .find(|unit| unit.unit_id == "windows-evtlog-object-access")
+            .expect("object-access unit selected");
+        assert_eq!(
+            object_access.sources[0]
+                .event_filter
+                .as_ref()
+                .expect("5140/5145 filter")
+                .include_event_ids,
+            vec![5140, 5145]
+        );
         assert!(
             spec.units
                 .iter()
-                .all(|unit| unit.unit_id != "windows-evtlog-rdp"),
-            "P1 RDP unit must not be selected by the default LoginSession baseline"
+                .any(|unit| unit.unit_id == "windows-evtlog-rdp"),
+            "RDP is part of the default LoginSession baseline"
+        );
+        assert!(
+            spec.units
+                .iter()
+                .any(|unit| unit.unit_id == "windows-evtlog-winrm"),
+            "WinRM event 91 is part of the default LoginSession baseline"
         );
     }
 
@@ -3474,7 +3494,7 @@ status = "active"
     }
 
     #[test]
-    fn windows_baseline_includes_4688_but_keeps_rdp_opt_in() {
+    fn windows_baseline_includes_4688_and_wmi() {
         let content = real_content();
         if !content
             .units()
@@ -3489,7 +3509,7 @@ status = "active"
             ..Default::default()
         };
 
-        // 自动展开（省略 spec）：4688 是默认进程创建兜底，RDP 仍是手写 spec 才启用。
+        // 自动展开（省略 spec）：4688 是默认进程创建兜底，WMI 操作事件同步进入默认基线。
         let (encoded, _) = super::derive_spec_with_origins(
             &content,
             "WindowsServer",
@@ -3513,8 +3533,8 @@ status = "active"
             baseline
                 .units
                 .iter()
-                .all(|unit| unit.unit_id != "windows-evtlog-rdp"),
-            "RDP unit must remain opt-in and not be selected by the default baseline"
+                .any(|unit| unit.unit_id == "windows-evtlog-wmi"),
+            "WMI unit must be selected by the default PrivilegeExecution baseline"
         );
         assert!(
             baseline
@@ -3548,6 +3568,23 @@ status = "active"
                 .expect("filter")
                 .include_event_ids,
             vec![21, 22, 24, 25]
+        );
+        let remote_connection = rdp
+            .sources
+            .iter()
+            .find(|source| {
+                source
+                    .target
+                    .contains("TerminalServices-RemoteConnectionManager")
+            })
+            .expect("RDP remote-connection source");
+        assert_eq!(
+            remote_connection
+                .event_filter
+                .as_ref()
+                .expect("1149 filter")
+                .include_event_ids,
+            vec![1149]
         );
 
         let (encoded, _) = super::validate_spec(
