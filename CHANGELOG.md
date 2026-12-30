@@ -3,6 +3,19 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.101.2-alpha] - 2026-12-30
+
+### 新增
+
+- 管理面新增批量强制续期客户端证书 `POST /api/v1/admin/agents/credentials:refresh`
+  （同 0.101.1：逐台排 `refresh(credentials)` 命令，用于存量 leaf-only 证书补链 / 强制轮换）。
+
+### 修复
+
+- 知识库目录版本相关用例改用运行时读取的 `catalog_version`（不再写死 45），
+  修复跨仓 `wist-knowledge@alpha` 目录抬到 46 时的发布门禁误报
+  （`sensitivity` / `service_faces`）。
+
 ## [0.101.1-alpha] - 2026-12-30
 
 ### 新增
