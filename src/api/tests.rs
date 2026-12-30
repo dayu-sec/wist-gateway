@@ -13698,6 +13698,7 @@ impl TestEnv {
         let config = AdminConfig {
             listen_addr: "127.0.0.1:3000".to_string(),
             public_base_url: "https://127.0.0.1:3000".to_string(),
+            deployment_mode: crate::infra::DeploymentMode::default(),
             tls_cert_file,
             tls_key_file: root.join("admin-tls.key.pem"),
             admin_api_token_hash: sha256_hex(TEST_ADMIN_API_TOKEN),
@@ -19449,6 +19450,20 @@ async fn version_route_is_public_and_reports_a_non_empty_version() {
             "`stack_version` 要么不出现，要么是非空字符串：{body}"
         ),
     }
+    assert_eq!(body["deployment_mode"], "self");
+
+    let mut platform_env = TestEnv::new_without_package().await;
+    platform_env.config.deployment_mode = crate::infra::DeploymentMode::Platform;
+    let platform_response = get_to_router(
+        &platform_env.config,
+        &platform_env.store_handle,
+        "/api/v1/version",
+        None,
+    )
+    .await;
+    assert_eq!(platform_response.status(), StatusCode::OK);
+    let platform_body: serde_json::Value = decode_json_response(platform_response).await;
+    assert_eq!(platform_body["deployment_mode"], "platform");
 }
 
 /// 容器部署的准入（`[server] self_face_allow`）：列出的那个对端按「本机」放行，

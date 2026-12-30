@@ -15,14 +15,19 @@
 //! 读不到就**不返回该字段**（而不是编一个值）：前端据此显示 `—`。旧网关没有这个字段，新前端
 //! 必须仍然能工作 —— 这是加字段而不改 `version` 形状的原因。
 //!
+//! `deployment_mode` 取启动配置的 `[deployment] mode`（`platform` / `self`），让页面在顶栏
+//! 显示当前网关的部署模式。它跟着网关进程走，不是运行期可变项。
+//!
 //! 手工扩展说明：本模块与其路由**不在** jumo 静态模型的 `jumo/model/static/control/binding.mju`
 //! 声明里 —— 与 `api/pipeline.rs` / `api/host_metrics.rs` 同一模式（模型里也没有这类运维读数）。
 //! 若之后重新生成控制面代码，需要手动回补本模块与下方路由。
 
 use std::path::Path;
 
-use axum::Json;
+use axum::{Json, extract::State};
 use serde::Serialize;
+
+use super::ApiState;
 
 /// 直接给全栈版本的环境变量（优先于文件）。
 const STACK_VERSION_ENV: &str = "WIST_GATEWAY_STACK_VERSION";
@@ -37,13 +42,16 @@ pub struct GatewayVersion {
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_version: Option<String>,
+    /// 部署模式：`platform`（平台模式）| `self`（自建模式）。
+    pub deployment_mode: &'static str,
 }
 
-/// `GET /api/v1/version`：公开、无鉴权，返回网关（后端）版本与部署的全栈版本。
-pub async fn gateway_version() -> Json<GatewayVersion> {
+/// `GET /api/v1/version`：公开、无鉴权，返回网关（后端）版本、部署的全栈版本与部署模式。
+pub async fn gateway_version(State(state): State<ApiState>) -> Json<GatewayVersion> {
     Json(GatewayVersion {
         version: env!("CARGO_PKG_VERSION").to_string(),
         stack_version: stack_version(),
+        deployment_mode: state.config.deployment_mode.as_str(),
     })
 }
 

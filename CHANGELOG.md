@@ -3,6 +3,15 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.103.0-alpha] - 2026-12-30
+
+### 新增
+
+- 新增部署模式配置 `[deployment] mode = "self" | "platform"`（缺省 `self`，
+  非法值启动即拒），启动日志输出 `event=DeploymentMode mode=...`。
+- 公开版本接口 `GET /api/v1/version` 与环回自述面 `GET /api/v1/gateway/self-state`
+  返回 `deployment_mode`，供网关控制台展示与中心发布 infra 时按模式匹配。
+
 ## [0.102.0-alpha] - 2026-12-30
 
 ### 变更

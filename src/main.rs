@@ -63,6 +63,11 @@ async fn run_main() -> Result<(), wist_gateway::AppError> {
         config.plan_signer.is_some(),
         config.plan_signing_key_id
     );
+    // 部署模式在安装时确定并写入配置文件；启动日志里显式打一行，便于现场核对。
+    log::info!(
+        "event=DeploymentMode mode={}",
+        config.deployment_mode.as_str()
+    );
 
     // 单实例闸门：**一个操作系统上只允许一个网关**。放在打开库之前 —— 真正的破坏是两个实例
     // 同时写一份 SQLite，而不是端口被占（端口可以配成不同的）。

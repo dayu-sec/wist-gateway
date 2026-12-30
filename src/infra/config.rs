@@ -13,6 +13,8 @@ use super::{IpNet, sha256_hex};
 use wist_error::ConfigReason;
 
 const DEFAULT_CONFIG_PATH: &str = "wist-gateway.toml";
+/// 网关部署模式缺省值：自建模式（客户管理）。行古持旧配置没有 `[deployment]` 段。
+pub const DEFAULT_DEPLOYMENT_MODE: &str = "self";
 /// `[ingest]` 段缺省时的内部接入端点：只绑环回，避免明文监听被动暴露到网卡上。
 const DEFAULT_INGEST_LISTEN_ADDR: &str = "127.0.0.1:3001";
 
@@ -107,10 +109,41 @@ pub struct KeyServiceConfig {
     pub auto_revoke_after_rounds: u32,
 }
 
+/// 网关部署模式（安装时确定，写入配置文件 `[deployment] mode`）。
+///
+/// 两种模式共用同一套控制面协议，差别在**由谁运营这个安全节点**：
+/// - `Platform`（`platform`）：平台模式，由运营平台负责管理；
+/// - `SelfHosted`（`self`）：自建模式，由客户负责管理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeploymentMode {
+    Platform,
+    #[default]
+    SelfHosted,
+}
+
+impl DeploymentMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "platform" => Some(Self::Platform),
+            "self" => Some(Self::SelfHosted),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Platform => "platform",
+            Self::SelfHosted => "self",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AdminConfig {
     pub listen_addr: String,
     pub public_base_url: String,
+    /// 部署模式（`[deployment] mode`；缺省 `self`）。安装时确定，升级/重渲不改变。
+    pub deployment_mode: DeploymentMode,
     pub tls_cert_file: PathBuf,
     pub tls_key_file: PathBuf,
     pub admin_api_token_hash: String,
@@ -359,9 +392,18 @@ fn require_private_key_permissions(_path: &Path) -> Result<(), ConfigError> {
 // 统一由共享 crate `wist-config` 提供（`overlay_path` / `merge_disjoint` / `load_layered_toml`），
 // 与 center / gwlinkd 同一套口径（见上面的 `LAYER`）。
 
+/// `[deployment]` 段：部署模式（安装时确定）。
+#[derive(Debug, Default, Deserialize)]
+struct RawDeploymentConfig {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawAdminConfig {
     server: RawServerConfig,
+    #[serde(default)]
+    deployment: RawDeploymentConfig,
     agent: RawAgentConfig,
     #[serde(default)]
     store: RawStoreConfig,
@@ -953,6 +995,21 @@ impl AdminConfig {
                 .transpose()?,
         )
         .map(|value| absolutize_path(config_dir, Path::new(&value)));
+        // 部署模式：缺省（旧配置 / 空值）= self；写了不认识的值直接拒启，不静默回落。
+        let deployment_mode = match normalize_optional(
+            raw.deployment
+                .mode
+                .as_deref()
+                .map(|value| expand(&env, value))
+                .transpose()?,
+        ) {
+            None => DeploymentMode::default(),
+            Some(raw_mode) => DeploymentMode::parse(&raw_mode).ok_or_else(|| {
+                config_validation(format!(
+                    "deployment.mode must be `platform` or `self`, got {raw_mode:?}"
+                ))
+            })?,
+        };
         let key_service = resolve_key_service_config(
             &raw.key_service,
             &env,
@@ -963,6 +1020,7 @@ impl AdminConfig {
         Ok(Self {
             listen_addr: expand(&env, &raw.server.listen_addr)?,
             public_base_url: trim_trailing_slash(expand(&env, &raw.server.public_base_url)?),
+            deployment_mode,
             tls_cert_file: absolutize_path(config_dir, Path::new(&tls_cert_file)),
             tls_key_file: absolutize_path(config_dir, Path::new(&tls_key_file)),
             admin_api_token_hash: sha256_hex(&admin_api_token),
@@ -1955,6 +2013,7 @@ pub(crate) fn config_for_tests(root: &Path) -> AdminConfig {
     AdminConfig {
         listen_addr: "127.0.0.1:3000".to_string(),
         public_base_url: "https://127.0.0.1:3000".to_string(),
+        deployment_mode: DeploymentMode::default(),
         tls_cert_file: root.join("admin-tls.crt.pem"),
         tls_key_file: root.join("admin-tls.key.pem"),
         admin_api_token_hash: sha256_hex("test-admin-token-0001"),
@@ -2751,8 +2810,46 @@ environment_id = "env-default"
         assert_eq!(parsed.server.public_base_url, "https://127.0.0.1:3000");
         assert_eq!(parsed.agent.tenant_id, "tenant-default");
         assert_eq!(parsed.agent.environment_id, "env-default");
+        assert_eq!(parsed.deployment.mode.as_deref(), Some("self"));
         // 安装包不是配置项（`agent.package_file` 已删）：模板里不该再有这个键。
         assert!(!text.contains("package_file"));
+    }
+
+    #[test]
+    fn deployment_mode_defaults_to_self_and_accepts_platform() {
+        let base = r#"
+[server]
+listen_addr = "127.0.0.1:3000"
+public_base_url = "https://127.0.0.1:3000"
+admin_api_token = "test-admin-token"
+
+[agent]
+trust_bundle = "internal-ca-stub"
+tenant_id = "tenant-default"
+environment_id = "env-default"
+"#;
+        // 整段缺失 → 自建模式。
+        let path = write_temp_config(base);
+        let config = AdminConfig::load_from_path(&path).expect("default deployment mode");
+        assert_eq!(config.deployment_mode, DeploymentMode::SelfHosted);
+        let _ = fs::remove_file(path);
+
+        // 段落存在但 mode 缺失 / 为空 → 自建模式。
+        for extra in ["\n[deployment]\n", "\n[deployment]\nmode = \"\"\n"] {
+            let path = write_temp_config(&format!("{base}{extra}"));
+            let config = AdminConfig::load_from_path(&path).expect("missing mode defaults to self");
+            assert_eq!(config.deployment_mode, DeploymentMode::SelfHosted);
+            let _ = fs::remove_file(path);
+        }
+
+        let path = write_temp_config(&format!("{base}\n[deployment]\nmode = \"platform\"\n"));
+        let config = AdminConfig::load_from_path(&path).expect("platform mode");
+        assert_eq!(config.deployment_mode, DeploymentMode::Platform);
+        let _ = fs::remove_file(path);
+
+        let path = write_temp_config(&format!("{base}\n[deployment]\nmode = \"hybrid\"\n"));
+        assert!(AdminConfig::load_from_path(&path).is_err());
+        let _ = fs::remove_file(path);
     }
 
     /// 0.1.8 起 `agent.package_file` 已删。既有部署渲染出的配置里还留着这一行，

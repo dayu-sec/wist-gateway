@@ -47,6 +47,9 @@ pub struct GatewaySelfState {
     pub public_base_url: String,
     /// 办公灯塔运行态开关（默认开启）；由 gwlinkd 上报中心，中心据此入队/拒绝拉取。
     pub light_enabled: bool,
+    /// 网关部署模式：`platform`（平台模式）| `self`（自建模式）。
+    /// 由 gwlinkd 上报中心，中心发布 infra 时按模式匹配目标网关。
+    pub deployment_mode: String,
     pub collected_at: DateTime,
     pub store_healthy: bool,
     pub agent_count: i64,
@@ -178,6 +181,7 @@ pub(super) async fn self_state(state: &ApiState, gateway_id: &str) -> GatewaySel
         version: env!("CARGO_PKG_VERSION").to_string(),
         public_base_url,
         light_enabled,
+        deployment_mode: state.config.deployment_mode.as_str().to_string(),
         collected_at: now,
         store_healthy,
         agent_count,
@@ -319,6 +323,7 @@ mod tests {
             version: "0.1.15".into(),
             public_base_url: "https://gw.example.com".into(),
             light_enabled: true,
+            deployment_mode: "platform".into(),
             collected_at: DateTime::now(),
             store_healthy: true,
             agent_count: 3,
@@ -355,6 +360,7 @@ mod tests {
                 "agent_count",
                 "collected_at",
                 "cpu_percent",
+                "deployment_mode",
                 "disk_available_bytes",
                 "disk_total_bytes",
                 "disk_usage_percent",

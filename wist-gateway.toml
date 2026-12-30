@@ -1,3 +1,9 @@
+[deployment]
+# 部署模式（安装时确定，写入配置文件）：
+#   platform = 平台模式（由运营平台负责管理）
+#   self  = 自建模式（由客户负责管理）
+mode = "self"
+
 [server]
 listen_addr = "127.0.0.1:3000"
 # 对外基址：新装 Agent 的控制面 endpoint（安装命令 / 安装包也从它派生）。
