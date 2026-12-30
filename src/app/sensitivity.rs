@@ -395,7 +395,10 @@ mod tests {
     fn the_checked_in_policy_table_loads_and_resolves_a_3x3_grid() {
         let path = crate::test_support::knowledge_file("sensitivity-policy.toml");
         let table = load_optional(&path).expect("load").expect("present");
-        assert_eq!(table.catalog_version, Some(45));
+        assert_eq!(
+            table.catalog_version,
+            Some(crate::test_support::real_catalog_version())
+        );
         let (tier, params) = table
             .resolve(
                 content_kind::LOGS,
