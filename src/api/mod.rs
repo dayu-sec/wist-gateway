@@ -262,7 +262,7 @@ use overview::{RecentOnlineRegisteredAgent, get_agent_overview};
 use pipeline::get_pipeline_topology;
 use preflight::{run_agent_preflight, view_agent_preflight};
 use queue::{admin_agent_command_queue, admin_command_queue};
-use refresh::dispatch_agent_refresh;
+use refresh::{batch_refresh_agent_credentials, dispatch_agent_refresh};
 use rollout_ops::{
     advance_rollout_plan, approve_rollout_plan, cancel_rollout_plan, create_rollout_plan,
     list_rollout_plans, retry_rollout_plan, view_rollout_plan,
@@ -740,6 +740,12 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/agents/{agent_id}/refresh",
             post(dispatch_agent_refresh),
+        )
+        // 批量强制续期客户端证书（补链）：对 `agent_ids` 逐台排 `refresh(credentials)` 命令。
+        // 静态段 `agents/credentials:refresh` 与 `agents/{agent_id}/...` 不冲突（前者少一段）。
+        .route(
+            "/api/v1/admin/agents/credentials:refresh",
+            post(batch_refresh_agent_credentials),
         )
         // 管理面：命令队列（只读）——「这台机器现在要执行什么 / 哪些是中心下发的」。
         // 队列本身在 `agent_commands` 里（下发时写入），这里只读不改。

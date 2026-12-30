@@ -23496,6 +23496,133 @@ async fn admin_refresh_unknown_agent_is_not_found() {
     assert_eq!(body["error"]["code"], "agent_not_found");
 }
 
+/// 批量强制续期（补链）：每台 agent 一条 `refresh(credentials)` 命令，重复 id 去重。
+#[tokio::test]
+async fn admin_batch_credentials_refresh_enqueues_one_command_per_agent() {
+    let env = TestEnv::new().await;
+    let a = enroll_agent_credential(&env).await;
+    let b = enroll_agent_at_node(&env, "node-b").await;
+
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/credentials:refresh",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "agent_ids": [a, b, a] }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["requested"], 2);
+    let commands = body["commands"].as_array().expect("commands");
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0]["agent_id"], a.as_str());
+    assert_eq!(commands[0]["kind"], "refresh");
+    assert_eq!(commands[1]["agent_id"], b.as_str());
+
+    for id in [&a, &b] {
+        let response = post_agent_json_to_router(
+            &env.config,
+            &env.store_handle,
+            "/api/v1/agent/status",
+            Some(id),
+            &serde_json::json!({
+                "agent_id": id,
+                "instance_id": "node",
+                "version": "v0.21.2",
+                "command_acks": [],
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let ack: AgentStatusAck = decode_json_response(response).await;
+        assert_eq!(ack.commands.len(), 1);
+        assert_eq!(ack.commands[0].kind, "refresh");
+        assert_eq!(
+            ack.commands[0].params,
+            serde_json::json!({ "what": ["credentials"] }).to_string()
+        );
+    }
+}
+
+/// 任意一个 agent 不存在 → 整批 404，**一条命令都不排**（原子，不留半批）。
+#[tokio::test]
+async fn admin_batch_credentials_refresh_rejects_unknown_agent_atomically() {
+    let env = TestEnv::new().await;
+    let a = enroll_agent_credential(&env).await;
+
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/credentials:refresh",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({ "agent_ids": [a, "agent-missing"] }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "agent_not_found");
+
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/status",
+        Some(&a),
+        &serde_json::json!({
+            "agent_id": a,
+            "instance_id": "node-a",
+            "version": "v0.21.2",
+            "command_acks": [],
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let ack: AgentStatusAck = decode_json_response(response).await;
+    assert!(ack.commands.is_empty(), "被拒的批次不应留下任何命令");
+}
+
+/// 空 `agent_ids` / 缺字段 / 空串 → 400 `empty_agent_ids`，不排命令。
+#[tokio::test]
+async fn admin_batch_credentials_refresh_rejects_empty_agent_ids() {
+    let env = TestEnv::new().await;
+    let _credential = enroll_agent_credential(&env).await;
+
+    for body in [
+        serde_json::json!({ "agent_ids": [] }),
+        serde_json::json!({}),
+        serde_json::json!({ "agent_ids": ["  "] }),
+    ] {
+        let response = post_json_to_router(
+            &env.config,
+            &env.store_handle,
+            "/api/v1/admin/agents/credentials:refresh",
+            Some(TEST_ADMIN_API_TOKEN),
+            &body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let decoded: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(decoded["error"]["code"], "empty_agent_ids", "{body}");
+    }
+    // 形状漂移（类型不对 / 多余字段）→ invalid_request_body，不是「空列表」。
+    for body in [
+        serde_json::json!({ "agent_ids": "agent-1" }),
+        serde_json::json!({ "agent_ids": ["a"], "what": ["credentials"] }),
+    ] {
+        let response = post_json_to_router(
+            &env.config,
+            &env.store_handle,
+            "/api/v1/admin/agents/credentials:refresh",
+            Some(TEST_ADMIN_API_TOKEN),
+            &body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let decoded: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(decoded["error"]["code"], "invalid_request_body", "{body}");
+    }
+}
+
 /// 连点两次 = 两条命令。
 ///
 /// `refresh` 的 `params.what` 可以不同（policies / work / metrics-labels …），若按 kind 覆盖

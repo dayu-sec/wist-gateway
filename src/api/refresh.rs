@@ -30,7 +30,9 @@ use wist_api::status::{RefreshParams, command_kind, refresh_what};
 
 use crate::api::ApiState;
 use crate::api::admin_auth::{admin_actor, require_admin_bearer};
-use crate::api::admin_ops::{agent_command_response, agent_not_found_response};
+use crate::api::admin_ops::{
+    AgentCommandResponse, agent_command_response, agent_not_found_response,
+};
 use crate::api::codes;
 use crate::api::error::ApiError;
 use crate::api::rate_limit;
@@ -124,4 +126,121 @@ pub async fn dispatch_agent_refresh(
         )
         .into_response(),
     }
+}
+
+/// 批量强制续期客户端证书：`POST /api/v1/admin/agents/credentials:refresh`
+///
+/// 请求体 `{"agent_ids":["…"]}`（必填、非空、自动去重；先全部校验存在性再排队，
+/// 任一台不存在即整体 404，不留半批命令）。
+/// 对每台 agent 排一条 `kind=refresh, what=["credentials"]` 命令：agentd 收到后走 forced
+/// 续期（不看剩余有效期），网关按 `[agent].ca_chain_file` 给新证书拼中间链 —— 用于存量
+/// leaf-only 证书批量补链 / 强制轮换。
+///
+/// 不提供“全量开关”：调用方先 `GET /api/v1/admin/agents` 取列表再明确传 `agent_ids`，
+/// 避免一个没带过滤的请求误扫全量。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchAgentCredentialsRefreshRequest {
+    /// 缺省按空列表处理（仍回 `empty_agent_ids`）；类型不对 / 多余字段才是 `invalid_request_body`。
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct BatchAgentCredentialsRefreshResponse {
+    requested: usize,
+    commands: Vec<AgentCommandResponse>,
+}
+
+pub async fn batch_refresh_agent_credentials(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let Some(Json(input)) = body else {
+        return ApiError::bad_request(codes::EMPTY_AGENT_IDS, "agent_ids must not be empty")
+            .into_response();
+    };
+    let input: BatchAgentCredentialsRefreshRequest = match serde_json::from_value(input) {
+        Ok(input) => input,
+        Err(err) => {
+            return ApiError::bad_request(
+                codes::INVALID_REQUEST_BODY,
+                format!("invalid batch credentials refresh request: {err}"),
+            )
+            .into_response();
+        }
+    };
+    let mut agent_ids: Vec<String> = Vec::new();
+    for raw in &input.agent_ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            return ApiError::bad_request(
+                codes::EMPTY_AGENT_IDS,
+                "agent_ids must not contain an empty agent id",
+            )
+            .into_response();
+        }
+        if !agent_ids.iter().any(|existing| existing == id) {
+            agent_ids.push(id.to_string());
+        }
+    }
+    if agent_ids.is_empty() {
+        return ApiError::bad_request(codes::EMPTY_AGENT_IDS, "agent_ids must not be empty")
+            .into_response();
+    }
+    for agent_id in &agent_ids {
+        if let Some(response) = agent_not_found_response(&state, agent_id).await {
+            return response;
+        }
+    }
+    let actor = admin_actor(&state.config);
+    let params = match serde_json::to_string(&RefreshParams {
+        what: vec![refresh_what::CREDENTIALS.to_string()],
+    }) {
+        Ok(params) => params,
+        Err(err) => {
+            return ApiError::internal(
+                codes::AGENT_COMMAND_STORE_FAILED,
+                "failed to encode refresh params",
+                err,
+            )
+            .into_response();
+        }
+    };
+    let mut commands = Vec::with_capacity(agent_ids.len());
+    for agent_id in &agent_ids {
+        let now = chrono::Utc::now();
+        let command = StoredAgentCommand {
+            command_id: format!("cmd_{agent_id}_refresh_{}", now.timestamp_micros()),
+            agent_id: agent_id.clone(),
+            kind: command_kind::REFRESH.to_string(),
+            params: params.clone(),
+            requested_at_ms: now.timestamp_millis(),
+            acked_at: None,
+            claimed_at: None,
+            outcome: None,
+            detail: None,
+            requested_by: actor.clone(),
+        };
+        if let Err(err) = state.store.enqueue_agent_command(&command, false).await {
+            return ApiError::internal(
+                codes::AGENT_COMMAND_STORE_FAILED,
+                "failed to enqueue agent command",
+                err,
+            )
+            .into_response();
+        }
+        commands.push(agent_command_response(agent_id, Some(command)));
+    }
+    Json(BatchAgentCredentialsRefreshResponse {
+        requested: commands.len(),
+        commands,
+    })
+    .into_response()
 }

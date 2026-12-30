@@ -168,6 +168,7 @@ codes! {
     DISCOVERY_SNAPSHOT_GRANT_BUILD_FAILED => "discovery_snapshot_grant_build_failed",
     DISCOVERY_SNAPSHOT_INVALID => "discovery_snapshot_invalid",
     DISCOVERY_SNAPSHOT_STORE_FAILED => "discovery_snapshot_store_failed",
+    EMPTY_AGENT_IDS => "empty_agent_ids",
     EMPTY_REFRESH_WHAT => "empty_refresh_what",
     GITHUB_RELEASE_RESOLVE_FAILED => "github_release_resolve_failed",
     HOST_METRICS_UNAVAILABLE => "host_metrics_unavailable",
