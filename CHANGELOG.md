@@ -3,12 +3,7 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.101.2-alpha] - 2026-12-30
-
-### 新增
-
-- 管理面新增批量强制续期客户端证书 `POST /api/v1/admin/agents/credentials:refresh`
-  （同 0.101.1：逐台排 `refresh(credentials)` 命令，用于存量 leaf-only 证书补链 / 强制轮换）。
+## [0.102.0-alpha] - 2026-12-30
 
 ### 变更
 
@@ -17,6 +12,19 @@
 - 自定义文件指标从临时 `CustomMetrics` 对齐为正式采集面 `ApplicationMetrics`：
   `/file-metric-sources` 写入/删除物化该面常驻工作（单元 `file-metrics-<source_id>`），
   支持标准授权入口重复授权；旧 `CustomMetrics` 工作在下一次写入时自动迁移。
+
+### 修复
+
+- `/api/v1/agent/initial-config` 的 `instance_name` 不再只由安装码派生：同一张批量安装码
+  下发多台主机时，第 2 台起会因同名生成相同 `agent_id` 被 `duplicate_agent_registration` 拒掉。
+  现每次下发都带随机后缀，仍保证克隆机（共享 machine-id）也能各自成号。
+
+## [0.101.2-alpha] - 2026-12-30
+
+### 新增
+
+- 管理面新增批量强制续期客户端证书 `POST /api/v1/admin/agents/credentials:refresh`
+  （同 0.101.1：逐台排 `refresh(credentials)` 命令，用于存量 leaf-only 证书补链 / 强制轮换）。
 
 ### 修复
 
