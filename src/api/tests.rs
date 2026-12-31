@@ -31483,6 +31483,29 @@ async fn baseline_agent_poll_content_report_and_status_roundtrip() {
             .expect("statuses")
             .is_empty()
     );
+    let by_agent = get_view(
+        &state,
+        &format!("/api/v1/admin/baselines/status?agent_id={agent_id}"),
+    )
+    .await;
+    assert_eq!(by_agent["statuses"].as_array().expect("statuses").len(), 1);
+    let other_agent = get_view(
+        &state,
+        "/api/v1/admin/baselines/status?agent_id=some-other-agent",
+    )
+    .await;
+    assert!(
+        other_agent["statuses"]
+            .as_array()
+            .expect("statuses")
+            .is_empty()
+    );
+    assert!(
+        filtered_out["statuses"]
+            .as_array()
+            .expect("statuses")
+            .is_empty()
+    );
 
     // 同一份状态重复上报：不追加事件。
     let response = post_agent_json_to_router(

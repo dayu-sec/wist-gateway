@@ -650,6 +650,8 @@ pub(super) async fn activate_recorded(
 #[derive(Debug, Deserialize)]
 pub struct BaselineStatusQuery {
     #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
     pub baseline_id: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
@@ -694,6 +696,11 @@ pub async fn view_baseline_statuses(
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
+    let agent_filter = query
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let baseline_id = query
         .baseline_id
         .as_deref()
@@ -711,6 +718,7 @@ pub async fn view_baseline_statuses(
     let now = chrono::Utc::now();
     let statuses = rows
         .into_iter()
+        .filter(|row| agent_filter.is_none_or(|wanted| row.agent_id == wanted))
         .filter(|row| state_filter.is_none_or(|wanted| row.state == wanted))
         .map(|row| {
             let stale = chrono::DateTime::parse_from_rfc3339(&row.updated_at)
