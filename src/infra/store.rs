@@ -844,6 +844,44 @@ pub struct StoredBaselineTrustAnchor {
     pub added_by: String,
     pub added_at: String,
 }
+
+/// Agent 上报的基线最新状态（`agent_baseline_status`，每个 agent × baseline 一行）。
+///
+/// B2 只建表与存储接口；agent 面 `:report` 在 B3 接入。`steps_json` / `observed_json`
+/// 保存上报的原始 JSON，不做二次解释（与 B3 契约同口径）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredBaselineStatus {
+    pub agent_id: String,
+    pub baseline_id: String,
+    pub version: String,
+    /// `applied` / `failed` / `skipped` / `unsupported` 等（B3 闭集）。
+    pub state: String,
+    pub reason: Option<String>,
+    pub steps_json: String,
+    pub observed_json: String,
+    pub tool_version: Option<String>,
+    pub applied_at: Option<String>,
+    pub observed_at: Option<String>,
+    pub backup_ref: Option<String>,
+    pub updated_at: String,
+}
+
+/// 基线状态变化 / 漂移 / 失败历史（`agent_baseline_event`，只增不改）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredBaselineEvent {
+    pub id: i64,
+    pub agent_id: String,
+    pub baseline_id: String,
+    pub version: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub steps_json: String,
+    pub observed_json: String,
+    pub observed_at: Option<String>,
+    pub received_at: String,
+}
 /// 时序指标样本 DTO（历史在 VictoriaMetrics，库里只留最近值）。
 ///
 /// 带 `#[jumo]` 注解是因为它作为 `RecentOnlineRegisteredAgent.metrics_history` 的
@@ -2812,6 +2850,26 @@ pub trait Store: Send + Sync + fmt::Debug {
         &self,
         anchor: &StoredBaselineTrustAnchor,
     ) -> StoreResult<()>;
+
+    /// 写入 / 覆盖某 agent × baseline 的最新状态（`(agent_id, baseline_id)` 主键）。
+    async fn upsert_baseline_status(&self, status: &StoredBaselineStatus) -> StoreResult<()>;
+
+    /// 最新状态列表：可选按 `baseline_id` 过滤（空 = 全部）。
+    async fn list_baseline_statuses(
+        &self,
+        baseline_id: Option<&str>,
+    ) -> StoreResult<Vec<StoredBaselineStatus>>;
+
+    /// 追加一条状态变化 / 漂移 / 失败事件，返回新行 id。
+    async fn append_baseline_event(&self, event: &StoredBaselineEvent) -> StoreResult<i64>;
+
+    /// 事件历史：可按 `agent_id` / `baseline_id` 过滤，时间倒序，`limit` 生效。
+    async fn list_baseline_events(
+        &self,
+        agent_id: Option<&str>,
+        baseline_id: Option<&str>,
+        limit: u64,
+    ) -> StoreResult<Vec<StoredBaselineEvent>>;
 
     /// **谁还锁在旧版目录**：按 `catalog_version` 分组统计常驻工作数（设计 §8.3）。
     ///

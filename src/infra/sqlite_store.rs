@@ -73,6 +73,8 @@ pub struct SqliteStore {
 ///
 /// 第二个元素只是审计/报错用的说明，进 `sql_error` 的 `detail`。
 const DELETE_AGENT_TABLES: &[(&str, &str)] = &[
+    ("agent_baseline_event", "delete agent baseline event"),
+    ("agent_baseline_status", "delete agent baseline status"),
     (
         "agent_purpose_suggestion",
         "delete agent purpose suggestion",
@@ -815,6 +817,38 @@ fn baseline_trust_anchor_from_row(row: &SqliteRow) -> StoreResult<StoredBaseline
         source_ref: column!(row, "source_ref"),
         added_by: column!(row, "added_by"),
         added_at: column!(row, "added_at"),
+    })
+}
+
+fn baseline_status_from_row(row: &SqliteRow) -> StoreResult<StoredBaselineStatus> {
+    Ok(StoredBaselineStatus {
+        agent_id: column!(row, "agent_id"),
+        baseline_id: column!(row, "baseline_id"),
+        version: column!(row, "version"),
+        state: column!(row, "state"),
+        reason: column_opt!(row, "reason"),
+        steps_json: column!(row, "steps_json"),
+        observed_json: column!(row, "observed_json"),
+        tool_version: column_opt!(row, "tool_version"),
+        applied_at: column_opt!(row, "applied_at"),
+        observed_at: column_opt!(row, "observed_at"),
+        backup_ref: column_opt!(row, "backup_ref"),
+        updated_at: column!(row, "updated_at"),
+    })
+}
+
+fn baseline_event_from_row(row: &SqliteRow) -> StoreResult<StoredBaselineEvent> {
+    Ok(StoredBaselineEvent {
+        id: column!(row, "id"),
+        agent_id: column!(row, "agent_id"),
+        baseline_id: column!(row, "baseline_id"),
+        version: column!(row, "version"),
+        state: column!(row, "state"),
+        reason: column_opt!(row, "reason"),
+        steps_json: column!(row, "steps_json"),
+        observed_json: column!(row, "observed_json"),
+        observed_at: column_opt!(row, "observed_at"),
+        received_at: column!(row, "received_at"),
     })
 }
 
@@ -5334,6 +5368,104 @@ impl Store for SqliteStore {
         .await
         .map_err(|err| sql_error(err, "upsert baseline trust anchor"))?;
         Ok(())
+    }
+
+    async fn upsert_baseline_status(&self, status: &StoredBaselineStatus) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO agent_baseline_status (agent_id, baseline_id, version, state, reason, \
+             steps_json, observed_json, tool_version, applied_at, observed_at, backup_ref, \
+             updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT (agent_id, baseline_id) DO UPDATE SET version = excluded.version, \
+             state = excluded.state, reason = excluded.reason, steps_json = excluded.steps_json, \
+             observed_json = excluded.observed_json, tool_version = excluded.tool_version, \
+             applied_at = excluded.applied_at, observed_at = excluded.observed_at, \
+             backup_ref = excluded.backup_ref, updated_at = excluded.updated_at",
+        )
+        .bind(&status.agent_id)
+        .bind(&status.baseline_id)
+        .bind(&status.version)
+        .bind(&status.state)
+        .bind(&status.reason)
+        .bind(&status.steps_json)
+        .bind(&status.observed_json)
+        .bind(&status.tool_version)
+        .bind(&status.applied_at)
+        .bind(&status.observed_at)
+        .bind(&status.backup_ref)
+        .bind(&status.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "upsert baseline status"))?;
+        Ok(())
+    }
+
+    async fn list_baseline_statuses(
+        &self,
+        baseline_id: Option<&str>,
+    ) -> StoreResult<Vec<StoredBaselineStatus>> {
+        let rows = sqlx::query(
+            "SELECT agent_id, baseline_id, version, state, reason, steps_json, observed_json, \
+             tool_version, applied_at, observed_at, backup_ref, updated_at \
+             FROM agent_baseline_status \
+             WHERE (?1 IS NULL OR baseline_id = ?1) \
+             ORDER BY updated_at DESC, agent_id ASC",
+        )
+        .bind(baseline_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "list baseline statuses"))?;
+        let mut statuses = Vec::with_capacity(rows.len());
+        for row in rows {
+            statuses.push(baseline_status_from_row(&row)?);
+        }
+        Ok(statuses)
+    }
+
+    async fn append_baseline_event(&self, event: &StoredBaselineEvent) -> StoreResult<i64> {
+        let result = sqlx::query(
+            "INSERT INTO agent_baseline_event (agent_id, baseline_id, version, state, reason, \
+             steps_json, observed_json, observed_at, received_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(&event.agent_id)
+        .bind(&event.baseline_id)
+        .bind(&event.version)
+        .bind(&event.state)
+        .bind(&event.reason)
+        .bind(&event.steps_json)
+        .bind(&event.observed_json)
+        .bind(&event.observed_at)
+        .bind(&event.received_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "append baseline event"))?;
+        Ok(result.last_insert_rowid())
+    }
+
+    async fn list_baseline_events(
+        &self,
+        agent_id: Option<&str>,
+        baseline_id: Option<&str>,
+        limit: u64,
+    ) -> StoreResult<Vec<StoredBaselineEvent>> {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, baseline_id, version, state, reason, steps_json, \
+             observed_json, observed_at, received_at \
+             FROM agent_baseline_event \
+             WHERE (?1 IS NULL OR agent_id = ?1) AND (?2 IS NULL OR baseline_id = ?2) \
+             ORDER BY id DESC LIMIT ?3",
+        )
+        .bind(agent_id)
+        .bind(baseline_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| sql_error(err, "list baseline events"))?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            events.push(baseline_event_from_row(&row)?);
+        }
+        Ok(events)
     }
 
     async fn list_baseline_activations(
@@ -10805,6 +10937,135 @@ mod tests {
         assert!(log[0].0.is_none());
         assert_eq!(log[0].1.as_str(), "blp-a");
         assert_eq!((log[2].3.as_str(), log[2].2), ("rollback", 3));
+    }
+
+    #[tokio::test]
+    async fn migration_adds_all_baseline_tables() {
+        let store = store().await;
+        for table in [
+            "baseline_package",
+            "baseline_active",
+            "baseline_activation_log",
+            "baseline_trust_anchor",
+            "agent_baseline_status",
+            "agent_baseline_event",
+        ] {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            )
+            .bind(table)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(count, 1, "缺失基线相关表：{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn baseline_status_upsert_and_events_history() {
+        let store = store().await;
+        let status = |state: &str, observed_at: &str| StoredBaselineStatus {
+            agent_id: "agent-1".to_string(),
+            baseline_id: "windows.sysmon".to_string(),
+            version: "15.31+2026.12.1".to_string(),
+            state: state.to_string(),
+            reason: Some("first_run".to_string()),
+            steps_json: r#"{"install":"ok"}"#.to_string(),
+            observed_json: r#"{"service_running":true}"#.to_string(),
+            tool_version: Some("1.0.0".to_string()),
+            applied_at: Some(observed_at.to_string()),
+            observed_at: Some(observed_at.to_string()),
+            backup_ref: None,
+            updated_at: observed_at.to_string(),
+        };
+        store
+            .upsert_baseline_status(&status("applied", "2026-12-30T01:00:00Z"))
+            .await
+            .unwrap();
+        store
+            .upsert_baseline_status(&status("drifted", "2026-12-30T02:00:00Z"))
+            .await
+            .unwrap();
+        let statuses = store.list_baseline_statuses(None).await.unwrap();
+        assert_eq!(statuses.len(), 1, "同一 agent × baseline 只能保留最新一行");
+        assert_eq!(statuses[0].state, "drifted");
+        assert_eq!(statuses[0].updated_at, "2026-12-30T02:00:00Z");
+        assert!(
+            store
+                .list_baseline_statuses(Some("linux.audit"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let event = |state: &str, received_at: &str| StoredBaselineEvent {
+            id: 0,
+            agent_id: "agent-1".to_string(),
+            baseline_id: "windows.sysmon".to_string(),
+            version: "15.31+2026.12.1".to_string(),
+            state: state.to_string(),
+            reason: None,
+            steps_json: "{}".to_string(),
+            observed_json: "{}".to_string(),
+            observed_at: Some(received_at.to_string()),
+            received_at: received_at.to_string(),
+        };
+        let first_id = store
+            .append_baseline_event(&event("applied", "2026-12-30T01:00:00Z"))
+            .await
+            .unwrap();
+        let second_id = store
+            .append_baseline_event(&event("drifted", "2026-12-30T02:00:00Z"))
+            .await
+            .unwrap();
+        assert!(second_id > first_id);
+        let events = store
+            .list_baseline_events(Some("agent-1"), Some("windows.sysmon"), 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].id, second_id, "事件应时间倒序");
+        assert_eq!(events[0].state, "drifted");
+        assert_eq!(events[1].state, "applied");
+        assert!(
+            store
+                .list_baseline_events(Some("agent-other"), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn baseline_trust_anchor_is_a_single_overwritten_row() {
+        let store = store().await;
+        assert!(store.baseline_trust_anchor().await.unwrap().is_none());
+        let anchor = |fingerprint: &str, source: &str| StoredBaselineTrustAnchor {
+            public_key: "-----BEGIN PUBLIC KEY-----\npem\n-----END PUBLIC KEY-----".to_string(),
+            fingerprint: fingerprint.to_string(),
+            source: source.to_string(),
+            source_ref: "origin".to_string(),
+            added_by: "admin".to_string(),
+            added_at: "2026-12-30T00:00:00Z".to_string(),
+        };
+        store
+            .upsert_baseline_trust_anchor(&anchor("fp-admin", "admin"))
+            .await
+            .unwrap();
+        store
+            .upsert_baseline_trust_anchor(&anchor("fp-center", "center"))
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM baseline_trust_anchor")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "信任锚是单例行，轮换即覆盖");
+        let stored = store.baseline_trust_anchor().await.unwrap().unwrap();
+        assert_eq!(
+            (stored.fingerprint.as_str(), stored.source.as_str()),
+            ("fp-center", "center")
+        );
     }
 
     /// 执行结果列表：**时间倒序**、`limit` 生效、按 agent 隔离。
