@@ -142,6 +142,9 @@ mod knowledge_ops;
 mod baseline_ops;
 // NOTE(hand-added): 「安全基线包下发」通道（环回写入）。见 api/baseline_package.rs 说明。
 mod baseline_package;
+// NOTE(hand-added): agent 面安全基线端点（B3）：`baselines:poll` / `:content` / `:report`。
+// 旧 agentd 从不调；新 agentd 遇旧网关 404 保持本机现状。见 api/agent_baselines.rs。
+mod agent_baselines;
 // NOTE(hand-added): 灰度发布计划（模型 Control.Rollout）：创建/列表/批准/推进/查看。
 // 计划是编排层，批准/推进时才物化成 OneShotWork；与 agent_ops 的 submit_work_result
 // 通过 reconcile_rollout_entry 回填条目。重新生成控制面代码时需回补本模块与下方路由。
@@ -265,8 +268,8 @@ use admin_ops::{
 };
 use baseline_ops::{
     activate_baseline_package, list_baseline_packages, record_baseline_package,
-    record_baseline_trust_anchor, view_baseline_package, view_baseline_trust_anchor,
-    view_baselines,
+    record_baseline_trust_anchor, view_baseline_package, view_baseline_statuses,
+    view_baseline_trust_anchor, view_baselines,
 };
 use collection_settings::{update_collection_settings, view_collection_settings};
 use content_ops::view_content;
@@ -1122,6 +1125,10 @@ pub fn router_with_state(state: ApiState) -> Router {
         // NOTE(hand-added): 端点安全基线包的管理面（B2）。与知识库同一姿态：录入 ≠ 生效。
         // 重新生成控制面代码时这几条路由与 `api/baseline_ops.rs` 都要保住。
         .route("/api/v1/admin/baselines", get(view_baselines))
+        .route(
+            "/api/v1/admin/baselines/status",
+            get(view_baseline_statuses),
+        )
         .route(
             "/api/v1/admin/baselines/trust-anchor",
             get(view_baseline_trust_anchor).post(record_baseline_trust_anchor),

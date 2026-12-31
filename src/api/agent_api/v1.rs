@@ -3,8 +3,12 @@
 //! 冻结基线：只做**加性**兼容不动它；需要非加性变更就新开 `v2`（另一组路由 + 另一组报文类型），
 //! 本模块**只增不删**。
 
-use axum::routing::{MethodRouter, post};
+use axum::{
+    extract::DefaultBodyLimit,
+    routing::{MethodRouter, post},
+};
 
+use super::super::agent_baselines::{fetch_baseline_content, poll_baselines, report_baselines};
 use super::super::agent_log_sources::agent_log_sources;
 use super::super::agent_ops::{
     ack_work, poll_agent_uplink, poll_control_commands, poll_discovery_policies,
@@ -73,6 +77,14 @@ pub fn routes() -> Vec<(&'static str, MethodRouter<ApiState>)> {
         (
             "/weak-password-dictionary:poll",
             post(poll_weak_password_dictionary),
+        ),
+        // 安全基线（B3）：poll 当前生效基线元数据 / 按内容寻址取字节 / 上报状态。
+        // 旧 agentd 从不调；新 agentd 遇旧网关 404 保持本机现状。
+        ("/baselines:poll", post(poll_baselines)),
+        ("/baselines:content", post(fetch_baseline_content)),
+        (
+            "/baselines:report",
+            post(report_baselines).layer(DefaultBodyLimit::max(64 * 1024)),
         ),
         // 确认收到某份工作（常驻工作带生效版本）。
         ("/work:ack", post(ack_work)),

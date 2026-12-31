@@ -31171,6 +31171,448 @@ async fn baseline_package_loopback_requires_loopback_and_activates() {
     assert_eq!(view["generation"], 1);
 }
 
+// ── 安全基线 agent 面（B3）：poll / content / report + 管理面状态视图 ─────────────
+
+#[tokio::test]
+async fn baseline_agent_poll_content_report_and_status_roundtrip() {
+    let env = TestEnv::new_without_content().await;
+    let key_root = crate::test_support::unique_temp_dir("wist-baseline-b3-key");
+    let signing = crate::test_support::knowledge_signing_key(&key_root);
+    let public_key = std::fs::read_to_string(&signing.public_pem_path).expect("read pubkey");
+    let root = crate::test_support::unique_temp_dir("wist-baseline-b3-pkg");
+    let tarball = crate::test_support::baseline_package_tarball(&root);
+    crate::test_support::sign_knowledge_package(&tarball, &signing.private_key);
+    let sha = crate::infra::bytes_sha256_hex(&std::fs::read(&tarball).expect("read tarball"));
+    let state = super::build_state(env.config.clone(), Arc::clone(&env.store_handle));
+
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/trust-anchor",
+        &serde_json::json!({ "public_key": public_key }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = post_to_state(
+        &state,
+        "/api/v1/admin/baselines/packages",
+        &serde_json::json!({
+            "source": tarball.to_string_lossy(),
+            "sha256": sha,
+            "activate": true,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let agent_id = enroll_agent_credential(&env).await;
+    let poll_body = |platform: &str| {
+        serde_json::json!({
+            "api_version": "v1",
+            "kind": "baseline_poll",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+            "platform": platform,
+            "requested_at": "2026-12-30T00:00:00Z",
+        })
+    };
+
+    // poll 需要 agent 身份（缺失 / 冒充都不行）。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:poll",
+        None,
+        &poll_body("windows"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // windows：只返回 content store 里已有的 artifact（vendor installer 未拉取 → 不返回）。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:poll",
+        Some("some-other-agent"),
+        &poll_body("windows"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:poll",
+        Some(&agent_id),
+        &poll_body("windows"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let polled: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(polled["schema"], "wist.agent_baselines/v1");
+    assert_eq!(polled["api_version"], "v1");
+    assert_eq!(polled["kind"], "baseline_poll");
+    assert_eq!(polled["available"], true);
+    let baselines = polled["baselines"].as_array().expect("baselines");
+    assert_eq!(baselines.len(), 1, "{polled}");
+    assert_eq!(baselines[0]["id"], "windows.sysmon");
+    assert_eq!(baselines[0]["platform"], "windows");
+    assert_eq!(baselines[0]["recipe"], "windows_sysmon");
+    let artifacts = baselines[0]["artifacts"].as_array().expect("artifacts");
+    assert_eq!(
+        artifacts.len(),
+        1,
+        "vendor installer 未拉取时不应下发：{polled}"
+    );
+    assert_eq!(artifacts[0]["role"], "config");
+    assert_eq!(artifacts[0]["source"], "package");
+    let config_sha =
+        crate::infra::bytes_sha256_hex(crate::test_support::TEST_BASELINE_SYSMON_CONFIG.as_bytes());
+    assert_eq!(artifacts[0]["sha256"], config_sha);
+    assert_eq!(
+        artifacts[0]["size"],
+        crate::test_support::TEST_BASELINE_SYSMON_CONFIG.len()
+    );
+
+    // linux：rules artifact 已在内容库。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:poll",
+        Some(&agent_id),
+        &poll_body("linux"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let polled_linux: serde_json::Value = decode_json_response(response).await;
+    let linux = polled_linux["baselines"]
+        .as_array()
+        .expect("linux baselines");
+    assert_eq!(linux.len(), 1);
+    assert_eq!(linux[0]["id"], "linux.audit");
+    let rules_sha =
+        crate::infra::bytes_sha256_hex(crate::test_support::TEST_BASELINE_AUDIT_RULES.as_bytes());
+    assert_eq!(linux[0]["artifacts"][0]["role"], "rules");
+    assert_eq!(linux[0]["artifacts"][0]["sha256"], rules_sha);
+
+    // 无该平台条目：available 仍 true，baselines 为空。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:poll",
+        Some(&agent_id),
+        &poll_body("darwin"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let polled_empty: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(polled_empty["available"], true);
+    assert!(
+        polled_empty["baselines"]
+            .as_array()
+            .expect("baselines")
+            .is_empty()
+    );
+
+    // poll 契约版本/kind 校验。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:poll",
+        Some(&agent_id),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "other",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+            "platform": "windows",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "invalid_baseline_poll");
+
+    // content：按内容寻址返回原始字节与响应头。
+    let content_body = serde_json::json!({
+        "api_version": "v1",
+        "kind": "baseline_content",
+        "agent_id": agent_id,
+        "instance_id": "node-a",
+        "sha256": rules_sha,
+    });
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:content",
+        Some(&agent_id),
+        &content_body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-baseline-sha256")
+            .and_then(|value| value.to_str().ok()),
+        Some(rules_sha.as_str())
+    );
+    let expected_len = crate::test_support::TEST_BASELINE_AUDIT_RULES.len();
+    assert_eq!(
+        response
+            .headers()
+            .get("content-length")
+            .and_then(|value| value.to_str().ok()),
+        Some(expected_len.to_string().as_str())
+    );
+    let bytes = body_bytes(response).await;
+    assert_eq!(
+        bytes.as_ref(),
+        crate::test_support::TEST_BASELINE_AUDIT_RULES.as_bytes()
+    );
+
+    // content：不存在 → 404；非法摘要 → 400。
+    let missing = serde_json::json!({
+        "api_version": "v1",
+        "kind": "baseline_content",
+        "agent_id": agent_id,
+        "instance_id": "node-a",
+        "sha256": "f".repeat(64),
+    });
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:content",
+        Some(&agent_id),
+        &missing,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "baseline_content_not_found");
+    let invalid = serde_json::json!({
+        "api_version": "v1",
+        "kind": "baseline_content",
+        "agent_id": agent_id,
+        "instance_id": "node-a",
+        "sha256": "not-a-sha",
+    });
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:content",
+        Some(&agent_id),
+        &invalid,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["error"]["code"], "invalid_baseline_content");
+
+    // report：合法上报 → accepted；管理面状态视图可读；仅变化时追加事件。
+    let report_item = |state: &str, service: &str| {
+        serde_json::json!({
+            "baseline_id": "linux.audit",
+            "version": "2026.12.1",
+            "steps": {
+                "install": { "result": "skipped", "reason": null, "detail": "auditd already installed" },
+                "configure": { "result": "ok", "reason": null, "detail": null },
+                "enable": { "result": "ok", "reason": null, "detail": "auditd active; 2 keys loaded" },
+            },
+            "observed": { "managed_sha256": rules_sha, "service": service, "enabled": "1" },
+            "state": state,
+            "reason": null,
+            "tool_version": "3.1.1",
+            "applied_at": "2026-12-30T00:00:00Z",
+            "observed_at": "2026-12-30T00:00:05Z",
+            "backup_ref": null,
+        })
+    };
+    let report_body = |state: &str, service: &str| {
+        serde_json::json!({
+            "api_version": "v1",
+            "kind": "baseline_report",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+            "reports": [report_item(state, service)],
+        })
+    };
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:report",
+        Some(&agent_id),
+        &report_body("in_sync", "active"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let ack: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(ack["schema"], "wist.agent_baselines/v1");
+    assert_eq!(ack["api_version"], "v1");
+    assert_eq!(ack["kind"], "baseline_report");
+    assert_eq!(ack["accepted"], true);
+
+    let status_view = get_view(&state, "/api/v1/admin/baselines/status").await;
+    let statuses = status_view["statuses"].as_array().expect("statuses");
+    assert_eq!(statuses.len(), 1, "{status_view}");
+    assert_eq!(statuses[0]["agent_id"], agent_id);
+    assert_eq!(statuses[0]["baseline_id"], "linux.audit");
+    assert_eq!(statuses[0]["state"], "in_sync");
+    assert_eq!(statuses[0]["stale"], false);
+    assert_eq!(statuses[0]["steps"]["install"]["result"], "skipped");
+    assert_eq!(statuses[0]["observed"]["service"], "active");
+    let filtered = get_view(
+        &state,
+        "/api/v1/admin/baselines/status?baseline_id=linux.audit&state=in_sync",
+    )
+    .await;
+    assert_eq!(filtered["statuses"].as_array().expect("statuses").len(), 1);
+    let filtered_out = get_view(
+        &state,
+        "/api/v1/admin/baselines/status?baseline_id=windows.sysmon",
+    )
+    .await;
+    assert!(
+        filtered_out["statuses"]
+            .as_array()
+            .expect("statuses")
+            .is_empty()
+    );
+
+    // 同一份状态重复上报：不追加事件。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:report",
+        Some(&agent_id),
+        &report_body("in_sync", "active"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = env
+        .store_handle
+        .list_baseline_events(Some(&agent_id), Some("linux.audit"), 10)
+        .await
+        .expect("list events");
+    assert_eq!(events.len(), 1, "状态未变不应追加事件");
+    assert_eq!(events[0].state, "in_sync");
+
+    // 状态变化：追加事件并覆盖最新状态。
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:report",
+        Some(&agent_id),
+        &report_body("drifted", "inactive"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = env
+        .store_handle
+        .list_baseline_events(Some(&agent_id), Some("linux.audit"), 10)
+        .await
+        .expect("list events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].state, "drifted", "最新事件在前");
+    let drifted = get_view(&state, "/api/v1/admin/baselines/status?state=drifted").await;
+    assert_eq!(drifted["statuses"].as_array().expect("statuses").len(), 1);
+    assert_eq!(drifted["statuses"][0]["state"], "drifted");
+
+    // report 校验：未知 state / reason / baseline_id / steps result / kind 均 400；无身份 401。
+    for bad in [
+        {
+            let mut body = report_body("in_sync", "active");
+            body["reports"][0]["state"] = serde_json::json!("bogus");
+            body
+        },
+        {
+            let mut body = report_body("in_sync", "active");
+            body["reports"][0]["reason"] = serde_json::json!("bogus");
+            body
+        },
+        {
+            let mut body = report_body("in_sync", "active");
+            body["reports"][0]["baseline_id"] = serde_json::json!("bogus.id");
+            body
+        },
+        {
+            let mut body = report_body("in_sync", "active");
+            body["reports"][0]["steps"]["install"]["result"] = serde_json::json!("weird");
+            body
+        },
+        {
+            let mut body = report_body("in_sync", "active");
+            body["kind"] = serde_json::json!("other");
+            body
+        },
+    ] {
+        let response = post_agent_json_to_router(
+            &env.config,
+            &env.store_handle,
+            "/api/v1/agent/baselines:report",
+            Some(&agent_id),
+            &bad,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        let body: serde_json::Value = decode_json_response(response).await;
+        assert_eq!(body["error"]["code"], "invalid_baseline_report");
+    }
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:report",
+        None,
+        &report_body("in_sync", "active"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // 单次 report 超过 64 KiB → 413。
+    let mut oversized = report_body("in_sync", "active");
+    oversized["reports"][0]["steps"]["install"]["detail"] =
+        serde_json::json!("x".repeat(70 * 1024));
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:report",
+        Some(&agent_id),
+        &oversized,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn baseline_agent_poll_without_active_package_returns_empty_available_list() {
+    let env = TestEnv::new_without_content().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    let response = post_agent_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/agent/baselines:poll",
+        Some(&agent_id),
+        &serde_json::json!({
+            "api_version": "v1",
+            "kind": "baseline_poll",
+            "agent_id": agent_id,
+            "instance_id": "node-a",
+            "platform": "windows",
+            "requested_at": "2026-12-30T00:00:00Z",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(body["available"], true);
+    assert!(body["baselines"].as_array().expect("baselines").is_empty());
+}
+
 /// 管理面解析 wist-hub 组件/版本：未配置 400、输入非法 400、鉴权头与 version/target 转发。
 #[tokio::test]
 async fn hub_resolve_queries_component_version_and_target() {

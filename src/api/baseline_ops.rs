@@ -11,7 +11,7 @@ use super::knowledge_ops::DEFAULT_ACTOR;
 use super::{ApiState, codes, rate_limit};
 use axum::{
     Json,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -24,6 +24,9 @@ use crate::app::baseline::{
 use crate::infra::{BaselineActivation, StoredBaselinePackage, StoredBaselineTrustAnchor};
 
 const ACTIVATION_LOG_LIMIT: u64 = 20;
+/// 管理面状态视图的「陈旧」阈值：agentd 轮询 5 分钟、稳定心跳约 10 分钟，
+/// 超过 15 分钟没有更新就标 stale（可能离线或卡住）。
+const BASELINE_STATUS_STALE_AFTER_SECONDS: i64 = 15 * 60;
 
 // ── 请求体 ──────────────────────────────────────────────────────────────────
 
@@ -641,6 +644,105 @@ pub(super) async fn activate_recorded(
         .await
         .map_err(|err| store_failure("切基线生效指针失败", err.display_chain()))?;
     Ok(())
+}
+
+/// `GET /api/v1/admin/baselines/status` 的过滤参数。
+#[derive(Debug, Deserialize)]
+pub struct BaselineStatusQuery {
+    #[serde(default)]
+    pub baseline_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct BaselineStatusView {
+    agent_id: String,
+    baseline_id: String,
+    version: String,
+    state: String,
+    reason: Option<String>,
+    steps: serde_json::Value,
+    observed: serde_json::Value,
+    tool_version: Option<String>,
+    applied_at: Option<String>,
+    observed_at: Option<String>,
+    backup_ref: Option<String>,
+    updated_at: String,
+    stale: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BaselineStatusesView {
+    statuses: Vec<BaselineStatusView>,
+    stale_after_seconds: i64,
+    returned_at: String,
+}
+
+fn status_json(raw: &str) -> serde_json::Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+/// `GET /api/v1/admin/baselines/status`：每 agent × baseline 的最新状态（可按 baseline_id / state 过滤）。
+pub async fn view_baseline_statuses(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    rate_limit::OptionalConnectInfo(client): rate_limit::OptionalConnectInfo,
+    Query(query): Query<BaselineStatusQuery>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let baseline_id = query
+        .baseline_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let state_filter = query
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let rows = match state.store.list_baseline_statuses(baseline_id).await {
+        Ok(rows) => rows,
+        Err(err) => return store_failure("读取基线状态失败", err.display_chain()),
+    };
+    let now = chrono::Utc::now();
+    let statuses = rows
+        .into_iter()
+        .filter(|row| state_filter.is_none_or(|wanted| row.state == wanted))
+        .map(|row| {
+            let stale = chrono::DateTime::parse_from_rfc3339(&row.updated_at)
+                .map(|at| {
+                    now.signed_duration_since(at.with_timezone(&chrono::Utc))
+                        .num_seconds()
+                        > BASELINE_STATUS_STALE_AFTER_SECONDS
+                })
+                .unwrap_or(true);
+            BaselineStatusView {
+                agent_id: row.agent_id,
+                baseline_id: row.baseline_id,
+                version: row.version,
+                state: row.state,
+                reason: row.reason,
+                steps: status_json(&row.steps_json),
+                observed: status_json(&row.observed_json),
+                tool_version: row.tool_version,
+                applied_at: row.applied_at,
+                observed_at: row.observed_at,
+                backup_ref: row.backup_ref,
+                updated_at: row.updated_at,
+                stale,
+            }
+        })
+        .collect();
+    Json(BaselineStatusesView {
+        statuses,
+        stale_after_seconds: BASELINE_STATUS_STALE_AFTER_SECONDS,
+        returned_at: now.to_rfc3339(),
+    })
+    .into_response()
 }
 
 /// `GET /api/v1/admin/baselines/trust-anchor`：当前基线验签公钥（信任锚）。
