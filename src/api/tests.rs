@@ -12403,6 +12403,76 @@ async fn admin_exposure_investigation_injects_configured_network_level() {
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+/// 中心下发「发现快照立即重采」（gateway-plane）：只允许环回、中心铸号原样落库、复用 `refresh_facts`。
+#[tokio::test]
+async fn gateway_plane_fact_refresh_is_loopback_and_reuses_refresh_facts() {
+    let env = TestEnv::new().await;
+    let agent_id = enroll_agent_credential(&env).await;
+    let uri = format!("/api/v1/gateway/agents/{agent_id}/fact-refresh");
+    let loopback = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)));
+
+    // 1) 非环回：拒绝 —— 这条通道只给同机 gwlinkd。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        &uri,
+        Some(std::net::SocketAddr::from(([10, 0, 0, 7], 40_000))),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // 2) 环回：202 + 中心铸的 command_id 落库，kind 复用 agentd 既有的 `refresh_facts`。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        &uri,
+        loopback,
+        &serde_json::json!({
+            "command_id": "cmd_center_fr_1",
+            "requested_by": "center:alice",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let receipt: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(receipt["command_id"], "cmd_center_fr_1");
+    assert_eq!(receipt["kind"], "refresh_facts");
+    assert_eq!(receipt["requested_by"], "center:alice");
+    let stored = env
+        .store
+        .get_agent_command("cmd_center_fr_1")
+        .await
+        .expect("store")
+        .expect("command exists");
+    assert_eq!(stored.kind, "refresh_facts");
+    assert_eq!(stored.agent_id, agent_id);
+
+    // 3) 非法 command_id：400 + 稳定码（与其它 gateway-plane 通道同口径）。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        &uri,
+        loopback,
+        &serde_json::json!({ "command_id": "cmd/1" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = decode_json_response(response).await;
+    assert_eq!(error["error"]["code"], "fact_refresh_bad_params");
+
+    // 4) 未知 agent：404。
+    let response = post_loopback_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/gateway/agents/agent-nope/fact-refresh",
+        loopback,
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 /// 中心下发通道（gateway-plane）：环回限定 + 中心铸号 + 幂等 + 在飞闸。
 ///
 /// 这四条都是与 admin 端点的**差别**所在：admin 自己铸号、可被连点取代；

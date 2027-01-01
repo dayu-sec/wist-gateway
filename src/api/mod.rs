@@ -45,6 +45,9 @@ mod action_results;
 mod agent_channel;
 // NOTE(hand-added): 响应授权单（时间窗授权）。与 `action_approval` 并列的第二条授权来源：
 // 窗口内满足风险上限的动作可免逐次审批。见 api/response_grants.rs。
+// NOTE(hand-added): 中心下发「发现快照立即重采」（环回；gwlinkd → 网关）。
+// 复用既有的 `refresh_facts` agent 命令；见 api/fact_refresh.rs。
+mod fact_refresh;
 mod facts;
 mod install;
 mod investigations;
@@ -224,6 +227,7 @@ use exposure_settings::{
     clear_exposure_settings, update_exposure_settings, view_exposure_settings,
 };
 use faces::{view_faces_overview, view_host_faces};
+use fact_refresh::gateway_launch_agent_fact_refresh;
 use facts::{
     gateway_launch_agent_fact_extraction, get_agent_fact_extraction, launch_agent_fact_extraction,
 };
@@ -578,6 +582,11 @@ pub fn router_with_state(state: ApiState) -> Router {
         .route(
             &format!("/api/v1/gateway/agents/{{agent_id}}/{FACT_EXTRACT_SEGMENT}"),
             post(gateway_launch_agent_fact_extraction),
+        )
+        // NOTE(hand-added): 中心下发「发现快照立即重采」（环回；gwlinkd → 网关）。
+        .route(
+            "/api/v1/gateway/agents/{agent_id}/fact-refresh",
+            post(gateway_launch_agent_fact_refresh),
         )
         // NOTE(hand-added): 接入请求通道（环回；CR-003）。见上方 `mod link_request` 说明。
         .route(

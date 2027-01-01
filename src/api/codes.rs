@@ -125,6 +125,7 @@ codes! {
     WATCH_FLOW_BAD_PARAMS => "watch_flow_bad_params",
     WATCH_FLOW_UNSUPPORTED => "watch_flow_unsupported",
     SELF_CHECK_BAD_PARAMS => "self_check_bad_params",
+    FACT_REFRESH_BAD_PARAMS => "fact_refresh_bad_params",
     GATEWAY_AGENT_CHANNEL_LOOPBACK_ONLY => "gateway_agent_channel_loopback_only",
     BATCH_INSTALL_CODE_REVOKE_FAILED => "batch_install_code_revoke_failed",
     BOOTSTRAP_TOKEN_INVALID => "bootstrap_token_invalid",
