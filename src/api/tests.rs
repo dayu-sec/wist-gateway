@@ -22,8 +22,9 @@ use crate::infra::{
     KeyServiceConfig, KnowledgeActivation, LocalPeers, SqliteStore, Store, StoredAgentAdvertiseUrl,
     StoredAgentCommand, StoredAgentInstallPackage, StoredAgentInstallPackageAddress,
     StoredAgentRevocation, StoredAgentUplinkAddress, StoredCredentialStatus,
-    StoredEnrollmentTokenStatus, StoredInvestigationGrant, StoredKnowledgePackage,
-    StoredResponseGrant, VerifiedAgentIdentity, bytes_sha256_hex, sha256_hex,
+    StoredDiscoverySnapshotSetting, StoredEnrollmentTokenStatus, StoredInvestigationGrant,
+    StoredKnowledgePackage, StoredResponseGrant, VerifiedAgentIdentity, bytes_sha256_hex,
+    sha256_hex,
 };
 use wist_api::action_result::{ReportActionResult, ResultAttestation};
 use wist_api::discovery_policies::{
@@ -15616,6 +15617,46 @@ async fn discovery_snapshot_applied_echo_is_visible_to_the_admin_view() {
     assert!(
         row["override_setting"].is_null(),
         "没设过单机覆盖时必须回 null（页面据此显示「继承全局」）"
+    );
+    assert_eq!(
+        row["registered"], true,
+        "仍在 agents 表里的 Agent 要标 registered=true"
+    );
+
+    // 只剩设置行的历史 agent_id（已不在 agents 表）：页面要能区分并跳过触发。
+    env.store
+        .upsert_discovery_snapshot_setting(&StoredDiscoverySnapshotSetting {
+            scope: "applied".to_string(),
+            agent_id: "agent-ghost".to_string(),
+            enabled: true,
+            interval_seconds: 3600,
+            source: APPLIED_SOURCE_LOCAL_CONFIG.to_string(),
+            updated_by: String::new(),
+            updated_at: "2026-11-05T08:00:00Z".to_string(),
+        })
+        .await
+        .expect("inject stale applied row");
+    let view = get_admin(&env, "/api/v1/admin/discovery/snapshot").await;
+    let body: serde_json::Value = decode_json_response(view).await;
+    let ghost = body["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .find(|agent| agent["agent_id"] == "agent-ghost")
+        .expect("stale row must stay visible");
+    assert_eq!(ghost["registered"], false);
+    let response = post_json_to_router(
+        &env.config,
+        &env.store_handle,
+        "/api/v1/admin/agents/agent-ghost/fact-refresh",
+        Some(TEST_ADMIN_API_TOKEN),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "未注册 Agent 的 fact-refresh 返回 404（前端靠 registered 跳过）"
     );
 }
 

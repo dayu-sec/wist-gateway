@@ -3254,6 +3254,7 @@ pub async fn view_discovery_snapshot(
     let agents = agent_ids
         .into_iter()
         .map(|agent_id| {
+            let registered = registered.iter().any(|agent| agent.agent_id == agent_id);
             let override_setting = settings
                 .iter()
                 .find(|row| row.scope == DISCOVERY_SNAPSHOT_SCOPE_AGENT && row.agent_id == agent_id)
@@ -3272,6 +3273,7 @@ pub async fn view_discovery_snapshot(
                 });
             DiscoverySnapshotAgentView {
                 agent_id,
+                registered,
                 override_setting,
                 applied,
             }
@@ -3437,6 +3439,9 @@ pub struct DiscoverySnapshotAppliedView {
 #[derive(Debug, Serialize)]
 pub struct DiscoverySnapshotAgentView {
     pub agent_id: String,
+    /// 是否仍在 `agents` 注册表里。`false` = 只剩设置行/生效行的历史 agent_id
+    /// （已删除/重建换了 id），不能对它下发命令（`fact-refresh` 会回 404 `agent_not_found`）。
+    pub registered: bool,
     /// `null` = 没有单机覆盖，继承全局（全局也没有则用本机配置）。
     pub override_setting: Option<DiscoverySnapshotSettingView>,
     /// `null` = 这台 Agent 还没回传过生效值（旧 agentd / 未入网 / 还没 poll）。
