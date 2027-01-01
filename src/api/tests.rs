@@ -18221,7 +18221,7 @@ async fn a_revoked_agent_is_not_rebuilt_from_its_certificate() {
             reason_code: "compromised".to_string(),
             denied_by: "admin".to_string(),
             denied_at: "2026-09-01T00:00:00+00:00".to_string(),
-            retain_until: "2027-01-01T00:00:00+00:00".to_string(),
+            retain_until: "2099-01-01T00:00:00+00:00".to_string(),
         })
         .await
         .expect("inject revocation");
