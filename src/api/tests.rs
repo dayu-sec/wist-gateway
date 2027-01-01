@@ -29478,6 +29478,13 @@ async fn knowledge_tables_come_from_the_knowledge_files() {
             .any(|pattern| pattern == "management studio"),
         "排除项也要下发：{body}"
     );
+    let server_products = server["products"].as_array().expect("products");
+    assert!(
+        server_products
+            .iter()
+            .any(|product| product["id"] == "postgresql" && product["category"] == "database"),
+        "产品层要随表下发：{body}"
+    );
 
     let security = &tables["security_libraries"];
     assert!(

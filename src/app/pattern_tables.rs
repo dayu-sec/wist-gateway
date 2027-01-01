@@ -22,6 +22,10 @@ use serde_json::{Value, json};
 const MAX_ITEM_CHARS: usize = 64;
 /// 分类数上限。
 const MAX_CATEGORIES: usize = 64;
+/// 产品数上限（产品层表）。
+const MAX_PRODUCTS: usize = 512;
+/// `canonical` 字段长度上限。
+const MAX_CANONICAL_CHARS: usize = 128;
 
 /// 一张模式表的声明（与知识库 `scripts/tables.py` 的 `AGENT_TABLES` 对应）。
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +42,8 @@ pub struct PatternTableSpec {
     pub allow_exclude: bool,
     /// 条目总数上限（含 `exclude`）。
     pub max_total_items: usize,
+    /// 是否支持产品层（`[[products]]`：id / category / name / patterns，可选 canonical）。
+    pub supports_products: bool,
 }
 
 pub const SERVER_SOFTWARE: PatternTableSpec = PatternTableSpec {
@@ -47,6 +53,7 @@ pub const SERVER_SOFTWARE: PatternTableSpec = PatternTableSpec {
     items_key: "patterns",
     allow_exclude: true,
     max_total_items: 2048,
+    supports_products: true,
 };
 
 pub const SECURITY_LIBRARIES: PatternTableSpec = PatternTableSpec {
@@ -56,6 +63,7 @@ pub const SECURITY_LIBRARIES: PatternTableSpec = PatternTableSpec {
     items_key: "stems",
     allow_exclude: false,
     max_total_items: 512,
+    supports_products: false,
 };
 
 pub const GOVERNED_SOFTWARE: PatternTableSpec = PatternTableSpec {
@@ -65,6 +73,7 @@ pub const GOVERNED_SOFTWARE: PatternTableSpec = PatternTableSpec {
     items_key: "patterns",
     allow_exclude: false,
     max_total_items: 512,
+    supports_products: false,
 };
 
 pub const AGENT_TABLES: [PatternTableSpec; 3] =
@@ -77,6 +86,19 @@ pub struct PatternTable {
     pub published_at: String,
     pub categories: Vec<PatternCategory>,
     pub exclude: Vec<String>,
+    /// 产品层（目前只有 `server_software` 有；旧格式表为空）。
+    pub products: Vec<PatternProduct>,
+}
+
+/// 产品层的一行：`id` 是产品身份（回执 / 中心匹配用，小写 slug）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatternProduct {
+    pub id: String,
+    pub category: String,
+    pub name: String,
+    pub patterns: Vec<String>,
+    /// 可选：中心软件库 `wist-software-kb/products` 的 `canonical_id`。
+    pub canonical: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,14 +108,20 @@ pub struct PatternCategory {
 }
 
 impl PatternTable {
-    /// 条目总数（各分类 + `exclude`）。
+    /// 条目总数（产品层或分类条目 + `exclude`）。有产品层时按产品计，不重复计派生的分类。
     pub fn total_items(&self) -> usize {
-        self.exclude.len()
-            + self
-                .categories
+        let listed = if !self.products.is_empty() {
+            self.products
+                .iter()
+                .map(|product| product.patterns.len())
+                .sum::<usize>()
+        } else {
+            self.categories
                 .iter()
                 .map(|category| category.items.len())
                 .sum::<usize>()
+        };
+        self.exclude.len() + listed
     }
 }
 
@@ -151,7 +179,8 @@ fn parse_value(value: &toml::Value, spec: &PatternTableSpec) -> Result<PatternTa
         let allowed = key == spec.version_key
             || key == "published_at"
             || key == "category"
-            || (spec.allow_exclude && key == "exclude");
+            || (spec.allow_exclude && key == "exclude")
+            || (spec.supports_products && key == "products");
         if !allowed {
             return Err(format!("未知字段 {key}"));
         }
@@ -170,29 +199,41 @@ fn parse_value(value: &toml::Value, spec: &PatternTableSpec) -> Result<PatternTa
     } else {
         Vec::new()
     };
-    let categories = match root.get("category") {
-        None => Vec::new(),
-        Some(value) => {
-            let array = value.as_array().ok_or("category 必须是数组")?;
-            let mut categories = Vec::with_capacity(array.len());
-            for (index, item) in array.iter().enumerate() {
-                let entry = item
-                    .as_table()
-                    .ok_or_else(|| format!("category[{index}] 必须是表"))?;
-                for key in entry.keys() {
-                    if key != "id" && key != spec.items_key {
-                        return Err(format!("category[{index}] 未知字段 {key}"));
+    let products = if spec.supports_products {
+        parse_products(root.get("products"))?
+    } else {
+        Vec::new()
+    };
+    let categories = if !products.is_empty() {
+        if root.get("category").is_some() {
+            return Err("不能同时给 `category` 与 `products`（类别由 products 派生）".to_string());
+        }
+        derive_categories(&products)
+    } else {
+        match root.get("category") {
+            None => Vec::new(),
+            Some(value) => {
+                let array = value.as_array().ok_or("category 必须是数组")?;
+                let mut categories = Vec::with_capacity(array.len());
+                for (index, item) in array.iter().enumerate() {
+                    let entry = item
+                        .as_table()
+                        .ok_or_else(|| format!("category[{index}] 必须是表"))?;
+                    for key in entry.keys() {
+                        if key != "id" && key != spec.items_key {
+                            return Err(format!("category[{index}] 未知字段 {key}"));
+                        }
                     }
+                    let id = entry
+                        .get("id")
+                        .and_then(toml::Value::as_str)
+                        .ok_or_else(|| format!("category[{index}].id 缺失"))?
+                        .to_string();
+                    let items = parse_string_list(entry.get(spec.items_key), spec.items_key)?;
+                    categories.push(PatternCategory { id, items });
                 }
-                let id = entry
-                    .get("id")
-                    .and_then(toml::Value::as_str)
-                    .ok_or_else(|| format!("category[{index}].id 缺失"))?
-                    .to_string();
-                let items = parse_string_list(entry.get(spec.items_key), spec.items_key)?;
-                categories.push(PatternCategory { id, items });
+                categories
             }
-            categories
         }
     };
     Ok(PatternTable {
@@ -200,7 +241,101 @@ fn parse_value(value: &toml::Value, spec: &PatternTableSpec) -> Result<PatternTa
         published_at,
         categories,
         exclude,
+        products,
     })
+}
+
+fn parse_products(value: Option<&toml::Value>) -> Result<Vec<PatternProduct>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let array = value.as_array().ok_or("products 必须是数组")?;
+    let mut products = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        let entry = item
+            .as_table()
+            .ok_or_else(|| format!("products[{index}] 必须是表"))?;
+        for key in entry.keys() {
+            if !matches!(
+                key.as_str(),
+                "id" | "category" | "name" | "canonical" | "patterns"
+            ) {
+                return Err(format!("products[{index}] 未知字段 {key}"));
+            }
+        }
+        let id = entry
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if id.is_empty() {
+            return Err(format!("products[{index}].id 缺失或为空"));
+        }
+        let category = entry
+            .get("category")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if category.is_empty() {
+            return Err(format!("products[{index}].category 缺失或为空"));
+        }
+        let name = match entry.get("name") {
+            None => String::new(),
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| format!("products[{index}].name 必须是字符串"))?
+                .trim()
+                .to_string(),
+        };
+        let canonical = match entry.get("canonical") {
+            None => None,
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("products[{index}].canonical 必须是字符串"))?
+                    .trim();
+                if text.is_empty() {
+                    return Err(format!("products[{index}].canonical 不能为空"));
+                }
+                Some(text.to_string())
+            }
+        };
+        let patterns = parse_string_list(entry.get("patterns"), "patterns")?;
+        products.push(PatternProduct {
+            id,
+            category,
+            name,
+            patterns,
+            canonical,
+        });
+    }
+    Ok(products)
+}
+
+/// 从产品层派生扁平分类（保持首次出现顺序），供旧 agentd / 过滤逻辑继续使用。
+fn derive_categories(products: &[PatternProduct]) -> Vec<PatternCategory> {
+    let mut categories: Vec<PatternCategory> = Vec::new();
+    for product in products {
+        let index = match categories
+            .iter()
+            .position(|category| category.id == product.category)
+        {
+            Some(index) => index,
+            None => {
+                categories.push(PatternCategory {
+                    id: product.category.clone(),
+                    items: Vec::new(),
+                });
+                categories.len() - 1
+            }
+        };
+        categories[index]
+            .items
+            .extend(product.patterns.iter().cloned());
+    }
+    categories
 }
 
 fn parse_string_list(value: Option<&toml::Value>, field: &str) -> Result<Vec<String>, String> {
@@ -228,17 +363,31 @@ pub fn validate(table: &PatternTable, spec: &PatternTableSpec) -> Result<(), Str
             spec.version_key, table.version
         ));
     }
-    if table.categories.len() > MAX_CATEGORIES {
+    if !table.products.is_empty() {
+        if !spec.supports_products {
+            return Err(format!("{} 不支持 products", spec.file));
+        }
+        validate_products(&table.products, spec)?;
+    }
+    // 产品层表的 categories 由 products 派生；直接构造的空分类在这里补派生校验。
+    let derived;
+    let categories = if table.categories.is_empty() && !table.products.is_empty() {
+        derived = derive_categories(&table.products);
+        &derived
+    } else {
+        &table.categories
+    };
+    if categories.len() > MAX_CATEGORIES {
         return Err(format!(
             "分类数超过上限 {MAX_CATEGORIES}（当前 {}）",
-            table.categories.len()
+            categories.len()
         ));
     }
-    if table.categories.is_empty() {
+    if categories.is_empty() {
         return Err("category 不能为空".to_string());
     }
     let mut seen_ids: Vec<String> = Vec::new();
-    for category in &table.categories {
+    for category in categories {
         let id = category.id.trim();
         if id.is_empty() {
             return Err("category.id 不能为空".to_string());
@@ -266,6 +415,54 @@ pub fn validate(table: &PatternTable, spec: &PatternTableSpec) -> Result<(), Str
             "条目总数超过上限 {}（当前 {total}）",
             spec.max_total_items
         ));
+    }
+    Ok(())
+}
+
+/// 产品层校验：id 唯一、category 非空、patterns 非空且全局不重复、条数有界。
+fn validate_products(products: &[PatternProduct], spec: &PatternTableSpec) -> Result<(), String> {
+    if products.len() > MAX_PRODUCTS {
+        return Err(format!(
+            "产品数超过上限 {MAX_PRODUCTS}（当前 {}）",
+            products.len()
+        ));
+    }
+    let mut seen_ids: Vec<&str> = Vec::with_capacity(products.len());
+    let mut seen_patterns: Vec<(String, &str)> = Vec::new();
+    for product in products {
+        let id = product.id.trim();
+        if id.is_empty() {
+            return Err("products[].id 不能为空".to_string());
+        }
+        if seen_ids.contains(&id) {
+            return Err(format!("products[].id 重复：{id:?}"));
+        }
+        seen_ids.push(id);
+        if product.category.trim().is_empty() {
+            return Err(format!("products[{id:?}].category 不能为空"));
+        }
+        if let Some(canonical) = &product.canonical {
+            let canonical = canonical.trim();
+            if canonical.is_empty() || canonical.chars().count() > MAX_CANONICAL_CHARS {
+                return Err(format!(
+                    "products[{id:?}].canonical 必须是 <= {MAX_CANONICAL_CHARS} 字符的非空字符串"
+                ));
+            }
+        }
+        if product.patterns.is_empty() {
+            return Err(format!("products[{id:?}].{} 不能为空", spec.items_key));
+        }
+        for pattern in &product.patterns {
+            validate_item(spec.items_key, pattern)?;
+            let key = pattern.trim().to_lowercase();
+            if let Some((_, owner)) = seen_patterns.iter().find(|(seen, _)| *seen == key) {
+                return Err(format!(
+                    "pattern {:?} 同时属于 {owner:?} 与 {id:?}（同一 pattern 只能属于一个产品）",
+                    pattern.trim()
+                ));
+            }
+            seen_patterns.push((key, id));
+        }
     }
     Ok(())
 }
@@ -304,6 +501,24 @@ pub fn to_json(spec: &PatternTableSpec, table: &PatternTable) -> Value {
     if spec.allow_exclude {
         map.insert("exclude".to_string(), json!(table.exclude));
     }
+    if !table.products.is_empty() {
+        let products: Vec<Value> = table
+            .products
+            .iter()
+            .map(|product| {
+                let mut map = serde_json::Map::new();
+                map.insert("id".to_string(), json!(product.id));
+                map.insert("category".to_string(), json!(product.category));
+                map.insert("name".to_string(), json!(product.name));
+                map.insert("patterns".to_string(), json!(product.patterns));
+                if let Some(canonical) = &product.canonical {
+                    map.insert("canonical".to_string(), json!(canonical));
+                }
+                Value::Object(map)
+            })
+            .collect();
+        map.insert("products".to_string(), Value::Array(products));
+    }
     Value::Object(map)
 }
 
@@ -326,6 +541,7 @@ mod tests {
                 },
             ],
             exclude: vec!["management studio".to_string()],
+            products: Vec::new(),
         }
     }
 
@@ -527,6 +743,7 @@ mod tests {
                 items: vec!["libssl".to_string()],
             }],
             exclude: Vec::new(),
+            products: Vec::new(),
         });
         loaded.set("security_libraries", security);
         assert!(loaded.get("security_libraries").is_some());
@@ -534,5 +751,213 @@ mod tests {
             to_json(&SECURITY_LIBRARIES, &table())["categories"][0]["stems"][0],
             "postgresql"
         );
+    }
+
+    fn product_table() -> PatternTable {
+        let products = vec![
+            PatternProduct {
+                id: "postgresql".to_string(),
+                category: "database".to_string(),
+                name: "PostgreSQL".to_string(),
+                patterns: vec!["postgresql".to_string()],
+                canonical: Some("postgresql".to_string()),
+            },
+            PatternProduct {
+                id: "nginx".to_string(),
+                category: "web".to_string(),
+                name: "nginx".to_string(),
+                patterns: vec!["nginx".to_string(), "nginx.exe".to_string()],
+                canonical: None,
+            },
+            PatternProduct {
+                id: "tomcat".to_string(),
+                category: "web".to_string(),
+                name: "Apache Tomcat".to_string(),
+                patterns: vec!["tomcat".to_string()],
+                canonical: None,
+            },
+        ];
+        PatternTable {
+            version: 4,
+            published_at: "2027-01-01T00:00:00Z".to_string(),
+            categories: derive_categories(&products),
+            exclude: vec!["management studio".to_string()],
+            products,
+        }
+    }
+
+    #[test]
+    fn products_layer_loads_derives_categories_and_serializes() {
+        let dir = std::env::temp_dir().join("wist-pattern-tables-products");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("server-software.toml");
+        std::fs::write(
+            &path,
+            r#"
+server_software_version = 4
+published_at = "2027-01-01T00:00:00Z"
+exclude = ["management studio"]
+
+[[products]]
+id = "postgresql"
+category = "database"
+name = "PostgreSQL"
+canonical = "postgresql"
+patterns = ["postgresql"]
+
+[[products]]
+id = "nginx"
+category = "web"
+name = "nginx"
+patterns = ["nginx", "nginx.exe"]
+
+[[products]]
+id = "tomcat"
+category = "web"
+name = "Apache Tomcat"
+patterns = ["tomcat"]
+"#,
+        )
+        .unwrap();
+        let table = load_optional(&path, &SERVER_SOFTWARE)
+            .expect("load")
+            .expect("some");
+        assert_eq!(table.version, 4);
+        assert_eq!(table.products.len(), 3);
+        assert_eq!(table.products[0].canonical.as_deref(), Some("postgresql"));
+        assert_eq!(table.products[1].canonical, None);
+        // 派生分类保持首次出现顺序，同类别合并条目。
+        assert_eq!(table.categories.len(), 2);
+        assert_eq!(table.categories[0].id, "database");
+        assert_eq!(table.categories[0].items, vec!["postgresql".to_string()]);
+        assert_eq!(table.categories[1].id, "web");
+        assert_eq!(
+            table.categories[1].items,
+            vec![
+                "nginx".to_string(),
+                "nginx.exe".to_string(),
+                "tomcat".to_string()
+            ]
+        );
+        assert_eq!(table.total_items(), 5);
+
+        let json = to_json(&SERVER_SOFTWARE, &table);
+        assert_eq!(json["products"][0]["id"], "postgresql");
+        assert_eq!(json["products"][0]["category"], "database");
+        assert_eq!(json["products"][0]["name"], "PostgreSQL");
+        assert_eq!(json["products"][0]["canonical"], "postgresql");
+        assert_eq!(json["products"][1]["patterns"][1], "nginx.exe");
+        assert!(json["products"][1].get("canonical").is_none());
+        assert_eq!(json["categories"][1]["id"], "web");
+        assert_eq!(json["exclude"][0], "management studio");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn products_layer_rejects_bad_shapes() {
+        let dir = std::env::temp_dir().join("wist-pattern-tables-products-bad");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("server-software.toml");
+        let good =
+            concat!("[[products]]\nid = \"nginx\"\ncategory = \"web\"\npatterns = [\"nginx\"]\n");
+        for bad in [
+            // 同时给 category 与 products
+            format!(
+                "server_software_version = 4\ncategory = []\n{good}"
+            ),
+            // 产品缺 id
+            "server_software_version = 4\n[[products]]\ncategory = \"web\"\npatterns = [\"nginx\"]\n".to_string(),
+            // 产品缺 category
+            "server_software_version = 4\n[[products]]\nid = \"nginx\"\npatterns = [\"nginx\"]\n".to_string(),
+            // 产品缺 patterns
+            "server_software_version = 4\n[[products]]\nid = \"nginx\"\ncategory = \"web\"\npatterns = []\n".to_string(),
+            // 未知字段
+            "server_software_version = 4\n[[products]]\nid = \"nginx\"\ncategory = \"web\"\npatterns = [\"nginx\"]\nbogus = 1\n".to_string(),
+            // name / canonical 类型不对
+            "server_software_version = 4\n[[products]]\nid = \"nginx\"\ncategory = \"web\"\nname = 1\npatterns = [\"nginx\"]\n".to_string(),
+            "server_software_version = 4\n[[products]]\nid = \"nginx\"\ncategory = \"web\"\ncanonical = 1\npatterns = [\"nginx\"]\n".to_string(),
+            // canonical 不能为空字符串
+            "server_software_version = 4\n[[products]]\nid = \"nginx\"\ncategory = \"web\"\ncanonical = \"  \"\npatterns = [\"nginx\"]\n".to_string(),
+            // pattern 全局重复（大小写不敏感）
+            format!(
+                "server_software_version = 4\n{good}[[products]]\nid = \"dup\"\ncategory = \"web\"\npatterns = [\"NGINX\"]\n"
+            ),
+            // 产品 id 重复
+            format!(
+                "server_software_version = 4\n{good}[[products]]\nid = \"nginx\"\ncategory = \"web\"\npatterns = [\"nginx2\"]\n"
+            ),
+            // canonical 过长
+            format!(
+                "server_software_version = 4\n[[products]]\nid = \"nginx\"\ncategory = \"web\"\ncanonical = \"{}\"\npatterns = [\"nginx\"]\n",
+                "x".repeat(MAX_CANONICAL_CHARS + 1)
+            ),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(load_optional(&path, &SERVER_SOFTWARE).is_err(), "应该拒收：{bad}");
+        }
+        // 不支持产品层的表带 products 会被拒（未知字段）。
+        let security_path = dir.join("security-libraries.toml");
+        std::fs::write(
+            &security_path,
+            format!("security_libraries_version = 1\n{good}"),
+        )
+        .unwrap();
+        assert!(load_optional(&security_path, &SECURITY_LIBRARIES).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn product_validation_checks_ids_patterns_and_totals() {
+        let good = product_table();
+        assert!(validate(&good, &SERVER_SOFTWARE).is_ok());
+        // 只构造 products（categories 留空）也能通过校验：校验期派生。
+        let mut products_only = good.clone();
+        products_only.categories.clear();
+        assert!(validate(&products_only, &SERVER_SOFTWARE).is_ok());
+
+        let mut bad = good.clone();
+        bad.products[1].id = "postgresql".to_string();
+        assert!(validate(&bad, &SERVER_SOFTWARE).is_err(), "产品 id 要唯一");
+
+        let mut bad = good.clone();
+        bad.products[0].category = "  ".to_string();
+        assert!(
+            validate(&bad, &SERVER_SOFTWARE).is_err(),
+            "category 不能为空"
+        );
+
+        let mut bad = good.clone();
+        bad.products[0].patterns.push("NGINX".to_string());
+        assert!(
+            validate(&bad, &SERVER_SOFTWARE).is_err(),
+            "pattern 全局唯一"
+        );
+
+        let mut bad = good.clone();
+        bad.products[0].patterns = vec!["x".repeat(MAX_ITEM_CHARS + 1)];
+        assert!(validate(&bad, &SERVER_SOFTWARE).is_err());
+
+        let mut bad = good.clone();
+        bad.products = (0..=MAX_PRODUCTS)
+            .map(|i| PatternProduct {
+                id: format!("p{i}"),
+                category: "web".to_string(),
+                name: String::new(),
+                patterns: vec![format!("pat{i}")],
+                canonical: None,
+            })
+            .collect();
+        assert!(validate(&bad, &SERVER_SOFTWARE).is_err(), "产品数有上限");
+
+        let mut bad = good;
+        bad.products[0].canonical = Some(" ".to_string());
+        assert!(validate(&bad, &SERVER_SOFTWARE).is_err());
+    }
+
+    #[test]
+    fn tables_without_products_layer_do_not_emit_products() {
+        let json = to_json(&SECURITY_LIBRARIES, &table());
+        assert!(json.get("products").is_none());
+        assert!(json.get("exclude").is_none());
     }
 }
