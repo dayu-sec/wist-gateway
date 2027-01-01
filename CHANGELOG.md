@@ -3,6 +3,16 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.105.0-alpha] - 2027-01-02
+
+### 新增
+
+- 新增 gateway-plane 环回端点 `POST /api/v1/gateway/agents/{agent_id}/fact-refresh`：
+  接受中心铸的 `command_id` / `requested_by`，复用 agentd 既有的 `refresh_facts`
+  命令入队（202 回执）；用于中心「发现快照（立即重采）」指令
+  （`gateway.agent-fact-refresh`，经 `wist-gwlinkd` ≥ 0.38.0 转发）。
+- 新增错误码 `fact_refresh_bad_params`（非法 `command_id`）。
+
 ## [0.104.1-alpha] - 2027-01-01
 
 ### 修正
