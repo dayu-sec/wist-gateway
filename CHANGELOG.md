@@ -3,6 +3,14 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.104.0-alpha] - 2027-01-01
+
+### 新增
+
+- 知识库模式表下发支持 `server-software.toml` v4 **产品层**：装载与校验 `products[]`
+  （产品 id / 分类 / 名称 / 匹配 pattern，可选 `canonical`），并随 `server_software`
+  表下发，同时从产品派生扁平 `categories` 兼容旧 agentd；旧 `[[category]]` 格式仍支持。
+
 ## [0.103.1-alpha] - 2026-12-31
 
 ### 修正
