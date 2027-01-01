@@ -3,6 +3,14 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.104.1-alpha] - 2027-01-01
+
+### 修正
+
+- `GET /api/v1/admin/discovery/snapshot` 的每台机器新增 `registered`：区分仍在注册表的
+  Agent 与只剩历史设置行的 `agent_id`（已删除/重建换 id），前端据此跳过无效的
+  `refresh_facts` 触发并避免把 404 `agent_not_found` 误报成“网关旧构建”。
+
 ## [0.104.0-alpha] - 2027-01-01
 
 ### 新增
