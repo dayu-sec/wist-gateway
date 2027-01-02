@@ -3,6 +3,10 @@
 本文件记录 `wist-gateway` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.105.0-beta] - 2027-01-02
+
+与 `0.105.0-alpha` 内容相同，推进到 beta 通道（代码与制品内容无变化）。
+
 ## [0.105.0-alpha] - 2027-01-02
 
 ### 新增
